@@ -187,6 +187,11 @@ impl Rule {
             ("Tool", Subject::Tool(name)) => match body.strip_suffix('*') {
                 _ if body.starts_with('=') => (name == &body[1..]).then_some(EXACT),
                 Some(prefix) => name.starts_with(prefix).then_some(prefix.len()),
+                // What forbids an action of the debugger is about any code.
+                None if self.effect != Effect::Allow && body.starts_with("Debugger ") => name
+                    .strip_prefix(body)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+                    .then_some(EXACT),
                 None => (name == body).then_some(EXACT),
             },
             ("Tool", Subject::Fetch(url)) => {
@@ -1253,6 +1258,12 @@ mod tests {
         assert_eq!(decide(&rules, &subject, w, w), Some(Effect::Allow));
         let other = Subject::Tool("Debugger start ls x; rm y".into());
         assert_eq!(decide(&rules, &other, w, w), None);
+
+        let code = Subject::Tool("Debugger evaluate f(x)".into());
+        for effect in [Effect::Allow, Effect::Ask, Effect::Deny] {
+            let found = decide(&[rule(effect, "Tool(Debugger evaluate)")], &code, w, w);
+            assert_eq!(found, Some(effect).filter(|e| *e != Effect::Allow));
+        }
     }
 
     #[test]
