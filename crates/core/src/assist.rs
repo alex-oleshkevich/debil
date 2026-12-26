@@ -357,8 +357,15 @@ pub fn completion(path: &str, before: &str, after: &str, context: &str) -> Strin
 }
 
 /// What else Tab may go by. Empty parts are left out.
-pub fn tab_context(copied: &str, terminal: &str) -> String {
+pub fn tab_context(chat: &str, copied: &str, terminal: &str) -> String {
     let mut text = String::new();
+    if !chat.trim().is_empty() {
+        text += &format!(
+            "The end of the person's conversation with a coding agent in this project, which tells what \
+             they are at:\n{}\n\n",
+            chat.trim()
+        );
+    }
     if !copied.trim().is_empty() {
         let copied = shorten(copied.trim(), 2000);
         text += &format!(
@@ -373,8 +380,26 @@ pub fn tab_context(copied: &str, terminal: &str) -> String {
     text
 }
 
+/// The last things that were said in a conversation, the newest last. Long ones are cut.
+pub fn chat_end(said: impl DoubleEndedIterator<Item = (bool, String)>) -> String {
+    let mut parts = Vec::new();
+    let mut left = 3000;
+    for (person, text) in said.rev().filter(|(_, text)| !text.trim().is_empty()).take(6) {
+        let who = if person { "Person" } else { "Agent" };
+        let part = format!("{who}: {}", shorten(text.trim(), 1000));
+        let size = part.chars().count();
+        if size > left {
+            break;
+        }
+        left -= size;
+        parts.push(part);
+    }
+    parts.reverse();
+    parts.join("\n")
+}
+
 /// The next change somewhere else in the file, for Tab.
-pub fn next_edit(path: &str, edits: &str, text: &str, cursor: usize) -> String {
+pub fn next_edit(path: &str, edits: &str, text: &str, cursor: usize, context: &str) -> String {
     let (before, after) = text.split_at(cursor);
     let tail: Vec<char> = before.chars().rev().take(12_000).collect();
     let tail: String = tail.into_iter().rev().collect();
@@ -384,7 +409,7 @@ pub fn next_edit(path: &str, edits: &str, text: &str, cursor: usize) -> String {
          missing in a call. Answer with one JSON object and nothing else: {{\"old\": text to replace, \
          copied exactly with its whole lines, \"new\": what takes its place}}. Pick a place away from \
          <cursor/>. Answer {{}} if nothing has to follow, which is the usual case.\n\n\
-         What the user changed so far:\n{}\n\nFile {path}:\n{tail}<cursor/>{}",
+         {context}What the user changed so far:\n{}\n\nFile {path}:\n{tail}<cursor/>{}",
         shorten(edits, 4000),
         shorten(after, 12_000)
     )
@@ -519,8 +544,9 @@ mod tests {
 
     #[test]
     fn tab_only_hears_what_there_is() {
-        assert_eq!(tab_context(" ", ""), "");
-        let text = tab_context("fn copied()", &"x".repeat(5000));
+        assert_eq!(tab_context("", " ", ""), "");
+        assert!(tab_context("You: rename it\n", "", "").contains("You: rename it"));
+        let text = tab_context("", "fn copied()", &"x".repeat(5000));
         assert!(text.contains("fn copied()") && text.len() < 2000);
         let prompt = completion("a.rs", "let a = ", ";", &text);
         assert!(prompt.contains("fn copied()") && prompt.contains("let a = <cursor/>;"));

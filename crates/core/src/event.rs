@@ -397,8 +397,12 @@ pub struct Usage {
     /// Tokens in the model's context after the last step, and its size.
     pub context: u64,
     pub window: u64,
-    /// Cumulative US dollars, only when the provider reports it.
+    /// Cumulative US dollars, as the provider reports them or from the list of prices.
     pub cost: Option<f64>,
+    /// At least a part of the cost comes from the list.
+    pub estimated: bool,
+    /// Some of the tokens went to a model whose price is not known.
+    pub unpriced: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,12 +427,15 @@ pub struct ModelInfo {
 }
 
 /// Something an agent does beside its own turn.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Work {
     pub id: String,
     pub title: String,
     /// A subagent rather than a command.
     pub agent: bool,
+    /// The agent waits for it, but need not.
+    #[serde(default)]
+    pub movable: bool,
 }
 
 /// A setting that an agent brings along. A switch has the values `true` and `false`.
@@ -584,6 +591,8 @@ pub enum Command {
     SetTitle(String),
     /// Ends one subagent or background command and leaves the rest alone.
     StopTask(String),
+    /// Lets a subagent go on in the background.
+    TaskBehind(String),
     SetModel(String),
     SetTeam(crate::store::Team),
     SetTuning(crate::store::Tuning),

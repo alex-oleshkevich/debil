@@ -4,6 +4,7 @@ use super::{Io, LOST, PLAN_PROMPT, SessionSpec};
 use crate::customize::Scope;
 use crate::diff::{display_path, file_diff};
 use crate::event::*;
+use crate::price::Tokens;
 use crate::process::Launch;
 use crate::rpc::{Message, Rpc};
 use crate::rules;
@@ -220,6 +221,8 @@ struct Codex {
     /// What the subagents were asked to do.
     names: HashMap<String, String>,
     requests: HashMap<String, (Value, String, Value)>,
+    /// Of the current turn, for its price.
+    used_model: Option<String>,
     usage: Usage,
     models: Vec<ModelInfo>,
     /// The thread keeps the last effort it was given.
@@ -256,6 +259,7 @@ pub async fn run(spec: SessionSpec, io: Io, first: Prompt) -> Result<()> {
         agents: BTreeMap::new(),
         names: HashMap::new(),
         requests: HashMap::new(),
+        used_model: None,
         usage: Usage::default(),
         models,
         kept_effort: false,
@@ -499,6 +503,7 @@ impl Codex {
         if let Some(model) = model.as_ref().or(self.model.as_ref()) {
             params["model"] = json!(model);
         }
+        self.used_model = model.clone().or(self.model.clone());
         self.tune(model.as_deref(), &mut params);
         self.failure = None;
         self.interrupt_early = false;
@@ -718,14 +723,29 @@ impl Codex {
             "thread/tokenUsage/updated" => {
                 let usage = &params["tokenUsage"];
                 let total = |key: &str| usage["total"][key].as_u64().unwrap_or(0);
+                let last = |key: &str| usage["last"][key].as_u64().unwrap_or(0);
+                let before = self.usage;
                 self.usage = Usage {
                     input: total("inputTokens"),
                     cached: total("cachedInputTokens"),
                     output: total("outputTokens"),
                     context: usage["last"]["totalTokens"].as_u64().unwrap_or(0),
                     window: usage["modelContextWindow"].as_u64().unwrap_or(0),
-                    cost: None,
+                    ..before
                 };
+                // The same numbers can come twice.
+                if (self.usage.input, self.usage.output) != (before.input, before.output) {
+                    let tokens = Tokens {
+                        input: last("inputTokens"),
+                        cached: last("cachedInputTokens"),
+                        output: last("outputTokens"),
+                        written: 0,
+                    };
+                    let model = self.used_model.as_deref().unwrap_or_default();
+                    let price = crate::price::of(&self.spec.agent, model, "");
+                    let fast = self.spec.tuning.fast;
+                    self.usage.charge(price.as_ref(), tokens, fast, None);
+                }
                 self.io.send(Event::Usage(self.usage));
             }
             "thread/name/updated" => {
@@ -783,6 +803,7 @@ impl Codex {
             id: thread.clone(),
             title: self.names.get(thread).cloned().unwrap_or_default(),
             agent: true,
+            movable: false,
         });
         self.io.send(Event::Tasks {
             tasks: tasks.collect(),

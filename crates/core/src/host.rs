@@ -73,6 +73,11 @@ impl Host {
         self.0.starts_with("docker:")
     }
 
+    /// With the kind of connection, so that no other computer has the same.
+    pub fn key(&self) -> &str {
+        &self.0
+    }
+
     /// Without what kind of connection it is.
     pub fn name(&self) -> &str {
         self.0.split_once(':').map_or(&self.0, |(_, name)| name)
@@ -336,6 +341,8 @@ enum Use {
     Server,
     Terminal,
     Program,
+    /// The first connection also leads a port here to one there.
+    Forward(u16, u16),
 }
 
 /// `ssh` with what every connection needs, up to the name of the server.
@@ -365,7 +372,10 @@ fn ssh(host: &Host, purpose: Use) -> std::process::Command {
     if FORWARD.load(Ordering::Relaxed) {
         command.arg("-A");
     }
-    if purpose != Use::Server {
+    if let Use::Forward(here, port) = purpose {
+        let way = format!("127.0.0.1:{here}:localhost:{port}");
+        command.args(["-O", "forward", "-L", &way]);
+    } else if purpose != Use::Server {
         // Ports are forwarded by the first connection already.
         command.arg("-oClearAllForwardings=yes");
     }
@@ -451,7 +461,7 @@ pub fn terminal(dir: &Path) -> Option<(String, Vec<String>)> {
 /// What starts the first of some programs that is installed on another computer, in a
 /// folder of it. It ends with 127 if there is none. `tools` is a folder with programs of the
 /// project itself, which go first.
-pub fn program(dir: &Path, tools: &str, choices: &[&[&str]]) -> Option<(String, Vec<String>)> {
+pub fn program(dir: &Path, tools: &str, choices: &[Vec<String>]) -> Option<(String, Vec<String>)> {
     let (host, dir) = split(dir)?;
     let mut start = format!(
         "cd {} || exit 1; PATH=\"$PWD/{tools}:$PATH\"; ",
@@ -467,6 +477,22 @@ pub fn program(dir: &Path, tools: &str, choices: &[&[&str]]) -> Option<(String, 
     let login = format!("exec sh -c {}", quoted(&start));
     let outer = format!("exec \"${{SHELL:-sh}}\" -lc {}", quoted(&login));
     Some(spelled(&reach(&host, Use::Program, &outer)))
+}
+
+/// Starts the debugger part of `debil-server` where a folder is.
+pub fn debugger(dir: &Path) -> Result<std::process::Command> {
+    let (host, dir) = split(dir).context("this folder is on this computer")?;
+    // Copies the server there if it has to.
+    let _: bool = host.call("is_dir", (&dir,))?;
+    part(&host, "debug")
+}
+
+/// Another part of `debil-server`, which has to be there already.
+fn part(host: &Host, words: &str) -> Result<std::process::Command> {
+    let start = format!("{} {words}", script(&programs()?));
+    let login = format!("exec sh -c {}", quoted(&start));
+    let outer = format!("exec \"${{SHELL:-sh}}\" -lc {}", quoted(&login));
+    Ok(reach(host, Use::Program, &outer))
 }
 
 fn spelled(command: &std::process::Command) -> (String, Vec<String>) {
@@ -661,6 +687,62 @@ fn open(
     link
 }
 
+/// Carries one connection over the input and output of a program there.
+fn lead(host: &Host, port: u16, stream: std::net::TcpStream) -> Result<()> {
+    use std::process::Stdio;
+    let mut child = part(host, &format!("connect {port}"))?
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().context("it has no input")?;
+    let mut output = BufReader::new(child.stdout.take().context("it has no output")?);
+    let mut from = stream.try_clone()?;
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut from, &mut input);
+    });
+    let mut to = stream;
+    std::thread::spawn(move || {
+        // The profile of the shell may print something first, see `begin`.
+        let mut line = String::new();
+        while line.trim() != crate::serve::READY {
+            line.clear();
+            if output.read_line(&mut line).unwrap_or_default() == 0 {
+                break;
+            }
+        }
+        let _ = std::io::copy(&mut output, &mut to);
+        // Also ends the other half, which waits for the page.
+        let _ = to.shutdown(std::net::Shutdown::Both);
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// The other end of `lead`: what comes in goes to a port of this computer.
+pub fn connect_port(port: u16) -> Result<()> {
+    let mut stream = std::net::TcpStream::connect(("localhost", port))?;
+    let mut to = stream.try_clone()?;
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut to);
+        let _ = to.shutdown(std::net::Shutdown::Write);
+    });
+    // Without a buffer that would keep the last bytes of an answer.
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", crate::serve::READY)?;
+    out.flush()?;
+    let mut part = [0; 1 << 16];
+    loop {
+        let size = std::io::Read::read(&mut stream, &mut part)?;
+        if size == 0 {
+            return Ok(());
+        }
+        out.write_all(&part[..size])?;
+        out.flush()?;
+    }
+}
+
 impl Host {
     /// Connects if that has not happened yet. The thread of the window gets an error instead.
     fn link(&self) -> Result<Arc<Link>> {
@@ -692,6 +774,28 @@ impl Host {
                 Err(error)
             }
         }
+    }
+
+    /// Leads a port of this computer to one over there. The computer has to be connected.
+    pub fn forward(&self, here: u16, port: u16) -> Result<()> {
+        if !self.is_container() && control_dir().is_some() {
+            let done = ssh(self, Use::Forward(here, port)).output()?;
+            if done.status.success() {
+                return Ok(());
+            }
+            note(&String::from_utf8_lossy(&done.stderr));
+        }
+        // Without a shared connection each one of the page gets a program of its own.
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, here))?;
+        let host = self.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if let Err(error) = lead(&host, port, stream) {
+                    note(&format!("port {port} of {}: {error:#}", host.name()));
+                }
+            }
+        });
+        Ok(())
     }
 
     pub fn is_connected(&self) -> bool {

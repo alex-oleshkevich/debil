@@ -1,6 +1,10 @@
 //! Our own agent loop for anything that serves OpenAI-style `/chat/completions`.
 
+mod crew;
+
+use self::crew::{Crew, Kept, News};
 use super::{Io, SessionSpec};
+use crate::debug;
 use crate::computer::Gate;
 use crate::config::Agent;
 use crate::customize::{self, Customizations, Skill, Trigger, Verdict};
@@ -8,17 +12,20 @@ use crate::event::*;
 use crate::mcp;
 use crate::rules::{self, Effect, Subject};
 use crate::safety::{self, Risk};
+use crate::price::Tokens;
 use crate::sandbox::{self, Sandbox, Watch};
 use crate::store::{Team, read_json, write_json};
 use crate::tools::{self, Access};
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// After so many steps that bring nothing new the model is told, and later stopped.
 const STALE_HINT: usize = 8;
@@ -27,6 +34,8 @@ const STALE_STOP: usize = 25;
 const MAX_PARTS: usize = 8;
 const MAX_BREAKS: u32 = 3;
 const CONTINUE: &str = "Your answer reached the output limit. Go on exactly where it stopped.";
+/// The profile of the helper in a Fusion session.
+const SIDEKICK: &str = "sidekick";
 const GO_ON: &str = "Do not stop yet: ";
 const FORBIDDEN: &str = "A rule set by the user forbids this.";
 const MAX_STOP_HOOKS: usize = 5;
@@ -91,6 +100,7 @@ fn efforts(id: &str, info: &Value) -> Vec<String> {
     }
 }
 
+#[derive(Clone)]
 struct Api {
     client: reqwest::Client,
     base: String,
@@ -229,20 +239,34 @@ async fn whole(api: &Api, mut body: Value) -> Result<Value> {
     }
 }
 
-/// One question without tools or history. Also returns the tokens in and out.
-async fn answer(api: &Api, model: &str, text: &str, max: u32) -> Result<(String, u64, u64)> {
+/// The tokens of a request, and its price if the server tells it, as OpenRouter does.
+fn spent(usage: &Value) -> (Tokens, Option<f64>) {
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let details = &usage["prompt_tokens_details"];
+    let tokens = Tokens {
+        input: n(&usage["prompt_tokens"]),
+        output: n(&usage["completion_tokens"]),
+        cached: n(&details["cached_tokens"]),
+        written: n(&details["cache_write_tokens"]),
+    };
+    (tokens, usage["cost"].as_f64())
+}
+
+/// One question without tools or history, with what it took.
+async fn answer(
+    api: &Api,
+    model: &str,
+    text: &str,
+    max: u32,
+) -> Result<(String, Tokens, Option<f64>)> {
     let body = json!({
         "model": model, "max_tokens": max,
         "messages": [{ "role": "user", "content": text }]
     });
     let value = whole(api, body).await?;
-    let tokens = |key: &str| value["usage"][key].as_u64().unwrap_or(0);
+    let (tokens, cost) = spent(&value["usage"]);
     let answer = &value["choices"][0]["message"]["content"];
-    Ok((
-        answer.as_str().unwrap_or_default().to_owned(),
-        tokens("prompt_tokens"),
-        tokens("completion_tokens"),
-    ))
+    Ok((answer.as_str().unwrap_or_default().to_owned(), tokens, cost))
 }
 
 /// One short question without a session, for completing code. The answer has at most `max` tokens.
@@ -278,8 +302,6 @@ fn without_refused(body: &mut Value, error: &str) -> bool {
 }
 
 enum Stop {
-    /// Only the subagent that is at work.
-    Helper,
     Interrupted,
     Shutdown,
     Failed(anyhow::Error),
@@ -299,6 +321,14 @@ struct Reply {
     places: HashMap<u64, usize>,
     cut: bool,
     thinking: bool,
+    /// What the server counted.
+    usage: Value,
+}
+
+/// Of all tools that were called in a conversation.
+fn call_ids(messages: &[Value]) -> impl Iterator<Item = &str> {
+    let calls = messages.iter().flat_map(|m| m["tool_calls"].as_array());
+    calls.flatten().filter_map(|call| call["id"].as_str())
 }
 
 #[derive(Default, Debug, Clone)]
@@ -308,8 +338,16 @@ struct Call {
     arguments: String,
 }
 
+/// What is known of a tool call before it happens.
+enum Step {
+    /// It does not. The text is for the model, and it says whether the call made no sense.
+    Done(String, bool),
+    Go { args: Value, context: Vec<String> },
+}
+
 /// One conversation with a model. Subagents get one of their own.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Chat {
     messages: Vec<Value>,
     /// Overrides the session's model.
@@ -325,6 +363,25 @@ struct Chat {
     role: Option<String>,
     /// Rules already given to the model because of the files it touched.
     told: HashSet<PathBuf>,
+    /// How many agents are above this one, and down to where there may be some below.
+    depth: usize,
+    nesting: usize,
+}
+
+impl Chat {
+    /// Whether its own list of tools, if there is one, has this in it.
+    fn lists(&self, name: &str) -> bool {
+        self.tools.is_empty()
+            || self
+                .tools
+                .iter()
+                // Claude Code also writes `Bash(git *)`.
+                .map(|t| t.split('(').next().unwrap_or_default().trim())
+                .any(|t| {
+                    let public = public_name(name);
+                    t == name || t == public || customize::other_names(public).contains(&t)
+                })
+    }
 }
 
 struct Loop {
@@ -334,11 +391,12 @@ struct Loop {
     chat: Chat,
     /// Commands that arrived while something else was going on.
     waiting: VecDeque<Command>,
+    /// Only the size of this conversation. What all of them cost is with the crew.
     usage: Usage,
     stream_usage: bool,
     counter: usize,
     custom: Customizations,
-    servers: Vec<mcp::Client>,
+    servers: Vec<Arc<mcp::Client>>,
     /// Servers are started and the hooks for the start have run.
     begun: bool,
     /// How the last tool call that was shown stands.
@@ -360,9 +418,17 @@ struct Loop {
     broken: BTreeMap<String, String>,
     /// Servers a person switched on or off for this session.
     switched: BTreeMap<String, bool>,
+    crew: Arc<Crew>,
+    /// Those it sets to work report here.
+    desk: UnboundedSender<News>,
+    news: UnboundedReceiver<News>,
+    /// Reports that came while it waited for something else.
+    later: Vec<News>,
+    /// What a subagent is, apart from its conversation.
+    kept: Option<Kept>,
 }
 
-pub async fn run(spec: SessionSpec, io: Io, first: Prompt) -> Result<()> {
+pub async fn run(spec: SessionSpec, mut io: Io, first: Prompt) -> Result<()> {
     let api = Api::new(&spec.agent)?;
     if api.leaks_key() {
         io.send(Event::notice(
@@ -396,19 +462,31 @@ pub async fn run(spec: SessionSpec, io: Io, first: Prompt) -> Result<()> {
         custom.servers.clear();
         custom.hooks = Default::default();
     }
+    let usage = Usage {
+        window,
+        ..Usage::default()
+    };
+    let crew = Arc::new(Crew::new(&spec.context_file, usage));
+    for id in call_ids(&messages) {
+        crew.is_new(id);
+    }
+    // Its own task, since an answer to one agent must not wait for another one.
+    let (main, commands) = unbounded_channel();
+    let all = std::mem::replace(&mut io.commands, commands);
+    let post = crew.clone();
+    tokio::spawn(async move { post.route(all, main).await });
+    let (desk, news) = unbounded_channel();
     let mut agent = Loop {
         spec,
         io,
         api,
         chat: Chat {
             messages,
+            nesting: 1,
             ..Chat::default()
         },
         waiting: VecDeque::new(),
-        usage: Usage {
-            window,
-            ..Usage::default()
-        },
+        usage,
         stream_usage: true,
         counter: 0,
         custom,
@@ -424,10 +502,16 @@ pub async fn run(spec: SessionSpec, io: Io, first: Prompt) -> Result<()> {
         said: None,
         broken: BTreeMap::new(),
         switched: BTreeMap::new(),
+        crew: crew.clone(),
+        desk,
+        news,
+        later: vec![],
+        kept: None,
     };
     agent.waiting.push_back(Command::Prompt(first));
     agent.io.send(Event::TurnStarted);
     let result = agent.serve().await;
+    crew.close().await;
     if agent.begun {
         let reason = if result.is_ok() { "exit" } else { "error" };
         let _ = agent
@@ -458,11 +542,6 @@ async fn stoppable<T>(
             command = io.commands.recv() => match command {
                 None | Some(Command::Shutdown) => return Err(Stop::Shutdown),
                 Some(Command::Interrupt) => return Err(Stop::Interrupted),
-                Some(Command::StopTask(id)) => {
-                    if io.helper.as_ref() == Some(&id) {
-                        return Err(Stop::Helper);
-                    }
-                }
                 Some(command) => waiting.push_back(command),
             }
         }
@@ -514,6 +593,7 @@ fn is_wish(message: &Value) -> bool {
         SCREENSHOT,
         CONTINUE,
         GO_ON,
+        crew::REPORT,
         "[An older screenshot",
         "A picture from ",
     ];
@@ -660,34 +740,64 @@ impl Loop {
         loop {
             let command = match self.waiting.pop_front() {
                 Some(command) => Some(command),
-                None => self.io.commands.recv().await,
+                None => tokio::select! {
+                    biased;
+                    command = self.io.commands.recv() => command,
+                    Some(news) = self.news.recv() => {
+                        if self.hear_idle(news).await {
+                            self.io.send(Event::TurnStarted);
+                            let end = self.report_turn().await;
+                            if !self.end_turn(end).await {
+                                return Ok(());
+                            }
+                        }
+                        continue;
+                    }
+                },
             };
             match command {
                 None | Some(Command::Shutdown) => return Ok(()),
                 // Guidance that came just after the turn ended starts the next one.
                 Some(Command::Prompt(prompt) | Command::Steer(prompt)) => {
                     self.io.send(Event::TurnStarted);
-                    let end = match self.turn(prompt).await {
-                        Ok(()) => TurnEnd::Completed,
-                        Err(Stop::Interrupted | Stop::Helper) => TurnEnd::Interrupted,
-                        Err(Stop::Failed(error)) => TurnEnd::Failed(format!("{error:#}")),
-                        Err(Stop::Shutdown) => {
-                            self.close_open_calls();
-                            self.save();
-                            return Ok(());
-                        }
-                    };
-                    self.close_open_calls();
-                    if end == TurnEnd::Interrupted {
-                        self.keep_guidance().await;
+                    let end = self.turn(prompt).await;
+                    if !self.end_turn(end).await {
+                        return Ok(());
                     }
-                    self.save();
-                    self.show_servers();
-                    self.io.send(Event::TurnEnded { end });
                 }
                 Some(command) => self.setting(command),
             }
         }
+    }
+
+    /// False if the session is over as well.
+    async fn end_turn(&mut self, end: Result<(), Stop>) -> bool {
+        let end = match end {
+            Ok(()) => TurnEnd::Completed,
+            Err(Stop::Interrupted) => TurnEnd::Interrupted,
+            Err(Stop::Failed(error)) => TurnEnd::Failed(format!("{error:#}")),
+            Err(Stop::Shutdown) => {
+                self.close_open_calls();
+                self.save();
+                return false;
+            }
+        };
+        self.close_open_calls();
+        if end == TurnEnd::Interrupted {
+            self.keep_guidance().await;
+        }
+        self.save();
+        self.show_servers();
+        self.io.send(Event::TurnEnded { end });
+        true
+    }
+
+    /// A subagent in the background has finished while there was nothing to do.
+    async fn report_turn(&mut self) -> Result<(), Stop> {
+        self.prompt_id = Some(uuid::Uuid::new_v4().to_string());
+        self.following.clear();
+        self.hear().await;
+        self.answer().await
     }
 
     /// Guidance given before a stop is there for the next turn, but must not start one.
@@ -752,7 +862,7 @@ impl Loop {
             match result {
                 Ok(client) => {
                     self.broken.remove(&server.name);
-                    self.servers.push(client);
+                    self.servers.push(Arc::new(client));
                 }
                 Err(error) => {
                     let first = !self.broken.contains_key(&server.name);
@@ -800,7 +910,7 @@ impl Loop {
                 on: self.is_on(server),
                 error: self.broken.get(&server.name).cloned().unwrap_or_default(),
                 tools: tools.map(String::from).collect(),
-                log: client.map(mcp::Client::log).unwrap_or_default(),
+                log: client.map(|c| c.log()).unwrap_or_default(),
             }
         });
         let servers: Vec<_> = states.collect();
@@ -839,23 +949,29 @@ impl Loop {
             Some(model) => Ok(model),
             None => self.model().map_err(|e| format!("{e:#}")),
         };
-        let (api, tokens) = (&self.api, std::sync::Mutex::new((0, 0)));
+        let (api, tokens) = (&self.api, std::sync::Mutex::new(Vec::new()));
         let judge = |text: String| -> futures::future::BoxFuture<'_, Result<String>> {
             let (model, tokens) = (model.clone(), &tokens);
             Box::pin(async move {
                 let model = model.map_err(|e| anyhow!(e))?;
-                let (text, input, output) = answer(api, &model, &text, 2000).await?;
-                let mut tokens = tokens.lock().expect("not poisoned");
-                *tokens = (tokens.0 + input, tokens.1 + output);
+                let (text, used, cost) = answer(api, &model, &text, 2000).await?;
+                let mut all = tokens.lock().expect("not poisoned");
+                all.push((model, used, cost));
                 Ok(text)
             })
         };
         let hooks = &self.custom.hooks;
         let work = customize::run_hooks(hooks, event, tool, &self.spec.cwd, payload, &judge);
-        let verdict = stoppable(&mut self.io, &mut self.waiting, work).await?;
-        let (input, output) = *tokens.lock().expect("not poisoned");
-        self.usage.input += input;
-        self.usage.output += output;
+        let verdict = stoppable(&mut self.io, &mut self.waiting, work).await;
+        let used = std::mem::take(&mut *tokens.lock().expect("not poisoned"));
+        let paid = !used.is_empty();
+        for (model, tokens, cost) in used {
+            self.charge(&model, tokens, cost);
+        }
+        if paid {
+            self.tell_usage();
+        }
+        let verdict = verdict?;
         for error in &verdict.errors {
             self.io.send(Event::notice(Level::Warning, error.clone()));
         }
@@ -887,7 +1003,13 @@ impl Loop {
         }
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
+        if let Some(kept) = &mut self.kept {
+            kept.chat = self.chat.clone();
+            self.crew.keep(kept);
+            kept.chat = Chat::default();
+            return;
+        }
         // The same folder, since both belong to one conversation.
         let sidekick = sidekick_file(&self.spec);
         if (!self.sidekick.is_empty() || sidekick.exists())
@@ -1018,26 +1140,6 @@ impl Loop {
                 }, "required": ["question"] } } }),
                 &["questions"],
             ));
-            if !self.spec.agent.no_subagents {
-                let mut profiles = vec!["explore".to_owned(), "general".to_owned()];
-                profiles.extend(self.custom.subagents.iter().map(|s| s.name.clone()));
-                let mut about = String::from(
-                    "Give an independent task to a subagent and get its report. explore only reads; general can change files.",
-                );
-                for agent in &self.custom.subagents {
-                    about.push_str(&format!(" {}: {}.", agent.name, agent.description));
-                }
-                tools.push(define(
-                    "run_subagent",
-                    &about,
-                    json!({
-                        "profile": { "type": "string", "enum": profiles },
-                        "title": string("A few words"),
-                        "task": string("Everything it needs to know; it does not see this conversation")
-                    }),
-                    &["profile", "title", "task"],
-                ));
-            }
             if let Team::Fusion { sidekick, .. } = &self.spec.team {
                 tools.push(define(
                     "delegate",
@@ -1065,9 +1167,41 @@ impl Loop {
             if self.spec.browser.is_some() {
                 tools.push(crate::browser::definition());
             }
+            if self.spec.debugger.is_some() {
+                tools.push(debug::definition());
+            }
             if self.spec.computer.is_some() {
                 tools.push(crate::computer::definition());
             }
+        }
+        if self.may_hire() {
+            let mut profiles = vec!["explore".to_owned(), "general".to_owned()];
+            profiles.extend(self.custom.subagents.iter().map(|s| s.name.clone()));
+            let mut about = String::from(
+                "Give an independent task to a subagent and get its report. explore only reads; general can change files. \
+                 Several of these calls in one answer work at the same time, so ask for independent tasks together. Those that change files each get a copy of the project, and their changes are merged into your folder when they finish.",
+            );
+            for agent in &self.custom.subagents {
+                about.push_str(&format!(" {}: {}.", agent.name, agent.description));
+            }
+            tools.push(define(
+                "run_subagent",
+                &about,
+                json!({
+                    "profile": { "type": "string", "enum": profiles },
+                    "title": string("A few words"),
+                    "task": string("Everything it needs to know; it does not see this conversation"),
+                    "background": { "type": "boolean", "description": "Go on without waiting. Its report comes later as a message." },
+                    "resume": string("The name of a subagent from before, such as agent-1. It goes on with what it knows, and the task is what you tell it next.")
+                }),
+                &["profile", "title", "task"],
+            ));
+            tools.push(define(
+                "read_subagent",
+                "See how a subagent in the background is getting on, or read an old report again.",
+                json!({ "name": string("Such as agent-1") }),
+                &["name"],
+            ));
         }
         if !self.custom.skills.is_empty() {
             tools.push(define(
@@ -1102,17 +1236,10 @@ impl Loop {
     }
 
     fn allowed(&self, name: &str) -> bool {
-        self.chat.tools.is_empty()
-            || self
-                .chat
-                .tools
-                .iter()
-                // Claude Code also writes `Bash(git *)`.
-                .map(|t| t.split('(').next().unwrap_or_default().trim())
-                .any(|t| {
-                    let public = public_name(name);
-                    t == name || t == public || customize::other_names(public).contains(&t)
-                })
+        match name {
+            "run_subagent" | "read_subagent" => self.may_hire(),
+            name => self.chat.lists(name),
+        }
     }
 
     /// Every tool call in the history needs a result, or the next request is rejected.
@@ -1178,6 +1305,11 @@ impl Loop {
         }
         let message = self.message(prompt);
         self.chat.messages.push(message);
+        self.answer().await
+    }
+
+    /// Works until the model has no more to say and no hook is against the end.
+    async fn answer(&mut self) -> Result<(), Stop> {
         for round in 0..MAX_STOP_HOOKS {
             self.steps().await?;
             let state = json!({ "stop_hook_active": round > 0 });
@@ -1227,7 +1359,7 @@ impl Loop {
         let Some(skill) = self.custom.skill(name).cloned() else {
             return Ok(());
         };
-        let Some(profile) = skill.agent.clone() else {
+        let Some(profile) = skill.agent.clone().filter(|_| self.may_hire()) else {
             self.follow(skill);
             return Ok(());
         };
@@ -1238,8 +1370,8 @@ impl Loop {
         };
         let task = skill.load(arguments)?;
         let model = skill.model.as_deref().and_then(known_model);
-        let work = self.subagent(&call, &profile, &skill.name, task, model);
-        let (report, _) = work.await?;
+        let kept = self.new_member(&profile, model)?;
+        let report = self.have_done(&call, kept, &skill.name, task).await?;
         prompt.text = format!(
             "{line}\n\nA subagent did this. Tell the user what came of it. Its report:\n\n{report}"
         );
@@ -1330,10 +1462,33 @@ impl Loop {
     /// One question without tools or history.
     async fn quick(&mut self, model: &str, text: &str, max: u32) -> Result<String, Stop> {
         let work = answer(&self.api, model, text, max);
-        let (text, input, output) = stoppable(&mut self.io, &mut self.waiting, work).await??;
-        self.usage.input += input;
-        self.usage.output += output;
+        let (text, tokens, cost) = stoppable(&mut self.io, &mut self.waiting, work).await??;
+        self.charge(model, tokens, cost);
+        self.tell_usage();
         Ok(text)
+    }
+
+    fn charge(&mut self, model: &str, tokens: Tokens, told: Option<f64>) {
+        let price = crate::price::of(&self.spec.agent, model, "");
+        // What this agent alone has cost.
+        self.usage.charge(price.as_ref(), tokens, false, told);
+        self.crew.count(|usage| {
+            usage.input += tokens.input;
+            usage.output += tokens.output;
+            usage.cached += tokens.cached;
+            usage.charge(price.as_ref(), tokens, false, told);
+            // The service did not say what it took.
+            usage.unpriced |= tokens == Tokens::default() && told.is_none();
+        });
+    }
+
+    /// What the whole session used. The ring shows the main conversation, not a helper's.
+    fn tell_usage(&self) {
+        let main = self.chat.parent.is_none().then_some(self.usage.context);
+        let usage = self.crew.count(|usage| {
+            usage.context = main.unwrap_or(usage.context);
+        });
+        self.io.send(Event::Usage(usage));
     }
 
     /// Model, tools, model, until it has nothing left to call.
@@ -1357,6 +1512,7 @@ impl Loop {
                     other => self.setting(other),
                 }
             }
+            self.hear().await;
             let reply = self.complete().await?;
             let mut message = json!({ "role": "assistant", "content": reply.text });
             if !reply.calls.is_empty() {
@@ -1384,13 +1540,14 @@ impl Loop {
             if reply.calls.is_empty() {
                 let guided = self.chat.parent.is_none()
                     && self.waiting.iter().any(|c| matches!(c, Command::Steer(_)));
-                if guided {
+                if guided || self.hear().await {
                     continue;
                 }
                 return Ok(());
             }
             // With the words that stand before each.
             let mut pictures = Vec::new();
+            let mut hired = HashMap::new();
             stale += 1;
             for (index, call) in reply.calls.iter().enumerate() {
                 // A mode chosen on the card of one call counts for the next.
@@ -1402,7 +1559,16 @@ impl Loop {
                 }
                 let whole = serde_json::from_str::<Value>(&call.arguments).is_ok();
                 let known = pictures.len();
-                let (mut output, malformed) = self.call(call, &mut pictures).await?;
+                if call.name == "run_subagent" && !hired.contains_key(&call.id) {
+                    let next = reply.calls[index..].iter();
+                    let next = next.take_while(|c| c.name == "run_subagent").count();
+                    let work = self.hire_all(&reply.calls[index..index + next]);
+                    hired.extend(Box::pin(work).await?);
+                }
+                let (mut output, malformed) = match hired.remove(&call.id) {
+                    Some(result) => result,
+                    None => self.call(call, &mut pictures).await?,
+                };
                 let malformed = malformed && !(reply.cut && !whole);
                 if reply.cut && !whole && index + 1 == reply.calls.len() {
                     output = "Error: your answer reached the output limit in the middle of this call, so it \
@@ -1432,9 +1598,7 @@ impl Loop {
                 ] }));
             }
             self.forget_pictures();
-            if self.chat.parent.is_none() {
-                self.save();
-            }
+            self.save();
             if bad_calls >= MAX_BAD_CALLS {
                 return Err(anyhow!("The model sent {bad_calls} broken tool calls in a row. Try a model with better tool support.").into());
             }
@@ -1450,6 +1614,18 @@ impl Loop {
         call: &Call,
         pictures: &mut Vec<(String, String)>,
     ) -> Result<(String, bool), Stop> {
+        match self.check(call).await? {
+            Step::Done(output, malformed) => Ok((output, malformed)),
+            Step::Go { args, context } => {
+                let (output, malformed) = self.act(call, &args, pictures).await?;
+                let output = self.finish(call, &args, context, output, malformed).await?;
+                Ok((output, malformed))
+            }
+        }
+    }
+
+    /// Whether a call may happen as far as its form, the hooks and the skills go.
+    async fn check(&mut self, call: &Call) -> Result<Step, Stop> {
         let arguments = if call.arguments.trim().is_empty() {
             "{}"
         } else {
@@ -1466,7 +1642,7 @@ impl Loop {
                     ..Tool::default()
                 };
                 self.show(&call.id, Body::Tool(tool));
-                return Ok((
+                return Ok(Step::Done(
                     format!(
                         "Error: the arguments are not valid JSON ({error}). Send the call again."
                     ),
@@ -1474,8 +1650,14 @@ impl Loop {
                 ));
             }
         };
+        if matches!(call.name.as_str(), "run_subagent" | "read_subagent")
+            && self.spec.agent.no_subagents
+        {
+            return Ok(Step::Done("Error: subagents are switched off.".into(), true));
+        }
         if !self.allowed(&call.name) {
-            return Ok((format!("Error: you may not use {}.", call.name), true));
+            let text = format!("Error: you may not use {}.", call.name);
+            return Ok(Step::Done(text, true));
         }
         let public = public_name(&call.name).to_owned();
         let verdict = self
@@ -1501,12 +1683,27 @@ impl Loop {
             card.status = ToolStatus::Declined;
             card.output = reason.clone();
             self.show(&call.id, Body::Tool(card));
-            return Ok((format!("This may not run: {reason}"), false));
+            return Ok(Step::Done(format!("This may not run: {reason}"), false));
         }
-        let (mut output, malformed) = self.act(call, &args, pictures).await?;
-        for text in verdict.context {
+        Ok(Step::Go {
+            args,
+            context: verdict.context,
+        })
+    }
+
+    /// Adds what hooks have to say about a call that has happened.
+    async fn finish(
+        &mut self,
+        call: &Call,
+        args: &Value,
+        context: Vec<String>,
+        mut output: String,
+        malformed: bool,
+    ) -> Result<String, Stop> {
+        for text in context {
             output.push_str(&format!("\n\n[{text}]"));
         }
+        let public = public_name(&call.name);
         if !malformed && self.last != ToolStatus::Declined {
             let failed = output.starts_with("Error:") || self.last == ToolStatus::Failed;
             let response = json!({
@@ -1516,7 +1713,7 @@ impl Loop {
             let verdict = self
                 .hooks(
                     "PostToolUse",
-                    &public,
+                    public,
                     json!({ "tool_name": public, "tool_input": args, "tool_response": response }),
                 )
                 .await?;
@@ -1524,7 +1721,7 @@ impl Loop {
                 output.push_str(&format!("\n\n[{text}]"));
             }
         }
-        Ok((output, malformed))
+        Ok(output)
     }
 
     async fn act(
@@ -1536,8 +1733,8 @@ impl Loop {
         let text = |key: &str| args[key].as_str().unwrap_or_default().to_owned();
         self.last = ToolStatus::Done;
         match call.name.as_str() {
-            "ask_user" | "write_plan" | "run_subagent" | "delegate" | "save_memory" | "browser"
-            | "computer" | "update_plan"
+            "ask_user" | "write_plan" | "delegate" | "save_memory" | "browser"
+            | "computer" | debug::NAME | "update_plan"
                 if self.chat.parent.is_some() =>
             {
                 return Ok((format!("Error: you may not use {}.", call.name), true));
@@ -1548,19 +1745,30 @@ impl Loop {
                 });
                 return Ok(("Plan updated.".into(), false));
             }
-            "run_subagent" if self.spec.agent.no_subagents => {
-                return Ok(("Error: subagents are switched off.".into(), true));
-            }
             "ask_user" => return self.ask_user(call, args).await,
             "write_plan" => {
                 return self
                     .write_plan(call, &text("title"), &text("content"))
                     .await;
             }
-            "run_subagent" => {
-                return self
-                    .subagent(call, &text("profile"), &text("title"), text("task"), None)
-                    .await;
+            "read_subagent" => {
+                let card = Tool {
+                    name: "Look after a subagent".into(),
+                    title: text("name"),
+                    ..Tool::default()
+                };
+                return Ok(match self.look_after(&text("name")) {
+                    Ok(text) => {
+                        let card = Tool {
+                            status: ToolStatus::Done,
+                            output: text.clone(),
+                            ..card
+                        };
+                        self.show(&call.id, Body::Tool(card));
+                        (text, false)
+                    }
+                    Err(error) => (self.failed(call, card, error), true),
+                });
             }
             "delegate" => return self.delegate(call, &text("title"), text("task")).await,
             "skill" => return self.skill(call, &text("name"), &text("arguments")).await,
@@ -1569,6 +1777,7 @@ impl Loop {
             "browser" if self.spec.browser.is_some() => {
                 return self.browse(call, args, pictures).await;
             }
+            debug::NAME if self.spec.debugger.is_some() => return self.debug(call, args).await,
             "computer" if self.spec.computer.is_some() => {
                 return self.compute(call, args, pictures).await;
             }
@@ -2093,11 +2302,18 @@ impl Loop {
         kind: RequestKind,
     ) -> Result<Answer, Stop> {
         if self.chat.parent.is_some() {
-            let asked = format!("Asked by the subagent {}. {reason}", self.chat.name);
+            let title = self.kept.as_ref().map(|kept| kept.title.as_str());
+            let title = title.filter(|t| !t.is_empty());
+            let title = title.map(|t| format!(" (“{t}”)")).unwrap_or_default();
+            let asked = format!("Asked by the subagent {}{title}. {reason}", self.chat.name);
             reason = asked.trim_end().to_owned();
         }
         self.counter += 1;
-        let id = format!("ask-{}-{}", self.counter, call.id);
+        let mut id = format!("ask-{}-{}", self.counter, call.id);
+        if let Some(agent) = &self.chat.parent {
+            // The answer finds its way by this.
+            id = format!("{agent}/{id}");
+        }
         self.io.send(Event::Request(Request {
             id: id.clone(),
             item: Some(call.id.clone()),
@@ -2110,11 +2326,6 @@ impl Loop {
             match self.io.commands.recv().await {
                 None | Some(Command::Shutdown) => break Err(Stop::Shutdown),
                 Some(Command::Interrupt) => break Err(Stop::Interrupted),
-                Some(Command::StopTask(task)) => {
-                    if self.io.helper.as_ref() == Some(&task) {
-                        break Err(Stop::Helper);
-                    }
-                }
                 Some(Command::Answer { request, answer }) if request == id => break Ok(answer),
                 Some(command) => self.waiting.push_back(command),
             }
@@ -2253,47 +2464,6 @@ impl Loop {
         Ok((text, false))
     }
 
-    async fn subagent(
-        &mut self,
-        call: &Call,
-        profile: &str,
-        title: &str,
-        task: String,
-        model: Option<String>,
-    ) -> Result<(String, bool), Stop> {
-        let profile = profile.strip_prefix("subagent_").unwrap_or(profile);
-        let custom = self.custom.subagents.iter().find(|s| s.name == profile);
-        let mut chat = match (profile, custom) {
-            (_, Some(agent)) => Chat {
-                model: match agent.model.as_deref() {
-                    None => self.fast_model().or_else(|| self.model().ok()),
-                    Some(name) => known_model(name).or_else(|| self.model().ok()),
-                },
-                tools: agent.tools.clone(),
-                role: Some(agent.prompt.clone()),
-                ..Chat::default()
-            },
-            ("explore", _) => Chat {
-                model: self.fast_model().or_else(|| self.model().ok()),
-                read_only: true,
-                role: Some("You are a research helper for a coding agent. Find what you are asked for and report it with file paths and line numbers.".into()),
-                ..Chat::default()
-            },
-            ("general", _) => Chat {
-                model: self.model().ok(),
-                role: Some("You are a helper for a coding agent. Do the task and report briefly what you did and what you checked.".into()),
-                ..Chat::default()
-            },
-            _ => return Ok((format!("Error: there is no subagent named {profile}."), true)),
-        };
-        chat.model = model.or(chat.model);
-        // What the skill of the main conversation allows is not for others.
-        let following = std::mem::take(&mut self.following);
-        let (text, _) = self.helper(call, profile, title, task, chat).await;
-        self.following = following;
-        Ok((text?, false))
-    }
-
     async fn delegate(
         &mut self,
         call: &Call,
@@ -2305,90 +2475,19 @@ impl Loop {
         };
         let chat = Chat {
             model: Some(sidekick.clone()),
+            name: SIDEKICK.into(),
             messages: std::mem::take(&mut self.sidekick),
             role: Some("You are the sidekick of a lead engineer. Carry out their instructions exactly, check the result by building or testing, and report briefly.".into()),
+            depth: self.chat.depth + 1,
             ..Chat::default()
         };
-        let (text, messages) = self.helper(call, "sidekick", title, task, chat).await;
-        // Also after a stop, so that it knows what it did.
-        self.sidekick = messages;
-        Ok((text?, false))
-    }
-
-    /// Runs a conversation of its own below this tool call and returns its last words.
-    async fn helper(
-        &mut self,
-        call: &Call,
-        name: &str,
-        title: &str,
-        task: String,
-        mut chat: Chat,
-    ) -> (Result<String, Stop>, Vec<Value>) {
-        let mut card = Tool {
-            name: "Agent".into(),
-            title: if title.is_empty() {
-                name.into()
-            } else {
-                format!("{title} ({name})")
-            },
-            tool: ToolKind::Agent,
-            input: json!({ "task": task }),
-            ..Tool::default()
+        let kept = Kept {
+            profile: SIDEKICK.into(),
+            chat,
+            ..Kept::default()
         };
-        self.show(&call.id, Body::Tool(card.clone()));
-        chat.parent = Some(call.id.clone());
-        chat.name = name.to_owned();
-        chat.messages
-            .push(json!({ "role": "user", "content": task }));
-        let work = Work {
-            id: call.id.clone(),
-            title: card.title.clone(),
-            agent: true,
-        };
-        self.io.helper = Some(call.id.clone());
-        self.io.send(Event::Tasks { tasks: vec![work] });
-        let outer = std::mem::replace(&mut self.chat, chat);
-        let result = Box::pin(self.steps()).await;
-        self.io.helper = None;
-        self.io.send(Event::Tasks { tasks: vec![] });
-        self.close_open_calls();
-        let inner = std::mem::replace(&mut self.chat, outer);
-        let mut last = String::new();
-        for message in inner.messages.iter().rev() {
-            let text = message["content"].as_str().unwrap_or_default();
-            if message["role"] == "assistant" && !text.is_empty() {
-                last.insert_str(0, text);
-            } else if !last.is_empty() && text != CONTINUE {
-                break;
-            }
-        }
-        if last.is_empty() {
-            last = "It finished without a report.".into();
-        }
-        let text = match result {
-            Ok(()) => {
-                card.status = ToolStatus::Done;
-                last
-            }
-            Err(Stop::Failed(error)) => {
-                card.status = ToolStatus::Failed;
-                format!("Error: {error:#}\nIts last words: {last}")
-            }
-            Err(Stop::Helper) => {
-                card.status = ToolStatus::Stopped;
-                format!(
-                    "The user stopped this subagent. Do not start it again unasked. Its last words: {last}"
-                )
-            }
-            Err(stop) => {
-                card.status = ToolStatus::Stopped;
-                self.show(&call.id, Body::Tool(card));
-                return (Err(stop), inner.messages);
-            }
-        };
-        card.output = text.clone();
-        self.show(&call.id, Body::Tool(card));
-        (Ok(text), inner.messages)
+        let work = self.have_done(call, kept, title, task);
+        Ok((Box::pin(work).await?, false))
     }
 
     async fn skill(
@@ -2415,10 +2514,14 @@ impl Loop {
             Ok(text) => text,
             Err(error) => return Ok((self.failed(call, card, error), false)),
         };
-        if let Some(profile) = skill.agent.clone().filter(|_| self.chat.parent.is_none()) {
+        if let Some(profile) = skill.agent.clone().filter(|_| self.chat.parent.is_none() && self.may_hire()) {
             let model = skill.model.as_deref().and_then(known_model);
-            let work = self.subagent(call, &profile, &skill.name, text, model);
-            return Box::pin(work).await;
+            let kept = match self.new_member(&profile, model) {
+                Ok(kept) => kept,
+                Err(error) => return Ok((self.failed(call, card, error), true)),
+            };
+            let work = self.have_done(call, kept, &skill.name, text);
+            return Ok((Box::pin(work).await?, false));
         }
         self.show(&call.id, Body::Tool(card));
         if self.chat.parent.is_none() {
@@ -2545,6 +2648,48 @@ impl Loop {
         }
     }
 
+    async fn debug(&mut self, call: &Call, args: &Value) -> Result<(String, bool), Stop> {
+        let Some(hub) = self.spec.debugger.clone() else {
+            return Ok(("Error: there is no debugger.".into(), true));
+        };
+        let (session, folder) = (self.spec.session.clone(), self.spec.cwd.clone());
+        let mut card = debug::card(args);
+        self.show(&call.id, Body::Tool(card.clone()));
+        let action = args["action"].as_str().unwrap_or_default();
+        if self.read_only() && !debug::only_looks(action) {
+            card.status = ToolStatus::Declined;
+            self.show(&call.id, Body::Tool(card));
+            return Ok(("Not allowed: you can only read right now.".into(), false));
+        }
+        let subject = debug::subject(args);
+        let need = Need {
+            subject: Subject::Tool(subject.clone()),
+            free: hub.is_free(&folder, &session, args),
+            risk: Risk::Unsure,
+            title: debug::QUESTION.into(),
+            reason: String::new(),
+            kind: RequestKind::Other {
+                subject,
+                detail: debug::told(args),
+            },
+        };
+        if let Err(refusal) = self.approve(call, args, need).await? {
+            card.status = ToolStatus::Declined;
+            self.show(&call.id, Body::Tool(card));
+            return Ok((refusal, false));
+        }
+        let work = hub.act(&folder, &session, args);
+        match stoppable(&mut self.io, &mut self.waiting, work).await? {
+            Ok(text) => {
+                card.status = ToolStatus::Done;
+                card.output = text.clone();
+                self.show(&call.id, Body::Tool(card));
+                Ok((text, false))
+            }
+            Err(error) => Ok((self.failed(call, card, error), false)),
+        }
+    }
+
     async fn compute(
         &mut self,
         call: &Call,
@@ -2572,8 +2717,11 @@ impl Loop {
                     subject: String::new(),
                     detail: computer.detail(args),
                 };
-                let answer = self.ask(call, title.into(), String::new(), kind).await?;
-                granted(answer)
+                let answer = granted(self.ask(call, title.into(), String::new(), kind).await?);
+                if answer.is_ok() && title == crate::computer::AGAIN {
+                    computer.allow(&session);
+                }
+                answer
             }
             Gate::Closed => Err(FORBIDDEN.into()),
             _ => {
@@ -2636,14 +2784,14 @@ impl Loop {
         args: &Value,
         pictures: &mut Vec<(String, String)>,
     ) -> Result<(String, bool), Stop> {
-        let found = self.servers.iter().enumerate().find_map(|(n, server)| {
+        let found = self.servers.iter().find_map(|server| {
             server.tools.iter().find_map(|tool| {
                 let tool = tool["name"].as_str()?;
                 (mcp_name(&server.name, tool) == call.name)
-                    .then(|| (n, server.name.clone(), tool.to_owned()))
+                    .then(|| (server.clone(), server.name.clone(), tool.to_owned()))
             })
         });
-        let Some((index, server, tool)) = found.filter(|_| !self.read_only()) else {
+        let Some((client, server, tool)) = found.filter(|_| !self.read_only()) else {
             return Ok((
                 format!("Error: there is no tool named {}.", call.name),
                 true,
@@ -2676,8 +2824,6 @@ impl Loop {
             self.show(&call.id, Body::Tool(card));
             return Ok((refusal, false));
         }
-        // Out of the list, so that a question of the server can be put to the person meanwhile.
-        let mut client = self.servers.remove(index);
         let result = self.with_questions(
             call,
             &server,
@@ -2685,7 +2831,6 @@ impl Loop {
             asked,
         );
         let result = result.await;
-        self.servers.insert(index, client);
         match result? {
             Ok(mcp::Answer {
                 text,
@@ -2842,12 +2987,10 @@ impl Loop {
         self.chat.messages.extend(task.map(|(_, message)| message));
         self.chat.messages.extend(rest);
         self.chat.told.clear();
-        self.usage.context = 0;
         // About right, until the next answer brings the real number.
-        self.io.send(Event::Usage(Usage {
-            context: fixed + written(&self.chat.messages),
-            ..self.usage
-        }));
+        self.usage.context = fixed + written(&self.chat.messages);
+        self.tell_usage();
+        self.usage.context = 0;
         self.io.send(Event::notice(
             Level::Info,
             "The earlier conversation was condensed to a summary.",
@@ -2913,7 +3056,7 @@ impl Loop {
         // Rough: four characters per token.
         let estimate = |messages: &[Value]| messages.iter().map(length).sum::<u64>() / 4;
         let all = &self.chat.messages;
-        let size = if self.chat.parent.is_none() && self.usage.context > 0 {
+        let size = if self.usage.context > 0 {
             // The server counted up to its last answer.
             let answer = all.iter().rposition(|m| m["role"] == "assistant");
             self.usage.context + estimate(&all[answer.map_or(0, |n| n + 1)..])
@@ -2973,7 +3116,7 @@ impl Loop {
             };
             let status = response.status();
             if status.is_success() {
-                match self.stream(response, breaks < MAX_BREAKS).await? {
+                match self.stream(response, &model, breaks < MAX_BREAKS).await? {
                     Ok(reply) => return Ok(reply),
                     Err(error) => self.pause(&mut breaks, &error).await?,
                 }
@@ -3067,6 +3210,7 @@ impl Loop {
     async fn stream(
         &mut self,
         response: reqwest::Response,
+        model: &str,
         again: bool,
     ) -> Result<Result<Reply, anyhow::Error>, Stop> {
         self.counter += 1;
@@ -3125,6 +3269,15 @@ impl Loop {
                 finished |= self.delta(&prefix, &value, &mut reply);
             }
         };
+        if reply.usage.is_object() {
+            let (tokens, cost) = spent(&reply.usage);
+            self.charge(model, tokens, cost);
+            self.usage.context = tokens.input + tokens.output;
+            self.tell_usage();
+        } else if !reply.text.is_empty() || !reply.calls.is_empty() {
+            self.crew.count(|usage| usage.unpriced = true);
+            self.tell_usage();
+        }
         // Keep what was already shown when the turn is stopped halfway.
         if let Err(stop) = result {
             if broken && again {
@@ -3152,20 +3305,11 @@ impl Loop {
         }
         reply.calls.retain(|c| !c.name.is_empty());
         // Some servers send no id, or start again from the same one in every answer.
-        let used = |id: &str| {
-            self.chat
-                .messages
-                .iter()
-                .flat_map(|m| m["tool_calls"].as_array())
-                .flatten()
-                .any(|c| c["id"] == id)
-        };
-        let mut seen = HashSet::new();
+        let used = |id: &str| call_ids(&self.chat.messages).any(|used| used == id);
         for (index, call) in reply.calls.iter_mut().enumerate() {
-            if call.id.is_empty() || used(&call.id) || seen.contains(&call.id) {
+            if call.id.is_empty() || used(&call.id) || !self.crew.is_new(&call.id) {
                 call.id = format!("{prefix}-call{index}");
             }
-            seen.insert(call.id.clone());
         }
         Ok(Ok(reply))
     }
@@ -3192,16 +3336,8 @@ impl Loop {
     fn delta(&mut self, prefix: &str, value: &Value, reply: &mut Reply) -> bool {
         let usage = &value["usage"];
         if usage.is_object() {
-            let n = |v: &Value| v.as_u64().unwrap_or(0);
-            let (input, output) = (n(&usage["prompt_tokens"]), n(&usage["completion_tokens"]));
-            self.usage.input += input;
-            self.usage.output += output;
-            self.usage.cached += n(&usage["prompt_tokens_details"]["cached_tokens"]);
-            // The ring shows the main conversation, not a helper's.
-            if self.chat.parent.is_none() {
-                self.usage.context = input + output;
-            }
-            self.io.send(Event::Usage(self.usage));
+            // Some servers count again with every piece, so only the last one is true.
+            reply.usage = usage.clone();
         }
         let choice = &value["choices"][0];
         let delta = &choice["delta"];

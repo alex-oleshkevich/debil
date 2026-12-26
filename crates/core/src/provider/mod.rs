@@ -52,6 +52,8 @@ pub struct SessionSpec {
     /// Notes our own agent keeps about this project.
     pub memory_file: PathBuf,
     pub browser: Option<Arc<crate::browser::Hub>>,
+    /// The debugger the person sees too.
+    pub debugger: Option<Arc<crate::debug::Hub>>,
     /// The person lets agents use this computer.
     pub computer: Option<Arc<crate::computer::Computer>>,
     /// Sign-ins to MCP servers.
@@ -204,8 +206,6 @@ pub async fn renew_logins(logins: &Arc<Logins>, servers: &[McpServer]) {
 pub struct Io {
     pub commands: UnboundedReceiver<Command>,
     pub events: UnboundedSender<Event>,
-    /// The subagent our own agent waits for, by the id of its card.
-    pub helper: Option<String>,
 }
 
 impl Io {

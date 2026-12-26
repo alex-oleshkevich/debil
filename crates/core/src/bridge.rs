@@ -1,5 +1,5 @@
-//! An MCP server of our own, so agents that bring their own loop can use the browser panel
-//! and, if the person lets them, this computer.
+//! An MCP server of our own, so agents that bring their own loop can use the browser panel, the
+//! debugger and, if the person lets them, this computer.
 //!
 //! The agent starts `debil --mcp`, which only passes lines on to this process. Here the
 //! call is checked against the rules and the mode, the same way for every agent.
@@ -7,6 +7,7 @@
 use crate::browser::{self, Hub};
 use crate::computer::{self, Computer, Gate};
 use crate::config::Backend;
+use crate::debug;
 use crate::customize::{McpConfig, McpServer, Scope};
 use crate::event::*;
 use crate::provider::SessionSpec;
@@ -38,13 +39,31 @@ pub fn own(name: &str) -> Option<&str> {
 pub fn card(tool: &str, args: &Value) -> Tool {
     match tool {
         computer::NAME => computer::card(args),
+        debug::NAME => debug::card(args),
         _ => browser::card(args, ""),
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    Browser,
+    Computer,
+    Debugger,
+}
+
+impl Use {
+    fn of(name: &str) -> Option<Self> {
+        match name {
+            "browser" => Some(Use::Browser),
+            computer::NAME => Some(Use::Computer),
+            debug::NAME => Some(Use::Debugger),
+            _ => None,
+        }
+    }
+}
+
 pub struct Call {
-    /// Uses the computer and not the browser.
-    computer: bool,
+    what: Use,
     args: Value,
     /// Where in the browser it does something.
     site: String,
@@ -56,10 +75,12 @@ pub struct Bridge {
     pub server: McpServer,
     calls: UnboundedReceiver<Call>,
     /// The call that waits for the person, with its request id.
-    asking: Option<(String, Call)>,
+    asking: Option<(String, Call, bool)>,
     running: JoinSet<()>,
     hub: Option<Arc<Hub>>,
     computer: Option<Arc<Computer>>,
+    debugger: Option<Arc<debug::Hub>>,
+    folder: PathBuf,
     session: String,
     counter: usize,
     _listener: JoinSet<()>,
@@ -68,14 +89,15 @@ pub struct Bridge {
 impl Bridge {
     /// `None` for an agent that needs none, or if there is nothing to offer.
     pub async fn open(spec: &SessionSpec) -> Option<Self> {
-        let nothing = spec.browser.is_none() && spec.computer.is_none();
+        let nothing =
+            spec.browser.is_none() && spec.computer.is_none() && spec.debugger.is_none();
         if nothing || spec.agent.backend == Backend::OpenAi {
             return None;
         }
         match Self::listen(spec).await {
             Ok(bridge) => Some(bridge),
             Err(error) => {
-                log::error!("the agent gets no browser and no computer: {error:#}");
+                log::error!("the agent gets no browser, no debugger and no computer: {error:#}");
                 None
             }
         }
@@ -84,6 +106,7 @@ impl Bridge {
     async fn listen(spec: &SessionSpec) -> Result<Self> {
         let tools = [
             spec.browser.as_ref().map(|_| browser::definition()),
+            spec.debugger.as_ref().map(|_| debug::definition()),
             spec.computer.as_ref().map(|_| computer::definition()),
         ];
         let tools: Vec<Value> = tools.into_iter().flatten().map(offer).collect();
@@ -125,6 +148,8 @@ impl Bridge {
             running: JoinSet::new(),
             hub: spec.browser.clone(),
             computer: spec.computer.clone(),
+            debugger: spec.debugger.clone(),
+            folder: spec.cwd.clone(),
             session: spec.session.clone(),
             counter: 0,
             _listener: accept,
@@ -148,20 +173,27 @@ impl Bridge {
         spec: &SessionSpec,
         events: &UnboundedSender<Event>,
     ) {
-        if let (Some(hub), false) = (&self.hub, call.computer) {
+        if let (Some(hub), Use::Browser) = (&self.hub, call.what) {
             call.args = hub.settle_on(&self.session, call.args);
             call.site = hub.site(&self.session, &call.args);
         }
         let action = call.args["action"].as_str().unwrap_or_default();
-        let (looks, free, subject, title, detail) = match (&self.hub, &self.computer) {
-            (_, Some(computer)) if call.computer => (
+        let (looks, free, subject, title, detail) = match call.what {
+            Use::Computer if let Some(computer) = &self.computer => (
                 computer::only_looks(action),
                 false,
                 computer::SUBJECT.to_owned(),
                 computer::QUESTION.to_owned(),
                 computer.detail(&call.args),
             ),
-            (Some(hub), _) if !call.computer => {
+            Use::Debugger if let Some(hub) = &self.debugger => (
+                debug::only_looks(action),
+                hub.is_free(&self.folder, &self.session, &call.args),
+                debug::subject(&call.args),
+                debug::QUESTION.to_owned(),
+                debug::told(&call.args),
+            ),
+            Use::Browser if let Some(hub) = &self.hub => {
                 let site = &call.site;
                 (
                     browser::only_looks(action),
@@ -187,7 +219,7 @@ impl Bridge {
                 .send(Err("Not allowed: you can only read right now.".into()));
             return;
         }
-        let gate = match self.computer.as_ref().filter(|_| call.computer) {
+        let gate = match self.computer.as_ref().filter(|_| call.what == Use::Computer) {
             Some(computer) => computer.gate(spec, mode, &call.args).await,
             None => Gate::Open,
         };
@@ -221,6 +253,7 @@ impl Bridge {
     ) {
         self.counter += 1;
         let id = format!("own-{}", self.counter);
+        let again = title == computer::AGAIN;
         let _ = events.send(Event::Request(Request {
             id: id.clone(),
             item: None,
@@ -229,23 +262,30 @@ impl Bridge {
             kind: RequestKind::Other { subject, detail },
             options: vec![],
         }));
-        self.asking = Some((id, call));
+        self.asking = Some((id, call, again));
     }
 
     fn run(&mut self, call: Call) {
         let (hub, computer) = (self.hub.clone(), self.computer.clone());
+        let (debugger, folder) = (self.debugger.clone(), self.folder.clone());
         let session = self.session.clone();
         self.running.spawn(async move {
             let Call {
-                computer: screen,
+                what,
                 args,
                 site,
                 mut reply,
             } = call;
             let work = async {
-                match (&hub, &computer) {
-                    (_, Some(computer)) if screen => computer.act(&session, &args).await,
-                    (Some(hub), _) => hub.act(&session, &args, &site).await,
+                match what {
+                    Use::Computer if let Some(computer) = &computer => {
+                        computer.act(&session, &args).await
+                    }
+                    Use::Browser if let Some(hub) = &hub => hub.act(&session, &args, &site).await,
+                    Use::Debugger if let Some(debugger) = &debugger => {
+                        let text = debugger.act(&folder, &session, &args).await?;
+                        Ok((text, None))
+                    }
                     _ => Err(anyhow::anyhow!("There is no such tool.")),
                 }
             };
@@ -260,14 +300,17 @@ impl Bridge {
 
     /// True if the answer was for one of these calls.
     pub fn answer(&mut self, id: &str, answer: &Answer, events: &UnboundedSender<Event>) -> bool {
-        let Some((_, call)) = self.asking.take_if(|(asked, _)| asked == id) else {
+        let Some((_, call, again)) = self.asking.take_if(|(asked, ..)| asked == id) else {
             return false;
         };
         let _ = events.send(Event::RequestClosed { id: id.into() });
         let refusal = match answer {
             Answer::Allow { .. } => {
-                if let Some(hub) = self.hub.as_ref().filter(|_| !call.computer) {
+                if let Some(hub) = self.hub.as_ref().filter(|_| call.what == Use::Browser) {
                     hub.allow(&self.session, &call.site);
+                }
+                if let Some(computer) = self.computer.as_ref().filter(|_| again) {
+                    computer.allow(&self.session);
                 }
                 self.run(call);
                 return true;
@@ -283,7 +326,7 @@ impl Bridge {
 
     /// Nobody waits for these answers any more.
     pub fn end_turn(&mut self, events: &UnboundedSender<Event>) {
-        if let Some((id, _)) = self.asking.take() {
+        if let Some((id, ..)) = self.asking.take() {
             let _ = events.send(Event::RequestClosed { id });
         }
     }
@@ -326,10 +369,12 @@ async fn serve(stream: TcpStream, secret: String, tools: Arc<Value>, calls: Unbo
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": *tools })),
-            "tools/call" if params["name"] == "browser" || params["name"] == computer::NAME => {
+            "tools/call"
+                if let Some(what) = Use::of(params["name"].as_str().unwrap_or_default()) =>
+            {
                 let (reply, answer) = oneshot::channel();
                 let _ = calls.send(Call {
-                    computer: params["name"] == computer::NAME,
+                    what,
                     args: params["arguments"].clone(),
                     site: String::new(),
                     reply,

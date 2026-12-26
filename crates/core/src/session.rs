@@ -7,8 +7,7 @@ use crate::provider::SessionSpec;
 use crate::rules::{Effect, Rule, RuleStore, Subject, decide_in};
 use crate::runtime::{Handle, Runtime};
 use crate::store::{LastTurn, SessionMeta, Store, Team, Tuning, now};
-use std::collections::{BTreeSet, HashMap};
-use std::ops::Range;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -290,7 +289,21 @@ impl Session {
         })
     }
 
+    /// The session has cost as much as it may.
+    pub fn is_over(&self) -> bool {
+        let cost = self.meta.usage.cost.unwrap_or(0.);
+        self.meta.limit.is_some_and(|limit| cost >= limit)
+    }
+
+    /// Work that a limit stopped can go on with a new one.
+    pub fn set_limit(&mut self, limit: Option<f64>, store: &Store) {
+        self.meta.limit = limit;
+        self.meta.limit_hit &= self.is_over();
+        self.save_meta(store);
+    }
+
     fn begin_turn(&mut self) {
+        self.meta.limit_hit = false;
         self.turn_started = Some(Instant::now());
         self.waited = 0;
         self.meta.last_turn = Some(LastTurn {
@@ -307,6 +320,9 @@ impl Session {
         used.cached = used.cached.saturating_sub(before.cached);
         used.output = used.output.saturating_sub(before.output);
         used.cost = used.cost.map(|c| (c - before.cost.unwrap_or(0.)).max(0.));
+        // ponytail: a turn with a cost counts as priced if an earlier one was not; count both kinds
+        // of requests in `Usage` if one turn ever mixes them often.
+        used.unpriced &= !before.unpriced || used.cost.unwrap_or(0.) == 0.;
         Some((turn.seconds, used))
     }
 
@@ -387,8 +403,13 @@ impl Session {
         if let When::Place(n) = when {
             self.unqueue(n);
         }
-        // Whatever was asked before a restart is settled by going on.
-        self.requests.clear();
+        if self.is_over() {
+            // It goes out once there is a higher limit.
+            self.enqueue(self.meta.queue.len(), prompt);
+            self.meta.limit_hit = true;
+            self.save_meta(store);
+            return None;
+        }
         self.start_turn(prompt, agent, store, rules, runtime)
     }
 
@@ -473,6 +494,8 @@ impl Session {
         {
             return None;
         }
+        // Nobody waits for the answers to what the old process asked.
+        self.requests.clear();
         // What it said last was about the agent before this one, and a server or a container
         // can take a while.
         self.status_line = match crate::host::of(&self.meta.cwd) {
@@ -481,11 +504,22 @@ impl Session {
         };
         let mut spec = self.spec(agent, store, rules, runtime);
         spec.browser = runtime.browser.clone().filter(|hub| hub.available());
+        if let Some(hub) = &spec.browser {
+            hub.belongs(&self.meta.id, &self.meta.cwd);
+        }
         spec.computer = runtime.computer.clone();
+        spec.debugger = runtime.debugger.clone();
         self.default_model = agent.model.clone();
         self.used = match agent.backend {
             Backend::Claude | Backend::OpenAi => self.meta.usage,
-            _ => Usage::default(),
+            // The cost is ours to add up, or that of an agent before this one.
+            Backend::Codex => Usage {
+                cost: self.meta.usage.cost,
+                estimated: self.meta.usage.estimated,
+                unpriced: self.meta.usage.unpriced,
+                ..Usage::default()
+            },
+            Backend::Acp => Usage::default(),
         };
         let Handle { commands, events } = runtime.start(spec);
         let _ = commands.send(Command::Prompt(prompt.full()));
@@ -500,8 +534,13 @@ impl Session {
         rules: &Arc<RuleStore>,
         runtime: &Runtime,
     ) -> SessionSpec {
+        // The list of a server may be older than ours.
+        let prices = crate::price::all(agent);
         SessionSpec {
-            agent: agent.clone(),
+            agent: Agent {
+                prices,
+                ..agent.clone()
+            },
             cwd: self.meta.cwd.clone(),
             extra: self.meta.extra.iter().map(|e| e.dir.clone()).collect(),
             project: self.meta.project().into(),
@@ -521,6 +560,7 @@ impl Session {
             tuning: self.meta.tuning.clone(),
             memory_file: store.memory_file(self.meta.project()),
             browser: None,
+            debugger: None,
             computer: None,
             logins: runtime.logins.clone(),
             bridge: None,
@@ -557,7 +597,7 @@ impl Session {
 
     /// The next queued message, if the session is free to take it.
     pub fn next_prompt(&mut self, store: &Store) -> Option<Prompt> {
-        if self.meta.in_turn {
+        if self.meta.in_turn || self.is_over() {
             return None;
         }
         if self.editing == Some(0) && !self.meta.queue.is_empty() {
@@ -616,6 +656,10 @@ impl Session {
     fn pursue_goal(&mut self, store: &Store) -> Option<Prompt> {
         let goal = self.meta.goal.clone()?;
         if self.meta.last_end != Some(TurnEnd::Completed) {
+            return None;
+        }
+        // The agent hears of it when they are done, and goes on by itself.
+        if self.tasks.iter().any(|task| task.agent) {
             return None;
         }
         if self
@@ -802,11 +846,11 @@ impl Session {
     }
 
     /// Milliseconds the agent waited for answers during these items.
-    pub fn waited(&self, items: Range<usize>) -> u64 {
-        let now = self.waiting.filter(|_| items.end == self.items.len());
+    pub fn waited(&self, items: impl IntoIterator<Item = usize>, live: bool) -> u64 {
+        let now = self.waiting.filter(|_| live);
         let now = now.map_or(0, |since| millis().saturating_sub(since));
-        let items = self.items.get(items).unwrap_or_default();
-        now + items.iter().map(|i| i.waited).sum::<u64>()
+        let items = items.into_iter().filter_map(|index| self.items.get(index));
+        now + items.map(|i| i.waited).sum::<u64>()
     }
 
     pub fn set_mode(&mut self, mode: Mode, store: &Store) {
@@ -920,6 +964,19 @@ impl Session {
         self.tell(Command::StopTask(id));
     }
 
+    /// Lets a subagent go on in the background, so that the agent need not wait for it.
+    pub fn move_task(&mut self, id: String) {
+        self.tell(Command::TaskBehind(id));
+    }
+
+    /// Ends the turn and everything beside it.
+    pub fn stop_all(&mut self, store: &Store) {
+        self.stop(store);
+        for task in &self.tasks {
+            self.tell(Command::StopTask(task.id.clone()));
+        }
+    }
+
     /// Ends the agent process. The session can be continued later.
     pub fn close(&mut self) {
         self.tell(Command::Shutdown);
@@ -982,6 +1039,11 @@ impl Session {
                     self.begin_turn();
                     self.meta.last_end = None;
                     self.save_meta(store);
+                    // It began by itself with the report of a subagent.
+                    if self.is_over() {
+                        self.meta.limit_hit = true;
+                        self.stop_all(store);
+                    }
                 }
             }
             Event::Snapshot { dir, tree } => {
@@ -1014,7 +1076,18 @@ impl Session {
                     usage.window = self.meta.usage.window;
                 }
                 usage.cost = usage.cost.or(self.meta.usage.cost);
+                usage.estimated |= self.used.estimated;
+                usage.unpriced |= self.used.unpriced;
                 self.meta.usage = usage;
+                let agents = self.tasks.iter().any(|task| task.agent);
+                if self.is_over() && !self.meta.limit_hit && (self.meta.in_turn || agents) {
+                    self.meta.limit_hit = true;
+                    if !self.meta.in_turn {
+                        self.push(over_limit(self.meta.limit));
+                        self.flush(store);
+                    }
+                    self.stop_all(store);
+                }
             }
             Event::TurnEnded { end } => {
                 self.end_turn(end, store);
@@ -1180,6 +1253,10 @@ impl Session {
         };
         match &end {
             TurnEnd::Failed(error) => self.push(Event::notice(Level::Error, error.clone())),
+            // The last answer may have been what it cost.
+            TurnEnd::Interrupted | TurnEnd::Completed if self.meta.limit_hit => {
+                self.push(over_limit(self.meta.limit));
+            }
             TurnEnd::Interrupted => self.push(Event::notice(Level::Info, "Stopped")),
             TurnEnd::Completed => {}
         }
@@ -1219,9 +1296,15 @@ impl Session {
     }
 
     fn close_open_tools(&mut self, status: ToolStatus) {
+        // Those go on, with everything below them.
+        let mut busy: HashSet<String> = self.tasks.iter().map(|t| t.id.clone()).collect();
         for (index, item) in self.items.iter_mut().enumerate() {
+            if item.parent.as_ref().is_some_and(|p| busy.contains(p)) {
+                busy.insert(item.id.clone());
+            }
             if let Body::Tool(tool) = &mut item.body
                 && tool.status == ToolStatus::Running
+                && !busy.contains(&item.id)
             {
                 tool.status = status;
                 self.dirty.insert(index);
@@ -1361,6 +1444,14 @@ pub fn millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(1)
+}
+
+fn over_limit(limit: Option<f64>) -> Event {
+    let limit = limit.unwrap_or(0.);
+    Event::notice(
+        Level::Warning,
+        format!("Stopped, because this session has reached its limit of ${limit}"),
+    )
 }
 
 fn user_item(prompt: &Prompt) -> Event {
@@ -1889,6 +1980,34 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_stops_the_work_until_it_is_raised() {
+        let mut f = fixture();
+        let cost = |cost| {
+            Event::Usage(Usage {
+                cost: Some(cost),
+                ..Usage::default()
+            })
+        };
+        f.session.meta.limit = Some(1.);
+        f.session.meta.in_turn = true;
+        f.session.begin_turn();
+        f.session.meta.queue.push("next".into());
+        f.apply(cost(0.9));
+        assert!(!f.session.is_over() && !f.session.is_stopping());
+        f.apply(cost(1.));
+        assert!(f.session.is_stopping());
+        f.apply(Event::TurnEnded {
+            end: TurnEnd::Interrupted,
+        });
+        let last = f.session.items.last().map(|i| i.body.clone());
+        assert!(matches!(last, Some(Body::Notice { text, .. }) if text.contains("limit of $1")));
+        assert!(f.session.meta.limit_hit && f.session.next_prompt(&f.store).is_none());
+        f.session.set_limit(Some(2.), &f.store);
+        f.session.meta.queue_paused = false;
+        assert_eq!(f.session.next_prompt(&f.store).unwrap().text, "next");
+    }
+
+    #[test]
     fn a_first_message_that_was_refused_is_known() {
         let mut f = fixture();
         f.session.push(user_item(&"hi".into()));
@@ -1999,7 +2118,7 @@ mod tests {
         f.apply(command("1", "make"));
         assert!(f.session.waiting.is_some());
         f.session.waiting = Some(millis() - 5000);
-        assert!(f.session.waited(0..1) >= 5000, "it still waits");
+        assert!(f.session.waited(0..1, true) >= 5000, "it still waits");
         f.apply(Event::RequestClosed { id: "1".into() });
         assert!(f.session.waiting.is_none());
         assert!((5000..6000).contains(&f.session.items[0].waited));
@@ -2010,7 +2129,7 @@ mod tests {
                 text: "I asked".into(),
             },
         ));
-        assert!(f.session.waited(0..1) >= 5000);
+        assert!(f.session.waited(0..1, true) >= 5000);
         let end = TurnEnd::Completed;
         f.apply(Event::TurnEnded { end });
         assert_eq!(f.session.spent().unwrap().0, 0);

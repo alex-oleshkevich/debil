@@ -3,9 +3,12 @@
 use crate::changes::Changes;
 use crate::codemap_view::CodemapView;
 use crate::csv_view::{self, is_table};
+use crate::debugger::{self, DebugPanel, Dots, menu_beside};
 use crate::diagram::diagram;
 use crate::explorer::{DraggedFile, file_menu};
-use crate::inline::{Marks, Rewrite, overlay};
+use crate::edit::Edit;
+use crate::inline::{Marks, Rewrite, follow, overlay, part_buttons};
+use crate::lens::{self, Lens};
 use crate::language::{self, Found, Ghost, Helper, Shown};
 use crate::model::{Model, ModelEvent};
 use crate::next_edit::NextEdit;
@@ -13,7 +16,8 @@ use crate::page::{Finder, is_diagram};
 use crate::pdf_view::{self, PdfView, is_pdf};
 use crate::picture::{PictureView, Source};
 use crate::player::{Player, is_media};
-use crate::review_bar::{self, ReviewBar};
+use crate::review_bar::ReviewBar;
+use crate::editor_pages::Pages;
 use crate::session_view::SessionView;
 use crate::shell::{agree, confirm, save_or_lose};
 use crate::symbols::Explained;
@@ -22,12 +26,14 @@ use crate::theme::palette;
 use crate::ui::*;
 use crate::wiki::{OpenLink, WikiView};
 use crate::{
-    AddToChat, CloseTab, CycleMode, FindText, FindUses, FormatFile, GoToLine, GoToSymbol,
+    AcceptPart, AddToChat, CloseTab, NextPart, PreviousPart, RejectPart, CycleMode, FindText, FindUses, FormatFile, GoToLine, GoToSymbol,
     InlineCommand, NextChange, OpenFolder, PreviousChange, RenameSymbol, SaveFile, SmartPaste,
-    StopTurn, ToggleTerminal,
+    OpenBrowser, StopTurn, ToggleTerminal,
 };
 use debil_core::config::Backend;
-use debil_core::event::Level;
+use debil_core::debug::Step;
+use debil_core::diff::Place;
+use debil_core::event::{Level, Prompt};
 use debil_core::host;
 use debil_core::session::workspace_name;
 use debil_core::tools;
@@ -40,7 +46,7 @@ use gpui_kit::component::input::{
     TabSize, ToggleCodeActions,
 };
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::text::TextViewState;
@@ -59,6 +65,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// How long nobody has typed before the functions are looked for again.
+const LENSES: std::time::Duration = std::time::Duration::from_millis(1200);
 /// How often to look whether files have arrived on another computer.
 pub const SAVING: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -85,9 +93,13 @@ pub(crate) struct OpenFile {
     pub private: Rc<Cell<bool>>,
     /// Where the edit goes that Tab offers.
     pub mark: RangeDecorationCollection,
-    /// Lines the agent changed.
-    changed: review_bar::Marks,
-    _tint: LineDecorationCollection,
+    /// Places the agent changed.
+    pub changed: Vec<Place>,
+    /// Functions with buttons above them.
+    pub lenses: Vec<Lens>,
+    pub _lenses: Task<()>,
+    /// The text that these and the breakpoints belong to.
+    pub seen: SharedString,
     /// Cursor and length of the text when grey text was put after the cursor.
     pub inline: Shown,
     /// A language server was told about it.
@@ -108,12 +120,17 @@ pub(crate) struct OpenFile {
     /// Time and size on disk when it was read last. `None` reads it again.
     stamp: Option<(u64, u64)>,
     pub dirty: bool,
+    /// The breakpoints before the first edit that is not saved.
+    pub points: Option<Vec<debil_core::debug::Point>>,
     /// Cursor and length of the text when it was last looked at.
     pub at: (usize, usize),
     pub rewrite: Option<Rewrite>,
     /// How that is shown in the text.
     pub marks: Rc<Marks>,
     pub band: LineDecorationCollection,
+    /// Its breakpoints.
+    pub dots: Rc<Dots>,
+    _points: LineDecorationCollection,
     _changed: Subscription,
     _moved: Subscription,
 }
@@ -126,6 +143,7 @@ pub enum Side {
     Source,
     Codemaps,
     Wiki,
+    Debug,
 }
 
 pub struct EditorView {
@@ -143,6 +161,9 @@ pub struct EditorView {
     /// Folders the session works in besides `root`.
     pub(crate) extra: Vec<PathBuf>,
     branch: Option<String>,
+    /// All folders the repository is checked out in, the main one first.
+    /// With whether the folder of the editor is inside.
+    checkouts: Vec<(debil_core::git::Worktree, bool)>,
     tree: Entity<TreeState>,
     tab_scroll: ScrollHandle,
     /// Paths of folders that show their files.
@@ -171,12 +192,19 @@ pub struct EditorView {
     pub(crate) page_scroll: ScrollHandle,
     focus: FocusHandle,
     changes: Option<Entity<Changes>>,
-    review: Option<(Entity<ReviewBar>, Subscription)>,
+    pub(crate) review: Option<(Entity<ReviewBar>, Subscription)>,
     codemaps: Option<Entity<CodemapView>>,
     wiki: Option<Entity<WikiView>>,
     /// One shell per folder, kept while the app runs.
     terminals: HashMap<PathBuf, Entity<Terminal>>,
-    terminal_open: bool,
+    pub(crate) terminal_open: bool,
+    pub(crate) debug: Entity<DebugPanel>,
+    /// The browser among the files.
+    pub(crate) pages: Pages,
+    lenses_on: bool,
+    /// What the program prints is shown below. It takes the place of the terminal.
+    pub(crate) console_open: bool,
+    pub(crate) _debug: Task<()>,
     _load: Task<()>,
     /// Files being read, with the place to show in them.
     opens: HashMap<PathBuf, (Option<Position>, Task<()>)>,
@@ -192,7 +220,7 @@ pub struct EditorView {
 }
 
 /// A piece of code for the message box of the home page.
-pub struct ToChat(pub String);
+pub struct ToChat(pub Prompt);
 
 impl EventEmitter<ToChat> for EditorView {}
 
@@ -567,7 +595,19 @@ impl EditorView {
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search in files"));
         let tree = cx.new(|cx| TreeState::new(cx));
+        let (debug, debugged) = Self::debug_panel(&model, window, cx);
+        let lenses_on = model.read(cx).settings.lenses;
         let subscriptions = vec![
+            debugged,
+            cx.observe(&model, |this, model, cx| {
+                let on = model.read(cx).settings.lenses;
+                if std::mem::replace(&mut this.lenses_on, on) != on {
+                    let open: Vec<_> = this.open.iter().map(|f| f.path.clone()).collect();
+                    for path in open {
+                        this.read_lenses(&path, std::time::Duration::ZERO, cx);
+                    }
+                }
+            }),
             cx.subscribe(&tree, |this, _, event: &TreeEvent, _| match event {
                 TreeEvent::Expanded(id) => {
                     this.unfolded.insert(id.to_string());
@@ -628,6 +668,7 @@ impl EditorView {
             root: None,
             extra: vec![],
             branch: None,
+            checkouts: vec![],
             tree,
             unfolded: HashSet::new(),
             files: vec![],
@@ -653,6 +694,11 @@ impl EditorView {
             wiki: None,
             terminals: HashMap::new(),
             terminal_open: false,
+            lenses_on,
+            debug,
+            console_open: false,
+            pages: Pages::default(),
+            _debug: Task::ready(()),
             _load: Task::ready(()),
             opens: HashMap::new(),
             wanted: None,
@@ -715,17 +761,21 @@ impl EditorView {
         self.mark_changes(cx);
     }
 
-    fn mark_changes(&self, cx: &mut Context<Self>) {
-        let review = self.review.as_ref().map(|(review, _)| review.read(cx));
-        for file in &self.open {
-            // The rows are those of the file on disk.
-            let review = review.filter(|_| !file.dirty);
-            *file.changed.0.borrow_mut() = review.map(|r| r.rows(&file.path)).unwrap_or_default();
+    fn mark_changes(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.open.len() {
+            let file = &self.open[index];
+            // The rows are those of the file on disk. Others move with what is typed.
+            if !file.dirty {
+                let review = self.review.as_ref().map(|(review, _)| review.read(cx));
+                let places = review.map(|r| r.places(&file.path)).unwrap_or_default();
+                self.open[index].changed = places.to_vec();
+            }
+            self.show_marks(index, cx);
         }
         cx.notify();
     }
 
-    fn step_change(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn step_change(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         let now = self.open.get(self.active).map(|f| f.path.as_path());
         let review = self.review.as_ref().map(|(review, _)| review.read(cx));
         if let Some((path, line)) = review.and_then(|review| review.step(now, back)) {
@@ -743,7 +793,7 @@ impl EditorView {
 
     pub fn show_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_open = self.side != side || !self.tree_open || side == Side::Search;
-        if side != self.side && !matches!(side, Side::Explorer | Side::Search) {
+        if side != self.side && !matches!(side, Side::Explorer | Side::Search | Side::Debug) {
             // The editor goes away, and with it what had the keyboard.
             self.focus.focus(window, cx);
         }
@@ -786,6 +836,9 @@ impl EditorView {
                     cx.new(|cx| WikiView::new(model, open, cx))
                 });
                 self.point_pages(cx);
+            }
+            Side::Debug => {
+                self.debug.update(cx, |panel, cx| panel.find_targets(cx));
             }
             Side::Explorer => {}
         }
@@ -930,15 +983,16 @@ impl EditorView {
 
     pub(crate) fn send_to_chat(
         &mut self,
-        text: String,
+        prompt: impl Into<Prompt>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prompt = prompt.into();
         match &self.session {
             Some(session) => {
-                let _ = session.update(cx, |view, cx| view.insert(text, window, cx));
+                let _ = session.update(cx, |view, cx| view.insert(prompt, window, cx));
             }
-            None => cx.emit(ToChat(text)),
+            None => cx.emit(ToChat(prompt)),
         }
     }
 
@@ -989,6 +1043,7 @@ impl EditorView {
             self._search = Task::ready(());
             (self.searching, self.searched, self.found) = (false, false, None);
             self.root = Some(root);
+            self.place_pages(cx);
             self.terminal_open &= self
                 .root
                 .as_ref()
@@ -1009,6 +1064,18 @@ impl EditorView {
         let folders = self.extra.clone();
         let work = cx.background_spawn(async move {
             let branch = debil_core::git::branch(&root);
+            let real = |path: &Path| match debil_core::host::split(path) {
+                Some(_) => path.to_owned(),
+                None => path.canonicalize().unwrap_or_else(|_| path.to_owned()),
+            };
+            let here = real(&root);
+            let checkouts = debil_core::git::checkouts(&root).unwrap_or_default().into_iter();
+            let checkouts: Vec<_> = checkouts
+                .map(|tree| {
+                    let on = here.starts_with(real(&tree.path));
+                    (tree, on)
+                })
+                .collect();
             let mut truncated = false;
             let mut list = |dir: PathBuf| {
                 let (files, more) = tools::files(&dir, MAX_FILES);
@@ -1017,13 +1084,14 @@ impl EditorView {
             };
             let files = std::iter::once(root).chain(folders);
             let files: Vec<_> = files.map(&mut list).collect();
-            ((files, truncated), branch)
+            ((files, truncated), branch, checkouts)
         });
         self._load = cx.spawn(async move |this, cx| {
-            let ((files, truncated), branch) = work.await;
+            let ((files, truncated), branch, checkouts) = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.truncated = truncated;
                 this.branch = branch;
+                this.checkouts = checkouts;
                 if files != this.files {
                     let items = match files.as_slice() {
                         [(root, files)] => tree_items(files, root, &this.unfolded),
@@ -1068,6 +1136,7 @@ impl EditorView {
 
     pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_open = !self.terminal_open;
+        self.console_open &= !self.terminal_open;
         if self.terminal_open
             && let Some(terminal) = self.terminal(cx)
         {
@@ -1207,7 +1276,7 @@ impl EditorView {
             editor.set_selected_range(from..to.max(from), cx);
             editor.set_scroll_offset(scroll, cx);
         });
-        self.show_rewrite(index, cx);
+        self.show_marks(index, cx);
         cx.notify();
     }
 
@@ -1251,6 +1320,7 @@ impl EditorView {
         if !self.shows_file() {
             self.side = Side::Explorer;
         }
+        self.hide_pages();
         self.wanted = Some(path.clone());
         self.model.update(cx, |model, _| model.looked_at(&path));
         if let Some(index) = self.open.iter().position(|f| f.path == path) {
@@ -1343,12 +1413,33 @@ impl EditorView {
                 && let Some(index) = this.open.iter().position(|f| f.path == key)
             {
                 let text = editor.read(cx).value();
+                let hub = this.model.read(cx).debugger.clone();
                 let file = &mut this.open[index];
+                let before = std::mem::replace(&mut file.seen, text.clone());
+                let edited = before != text;
+                if edited {
+                    let edit = Edit::between(&before, &text);
+                    if !file.dirty {
+                        file.points = Some(hub.points(&file.path));
+                    }
+                    file.dots.edited(&edit, &hub);
+                    follow(&mut file.changed, &edit);
+                    file.lenses.retain_mut(|lens| {
+                        let (row, at) = (edit.line(lens.row as u32 + 1), edit.line(lens.at.line + 1));
+                        let Some((row, at)) = row.zip(at) else { return false };
+                        (lens.row, lens.at.line) = (row as usize - 1, at - 1);
+                        true
+                    });
+                }
                 let was = std::mem::replace(&mut file.dirty, text != file.saved);
                 let turned = was != file.dirty;
                 this.model.read(cx).language_text(&key, text.to_string());
                 this.count_unsaved(cx);
                 this.follow_rewrite(index, cx);
+                if edited {
+                    this.show_marks(index, cx);
+                    this.read_lenses(&key, LENSES, cx);
+                }
                 this.typed(index, cx);
                 if turned {
                     this.mark_changes(cx);
@@ -1366,16 +1457,21 @@ impl EditorView {
             let band = editor.create_line_decorations_collection(marks.clone(), cx);
             (mark, band)
         });
-        let lines = review_bar::Marks::default();
-        let tint = editor.update(cx, |editor, cx| {
-            editor.create_line_decorations_collection(Rc::new(lines.clone()), cx)
+        let dots = Dots::new(&path);
+        dots.refresh(&self.model.read(cx).debugger, self.root.as_deref());
+        let points = editor.update(cx, |editor, cx| {
+            editor.create_line_decorations_collection(dots.clone(), cx)
         });
         self.open.push(OpenFile {
+            dots,
+            _points: points,
             before: text.clone(),
             private,
             mark,
-            changed: lines,
-            _tint: tint,
+            changed: vec![],
+            lenses: vec![],
+            _lenses: Task::ready(()),
+            seen: text.clone().into(),
             inline,
             helped: false,
             indentation,
@@ -1395,6 +1491,7 @@ impl EditorView {
             gone: false,
             stamp: Some(stamp),
             dirty: false,
+            points: None,
             _changed: changed,
             _moved: moved,
         });
@@ -1439,7 +1536,7 @@ impl EditorView {
         }
     }
 
-    fn go_to(&mut self, place: Option<Position>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn go_to(&mut self, place: Option<Position>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(file) = self.open.get_mut(self.active) {
             // A place is in the text, not on the page.
             file.preview &= place.is_none();
@@ -1560,6 +1657,8 @@ impl EditorView {
                 if let Some(file) = self.open.iter_mut().find(|f| f.path == path) {
                     // Someone may have typed on while it was being written.
                     file.dirty = file.editor.read(cx).value() != text;
+                    let hub = &self.model.read(cx).debugger;
+                    file.points = file.dirty.then(|| hub.points(path));
                     if !file.private.get() {
                         let (before, after) = (&file.saved, &text);
                         self.model
@@ -1623,6 +1722,9 @@ impl EditorView {
             move |window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     if let Some(index) = this.open.iter().position(|f| f.path == path) {
+                        if let Some(points) = this.open[index].points.take() {
+                            this.model.read(cx).debugger.set_points(&path, points);
+                        }
                         this.drop_file(index, window, cx);
                     }
                 });
@@ -1670,7 +1772,7 @@ impl EditorView {
                 } else {
                     host::shown(&path)
                 };
-                let on = index == self.active;
+                let on = index == self.active && !self.shows_pages();
                 h_flex()
                     .id(("file", index))
                     .role(Role::Tab)
@@ -1716,12 +1818,13 @@ impl EditorView {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.active = index;
+                        this.hide_pages();
                         this.go_to(None, window, cx);
                     }))
                     .into_any_element()
             })
             .collect();
-        let has_file = !self.open.is_empty();
+        let has_file = !self.open.is_empty() && !self.shows_pages();
         let preview = (self.open.get(self.active))
             .filter(|file| has_look(&file.path))
             .map(|file| (file.preview, is_table(&file.path), is_diagram(&file.path)));
@@ -1741,7 +1844,8 @@ impl EditorView {
                     .h_full()
                     .track_scroll(&self.tab_scroll)
                     .overflow_x_scroll()
-                    .children(tabs),
+                    .children(tabs)
+                    .children(self.pages_tab(cx)),
             )
             .when(has_file, |this| {
                 this.child(
@@ -1819,6 +1923,7 @@ impl EditorView {
             (Side::Source, IconName::GitBranch, "Changes of the session"),
             (Side::Codemaps, IconName::Waypoints, "Codemaps"),
             (Side::Wiki, IconName::BookOpen, "Wiki"),
+            (Side::Debug, IconName::Bug, "Debugger"),
         ];
         let small =
             |button: Button, on: bool| button.xsmall().size(px(20.)).rounded(px(4.)).selected(on);
@@ -1839,6 +1944,80 @@ impl EditorView {
                     .tooltip_with_action("Terminal", &ToggleTerminal, None)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
             )
+            .child(
+                small(quiet("ide-browser", cx), self.shows_pages())
+                    .icon(IconName::Globe)
+                    .tooltip_with_action("Browser", &OpenBrowser, None)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_pages(window, cx))),
+            )
+    }
+
+    /// The name of the folder, with the other places the repository is checked out in.
+    fn places(&self, root: &Path, cx: &mut Context<Self>) -> AnyElement {
+        let model = self.model.clone();
+        let sessions = &model.read(cx).sessions;
+        let places = self.checkouts.iter().map(|(tree, on)| {
+            let mut inside = sessions.iter().filter(|s| s.meta.cwd == tree.path);
+            let session = inside.find(|s| !s.meta.archived).map(|s| s.title());
+            (tree.clone(), session, *on)
+        });
+        let mut places: Vec<_> = places.collect();
+        // The main one may hold the others, such as in a folder named `.worktrees`.
+        let own = places.iter().filter(|(.., on)| *on);
+        let own = own.map(|(tree, ..)| tree.path.components().count()).max();
+        for (tree, _, on) in &mut places {
+            *on &= Some(tree.path.components().count()) == own;
+        }
+        let main = places.first().map(|(tree, ..)| tree.path.clone());
+        let menu = move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            menu = menu.label("Worktrees of this repository");
+            for (tree, session, on) in &places {
+                let name = visible(&workspace_name(&tree.path));
+                let branch = visible(tree.branch.as_deref().unwrap_or("no branch"));
+                let mut text = format!("{name} · {branch}");
+                if let Some(session) = session {
+                    let short = debil_core::session::first_line(session, 40);
+                    text.push_str(&format!(" · “{}”", visible(&short)));
+                }
+                let (model, path) = (model.clone(), tree.path.clone());
+                let item = PopupMenuItem::new(text).checked(*on);
+                menu = menu.item(item.on_click(move |_, _, cx| {
+                    let path = path.clone();
+                    model.update(cx, |_, cx| cx.emit(ModelEvent::Visit(path)));
+                }));
+            }
+            let mut linked = places.iter().skip(1);
+            let (Some((tree, ..)), Some(main)) = (linked.find(|(.., on)| *on), &main) else {
+                return menu.scrollable(true).max_h(px(420.));
+            };
+            let tree = debil_core::store::WorktreeInfo {
+                path: tree.path.clone(),
+                branch: tree.branch.clone(),
+                origin: main.clone(),
+            };
+            let model = model.clone();
+            let remove = PopupMenuItem::new("Remove this worktree…");
+            let menu = menu.separator().item(remove.on_click(move |_, window, cx| {
+                let (model, tree) = (model.clone(), tree.clone());
+                crate::shell::ask_removal(window, cx, move |_, cx| {
+                    let tree = tree.clone();
+                    model.update(cx, |model, cx| model.take_worktree(tree, None, true, cx));
+                });
+            }));
+            menu.scrollable(true).max_h(px(420.))
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(
+                quiet("places", cx)
+                    .xsmall()
+                    .label(visible(&workspace_name(root)))
+                    .dropdown_caret(true)
+                    .tooltip("Worktrees of this repository")
+                    .dropdown_menu(menu),
+            )
+            .into_any_element()
     }
 
     fn explorer(&self, root: &Path, cx: &mut Context<Self>) -> AnyElement {
@@ -1895,14 +2074,16 @@ impl EditorView {
                     .flex_none()
                     .px_3()
                     .text_size(crate::theme::scaled(13.))
-                    .child(
-                        div()
+                    .child(match self.checkouts.len() {
+                        0 | 1 => div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .font_medium()
-                            .child(visible(&workspace_name(root))),
-                    )
+                            .child(visible(&workspace_name(root)))
+                            .into_any_element(),
+                        _ => self.places(root, cx),
+                    })
                     .child(
                         quiet("new-file", cx)
                             .xsmall()
@@ -2218,7 +2399,7 @@ impl EditorView {
     fn editor(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let Some(file) = self.open.get(self.active) else {
-            return blank(
+            let none = blank(
                 IconName::FileCode,
                 "No file open",
                 format!(
@@ -2226,7 +2407,11 @@ impl EditorView {
                     crate::keys::shown("debil::OpenFile", cx)
                 ),
                 cx,
-            )
+            );
+            return match self.pages.open {
+                true => v_flex().size_full().child(self.tabs(cx)).child(none),
+                false => none,
+            }
             .into_any_element();
         };
         let crumbs = self.short(&file.path).replace('/', " › ");
@@ -2266,17 +2451,20 @@ impl EditorView {
                         .min_h_0()
                         // The editor itself does not notice that the pointer left it.
                         .on_hover({
-                            let editor = file.editor.clone();
+                            let (editor, view) = (file.editor.clone(), cx.weak_entity());
                             move |over: &bool, _, cx| {
                                 if !over {
                                     editor.update(cx, |e, cx| e.clear_diagnostic_popover(cx));
+                                    let _ = view.update(cx, |this, cx| this.over_gutter(None, cx));
                                 }
                             }
                         })
                         // Nor that there is no text below the last line, where it shows the last problem.
                         .on_mouse_move({
-                            let editor = file.editor.clone();
+                            let (editor, view) = (file.editor.clone(), cx.weak_entity());
                             move |event, _, cx| {
+                                let at = Some(event.position);
+                                let _ = view.update(cx, |this, cx| this.over_gutter(at, cx));
                                 editor.update(cx, |editor, cx| {
                                     let end = editor.text().len();
                                     let end = editor.range_to_bounds(&(end..end));
@@ -2289,6 +2477,9 @@ impl EditorView {
                         // The editor would only go to the definition.
                         .capture_any_mouse_down(cx.listener(
                             |this, event: &MouseDownEvent, window, cx| {
+                                if this.press_gutter(event, window, cx) {
+                                    return cx.stop_propagation();
+                                }
                                 let keys = event.modifiers;
                                 if event.button == MouseButton::Left
                                     && keys.secondary(cx)
@@ -2307,8 +2498,14 @@ impl EditorView {
                                 .h_full()
                                 .context_menu({
                                     let (model, path) = (self.model.clone(), file.path.clone());
-                                    let editor = file.editor.clone();
-                                    move |menu, _, cx| text_menu(menu, &model, &path, &editor, cx)
+                                    let (editor, dots) = (file.editor.clone(), file.dots.clone());
+                                    let hub = model.read(cx).debugger.clone();
+                                    move |menu, window, cx| {
+                                        menu_beside(menu, &hub, &path, &dots, &editor, window, cx)
+                                            .unwrap_or_else(|menu| {
+                                                text_menu(menu, &model, &path, &editor, cx)
+                                            })
+                                    }
                                 })
                                 .aria_label("File content"),
                         )
@@ -2339,6 +2536,12 @@ impl EditorView {
                             }
                         }))
                         .child(overlay(file, self.next_note(cx)))
+                        .when(!file.lenses.is_empty(), |this| {
+                            this.child(lens::buttons(file, cx.weak_entity()))
+                        })
+                        .when(self.can_decide_parts(cx), |this| {
+                            this.child(part_buttons(file, cx.weak_entity()))
+                        })
                         .children(self.next_card(cx))
                         .children(self.rewrite_card(cx))
                         .children(self.explained_card(&file.path, cx)),
@@ -2389,6 +2592,7 @@ fn first_word(text: &str) -> &str {
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_debug(window, cx);
         let p = palette(cx);
         let Some(root) = self.root.clone() else {
             return blank(
@@ -2408,9 +2612,11 @@ impl Render for EditorView {
         let side = match self.side {
             Side::Explorer => Some(self.explorer(&root, cx)),
             Side::Search => Some(self.results(cx)),
+            Side::Debug => Some(self.debug.clone().into_any_element()),
             _ => None,
         }
         .filter(|_| self.tree_open);
+        let pages = self.pages_shown(window, cx);
         let content = match self.side {
             Side::Source => match &self.changes {
                 Some(changes) => changes.clone().into_any_element(),
@@ -2440,11 +2646,19 @@ impl Render for EditorView {
                 let step = move |back, window: &mut Window, cx: &mut App| {
                     let _ = view.update(cx, |this, cx| this.step_change(back, window, cx));
                 };
+                if let Some(pages) = pages {
+                    v_flex()
+                        .size_full()
+                        .child(self.tabs(cx))
+                        .child(div().flex_1().min_h_0().w_full().child(pages))
+                        .into_any_element()
+                } else {
                 v_flex()
                     .size_full()
                     .child(div().flex_1().min_h_0().child(self.editor(window, cx)))
                     .children(review.and_then(|(review, _)| ReviewBar::bar(review, open, step, cx)))
                     .into_any_element()
+                }
             }
         };
         let shell = self
@@ -2452,9 +2666,16 @@ impl Render for EditorView {
             .get(&root)
             .filter(|_| self.terminal_open)
             .cloned();
-        let content = match shell {
+        let below = match shell {
+            Some(terminal) => Some(terminal.into_any_element()),
+            None if self.console_open => {
+                Some(self.debug.read(cx).console(&self.debug, cx))
+            }
+            None => None,
+        };
+        let content = match below {
             None => content,
-            Some(terminal) => v_resizable("editor-terminal")
+            Some(below) => v_resizable("editor-terminal")
                 .child(
                     resizable_panel()
                         .size_range(px(100.)..px(4000.))
@@ -2470,21 +2691,41 @@ impl Render for EditorView {
                                 .size_full()
                                 .border_t_1()
                                 .border_color(p.line)
-                                .child(terminal),
+                                .child(below),
                         ),
                 )
                 .into_any_element(),
         };
         let content = match side {
             None => content,
-            Some(side) => h_resizable(if self.compact {
-                "tab-files"
-            } else {
-                "editor-files"
+            Some(side) if is_small(window) => h_resizable("editor-side-small")
+                .child(
+                    resizable_panel()
+                        .size(px(150.))
+                        .size_range(px(120.)..px(240.))
+                        .fixed()
+                        .child(
+                            div()
+                                .size_full()
+                                .border_r_1()
+                                .border_color(p.line)
+                                .child(side),
+                        ),
+                )
+                .child(resizable_panel().child(content))
+                .into_any_element(),
+            Some(side) => h_resizable(match (self.compact, self.side) {
+                (_, Side::Debug) => "editor-debug",
+                (true, _) => "tab-files",
+                _ => "editor-files",
             })
             .child(
                 resizable_panel()
-                    .size(px(if self.compact { 190. } else { 240. }))
+                    .size(px(match (self.compact, self.side) {
+                        (_, Side::Debug) => 300.,
+                        (true, _) => 190.,
+                        _ => 240.,
+                    }))
                     .size_range(px(120.)..px(480.))
                     .fixed()
                     .child(
@@ -2504,6 +2745,30 @@ impl Render for EditorView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &AddToChat, window, cx| this.add_to_chat(window, cx)))
+            .on_action(cx.listener(Self::start_or_go_on))
+            .on_action(cx.listener(|this, _: &debugger::StopDebug, _, cx| {
+                this.debug.update(cx, |panel, cx| panel.stop(cx))
+            }))
+            .on_action(cx.listener(|this, _: &debugger::RestartDebug, window, cx| {
+                this.start_debug(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &debugger::PauseDebug, _, cx| this.step_debug(Step::Pause, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &debugger::StepOver, _, cx| this.step_debug(Step::Over, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &debugger::StepInto, _, cx| this.step_debug(Step::Into, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &debugger::StepOut, _, cx| this.step_debug(Step::Out, cx)),
+            )
+            .on_action(cx.listener(|this, _: &debugger::TogglePoint, _, cx| this.toggle_point(cx)))
+            .on_action(cx.listener(|this, _: &debugger::SwitchPoint, _, cx| this.switch_point(cx)))
+            .on_action(
+                cx.listener(|this, _: &debugger::EditPoint, window, cx| this.change_point(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &InlineCommand, window, cx| this.inline_command(window, cx)),
             )
@@ -2539,9 +2804,23 @@ impl Render for EditorView {
             .on_action(cx.listener(|this, _: &PreviousChange, window, cx| {
                 this.step_change(true, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &AcceptPart, window, cx| {
+                this.decide_here(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RejectPart, window, cx| {
+                this.decide_here(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NextPart, window, cx| {
+                this.step_part(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PreviousPart, window, cx| {
+                this.step_part(true, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &FormatFile, window, cx| this.format_file(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                if this.open.is_empty() {
+                if this.shows_pages() {
+                    this.close_pages(window, cx);
+                } else if this.open.is_empty() {
                     cx.propagate();
                 } else {
                     this.close_active(window, cx);

@@ -1,14 +1,15 @@
 //! The pull request of a session: its checks and comments, and opening one.
 
 use crate::model::{Fetch, Model, ModelEvent};
-use crate::question::Question;
+use crate::question::{Question, prompt_text};
+use crate::session_view::SessionView;
 use crate::shell::agree;
 use crate::theme::palette;
 use crate::ui::*;
 use debil_core::assist;
 use debil_core::event::{Level, Prompt};
 use debil_core::git;
-use debil_core::pull::{self, Check, Outcome, Pull, Remark, State};
+use debil_core::pull::{self, Check, Kind, Login, Outcome, Pull, Remark, Site, State};
 use debil_core::session::{When, slug, slug_with};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
@@ -16,11 +17,12 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Checks take minutes, and the service counts requests.
@@ -39,6 +41,8 @@ struct Branch {
 pub struct PullView {
     id: String,
     model: Entity<Model>,
+    session: WeakEntity<SessionView>,
+    sign_in: Option<SignIn>,
     title: Entity<InputState>,
     body: Entity<TextareaState>,
     base: Entity<InputState>,
@@ -86,10 +90,187 @@ fn quoted(remark: &Remark) -> String {
     format!("{}{place}:\n> {text}", remark.author)
 }
 
+/// Asks the agent to deal with comments.
+pub fn address(remarks: &[Remark], id: &str, model: &Entity<Model>, cx: &mut App) {
+    let text = match remarks {
+        [one] => format!("Address the review comment of {}", one.author),
+        all => format!("Address the {} open review comments", all.len()),
+    };
+    let quotes: Vec<String> = remarks.iter().map(quoted).collect();
+    let context = format!(
+        "\n\nThese are comments of reviewers on the pull request. Change the code where they are \
+         right, and say where you disagree and why.\n\n{}",
+        quotes.join("\n\n")
+    );
+    let prompt = Prompt {
+        text,
+        context,
+        ..Prompt::default()
+    };
+    model.update(cx, |model, cx| model.submit(id, prompt, When::Next, cx));
+}
+
+/// A comment on a pull request, with all that can be done about it.
+pub fn remark_card(
+    name: ElementId,
+    remark: &Remark,
+    id: &str,
+    model: &Entity<Model>,
+    session: &WeakEntity<SessionView>,
+    cx: &App,
+) -> AnyElement {
+    let p = palette(cx);
+    let busy = model.read(cx).pulls_busy.contains_key(id);
+    let place = remark.place.as_ref().map(|(path, line)| match line {
+        Some(line) => format!("{path}:{line}"),
+        None => path.clone(),
+    });
+    let part = |what: &'static str| ElementId::NamedChild(Arc::new(name.clone()), what.into());
+    let to_agent = {
+        let (one, id, model) = (remark.clone(), id.to_owned(), model.clone());
+        Button::new(part("address"))
+            .xsmall()
+            .outline()
+            .label("Send to agent")
+            .on_click(move |_, _, cx| address(std::slice::from_ref(&one), &id, &model, cx))
+    };
+    let reply = remark.thread.clone().map(|thread| {
+        let (id, model, author) = (id.to_owned(), model.clone(), remark.author.clone());
+        quiet(part("reply"), cx)
+            .xsmall()
+            .label("Answer")
+            .disabled(busy)
+            .on_click(move |_, window, cx| {
+                let (id, model, thread) = (id.clone(), model.clone(), thread.clone());
+                let title = format!("Answer {author}");
+                prompt_text(
+                    title,
+                    "Everybody who can see the pull request can read it",
+                    "Send",
+                    String::new(),
+                    window,
+                    cx,
+                    move |text, _, cx| {
+                        let thread = thread.clone();
+                        model.update(cx, |model, cx| {
+                            let work = move |dir: &Path, pull: &Pull| {
+                                pull::reply(dir, pull, &thread, &text)
+                            };
+                            model.change_pull(&id, work, cx)
+                        })
+                    },
+                )
+            })
+    });
+    let resolve = remark.thread.clone().filter(|t| t.resolvable).map(|thread| {
+        let (id, model, on) = (id.to_owned(), model.clone(), !remark.resolved);
+        quiet(part("resolve"), cx)
+            .xsmall()
+            .label(if on { "Resolve" } else { "Open again" })
+            .disabled(busy)
+            .on_click(move |_, _, cx| {
+                let thread = thread.clone();
+                model.update(cx, |model, cx| {
+                    let work =
+                        move |dir: &Path, pull: &Pull| pull::resolve(dir, pull, &thread, on);
+                    model.change_pull(&id, work, cx)
+                })
+            })
+    });
+    let open = remark.place.clone().filter(|_| !remark.old);
+    let path = div()
+        .id(part("place"))
+        .min_w_0()
+        .truncate()
+        .text_size(crate::theme::scaled(12.))
+        .text_color(p.soft)
+        .font_family(cx.theme().mono_font_family.clone())
+        .children(place.map(|place| visible(&place)))
+        .when_some(open, |this, (path, line)| {
+            let (session, model, id) = (session.clone(), model.clone(), id.to_owned());
+            this.hover(|style| style.text_color(p.blue))
+                .on_click(move |_, window, cx| {
+                    let dir = model.read(cx).session(&id).map(|s| s.meta.cwd.clone());
+                    let Some(dir) = dir else { return };
+                    let root = cx.background_spawn(async move { git::root(&dir).unwrap_or(dir) });
+                    let (session, path) = (session.clone(), path.clone());
+                    window
+                        .spawn(cx, async move |cx| {
+                            let file = root.await.join(&path);
+                            let _ = session.update_in(cx, |session, window, cx| {
+                                session.open_file(&file, line.map(|n| n as u32), window, cx)
+                            });
+                        })
+                        .detach();
+                })
+        });
+    let url = remark.url.clone();
+    card(cx)
+        .p_3()
+        .gap_2()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_none()
+                        .font_medium()
+                        .child(visible(&remark.author)),
+                )
+                .child(path)
+                .child(div().flex_1())
+                .when(remark.resolved, |this| {
+                    this.child(
+                        div()
+                            .text_size(crate::theme::scaled(12.))
+                            .text_color(p.faint)
+                            .child("Resolved"),
+                    )
+                })
+                .when(is_web_link(&url), |this| {
+                    this.child(
+                        quiet(part("link"), cx)
+                            .xsmall()
+                            .icon(IconName::ExternalLink)
+                            .tooltip("Open in the web browser")
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    )
+                }),
+        )
+        .child(markdown(part("text"), remark.text.clone()))
+        .child(
+            h_flex()
+                .gap_1()
+                .child(to_agent)
+                .children(reply)
+                .children(resolve),
+        )
+        .into_any_element()
+}
+
+/// What to sign in with where the pull requests cannot be read.
+struct SignIn {
+    site: Site,
+    kind: Kind,
+    address: Entity<InputState>,
+    token: Entity<InputState>,
+    busy: bool,
+    error: Option<String>,
+    _entered: [Subscription; 2],
+}
+
+pub enum PullEvent {
+    /// The person wants to see the changes with the comments.
+    ShowChanges,
+}
+
+impl EventEmitter<PullEvent> for PullView {}
+
 impl PullView {
     pub fn new(
         id: String,
         model: Entity<Model>,
+        session: WeakEntity<SessionView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -145,6 +326,8 @@ impl PullView {
         Self {
             id,
             model,
+            session,
+            sign_in: None,
             title,
             body,
             base,
@@ -190,7 +373,7 @@ impl PullView {
     fn read_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dir) = self.dir(cx) else { return };
         let typed = self.base.read(cx).value().trim().to_owned();
-        let work = cx.background_spawn(async move {
+        let work = async move {
             let main = pull::default_branch(&dir);
             let base = match typed.is_empty() {
                 true => main.clone().unwrap_or_else(|| "main".into()),
@@ -203,10 +386,12 @@ impl PullView {
                 main,
             };
             (base, branch)
-        });
+        };
         // An earlier answer would be for another branch.
         self._read = cx.spawn_in(window, async move |this, cx| {
-            let (base, branch) = work.await;
+            // While somebody types, only what they end with is looked up.
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let (base, branch) = cx.background_spawn(work).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let first = branch
                     .commits
@@ -220,7 +405,8 @@ impl PullView {
                     this.title
                         .update(cx, |input, cx| input.set_value(first, window, cx));
                 }
-                if this.base.read(cx).value().is_empty() {
+                let typing = this.base.focus_handle(cx).is_focused(window);
+                if this.base.read(cx).value().is_empty() && !typing {
                     this.base
                         .update(cx, |input, cx| input.set_value(base, window, cx));
                 }
@@ -236,6 +422,7 @@ impl PullView {
         let base = self.base.read(cx).value().trim().to_owned();
         self.writing = true;
         let id = self.id.clone();
+        let (old_title, old_body) = (self.title.read(cx).value(), self.body.read(cx).value());
         let read = cx.background_spawn({
             let dir = dir.clone();
             async move { known_commits(&dir, &base) }
@@ -263,10 +450,15 @@ impl PullView {
                         let (title, body) = text.split_once('\n').unwrap_or((&text, ""));
                         let title = title.trim_start_matches('#').trim().to_owned();
                         let body = body.trim().to_owned();
-                        this.title
-                            .update(cx, |input, cx| input.set_value(title, window, cx));
-                        this.body
-                            .update(cx, |input, cx| input.set_value(body, window, cx));
+                        // What was typed meanwhile stays.
+                        if this.title.read(cx).value() == old_title {
+                            this.title
+                                .update(cx, |input, cx| input.set_value(title, window, cx));
+                        }
+                        if this.body.read(cx).value() == old_body {
+                            this.body
+                                .update(cx, |input, cx| input.set_value(body, window, cx));
+                        }
                     }
                     Err(error) => this.message(Level::Error, error, cx),
                 }
@@ -393,21 +585,156 @@ impl PullView {
         cx.notify();
     }
 
-    fn address(&self, remarks: &[Remark], cx: &mut Context<Self>) {
-        let text = match remarks {
-            [one] => format!("Address the review comment of {}", one.author),
-            all => format!("Address the {} open review comments", all.len()),
+    // ---- Drawing ----
+
+    /// The form follows what is known about the server.
+    fn ask_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let site = self.model.read(cx).pull_sites.get(&self.id).cloned();
+        let site = site.filter(|s| s.kind != Some(Kind::GitHub) && !s.host.is_empty());
+        let Some(site) = site else {
+            self.sign_in = None;
+            return;
         };
-        let quotes: Vec<String> = remarks.iter().map(quoted).collect();
-        let context = format!(
-            "\n\nThese are comments of reviewers on the pull request. Change the code where they are \
-             right, and say where you disagree and why.\n\n{}",
-            quotes.join("\n\n")
-        );
-        self.tell(text, context, cx);
+        if self.sign_in.as_ref().is_some_and(|s| s.site == site) {
+            return;
+        }
+        let address = site.address.clone();
+        let address = cx.new(|cx| InputState::new(window, cx).default_value(address));
+        let token = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste the token")
+        });
+        let entered = [&address, &token].map(|input| {
+            cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.enter(cx);
+                }
+            })
+        });
+        self.sign_in = Some(SignIn {
+            kind: site.kind.unwrap_or(Kind::GitLab),
+            site,
+            address,
+            token,
+            busy: false,
+            error: None,
+            _entered: entered,
+        });
     }
 
-    // ---- Drawing ----
+    fn enter(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.sign_in.as_mut().filter(|form| !form.busy) else {
+            return;
+        };
+        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let login = Login {
+            kind: form.kind,
+            address: text(&form.address).trim_end_matches('/').to_owned(),
+            token: Some(text(&form.token)).filter(|t| !t.is_empty()),
+        };
+        form.error = None;
+        // Its own program keeps the sign-in.
+        if form.kind != Kind::GitHub && login.token.is_none() {
+            form.error = Some("Paste a token first.".into());
+            return cx.notify();
+        }
+        form.busy = true;
+        let host = form.site.host.clone();
+        let done = self
+            .model
+            .update(cx, |model, cx| model.sign_in_forge(host, login, cx));
+        cx.spawn(async move |this, cx| {
+            let result = done.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(form) = &mut this.sign_in {
+                    form.busy = false;
+                    form.error = result.err();
+                    if form.error.is_none() {
+                        this.sign_in = None;
+                        this.model.update(cx, |model, _| {
+                            model.pulls.remove(&this.id);
+                        });
+                        this.stale = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn sign_in_form(&self, form: &SignIn, reason: &str, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let address = form.address.read(cx).value().trim().to_owned();
+        let page = form.site.token_page(form.kind, &address);
+        let page = page.filter(|page| is_web_link(page));
+        let kinds = Kind::ALL.map(|kind| {
+            quiet(kind.label(), cx)
+                .small()
+                .label(kind.label())
+                .selected(kind == form.kind)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.sign_in {
+                        form.kind = kind;
+                        form.error = None;
+                    }
+                    cx.notify();
+                }))
+        });
+        let label = |text: &'static str| div().text_color(p.soft).child(text);
+        v_flex()
+            .id("forge-sign-in")
+            .size_full()
+            .overflow_y_scroll()
+            .p_4()
+            .gap_3()
+            .map(|this| {
+                let title = format!("Sign in to {}", form.site.host);
+                let same = reason.starts_with(&title);
+                let head = if same { reason } else { &title };
+                this.child(div().font_medium().child(visible(head)))
+                    .when(!same, |this| this.child(div().text_color(p.soft).child(visible(reason))))
+            })
+            .child(h_flex().flex_wrap().gap_1().children(kinds))
+            .map(|this| match form.kind {
+                Kind::GitHub => this.child(
+                    "GitHub works through its own program. Run `gh auth login` in a terminal, then look again.",
+                ),
+                _ => this
+                    .child(label("Address of its web pages"))
+                    .child(Input::new(&form.address).aria_label("Address"))
+                    .child(label("Token"))
+                    .child(Input::new(&form.token).mask_toggle().aria_label("Token"))
+                    .child(label(match form.kind {
+                        Kind::GitLab => "It needs the scope “api”.",
+                        _ => "It needs to read and write repositories and issues, and to read the user.",
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                solid("forge-enter", cx)
+                                    .label("Sign in")
+                                    .loading(form.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| this.enter(cx))),
+                            )
+                            .children(page.map(|page| {
+                                quiet("forge-token", cx)
+                                    .icon(IconName::ExternalLink)
+                                    .label("Make a token")
+                                    .on_click(move |_, _, cx| cx.open_url(&page))
+                            })),
+                    ),
+            })
+            .children(
+                form.error
+                    .as_ref()
+                    .map(|error| div().text_color(p.red).child(visible(error))),
+            )
+            .into_any_element()
+    }
 
     fn form(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
@@ -542,66 +869,6 @@ impl PullView {
             .into_any_element()
     }
 
-    fn remark(&self, n: usize, remark: &Remark, cx: &mut Context<Self>) -> AnyElement {
-        let p = palette(cx);
-        let place = remark.place.as_ref().map(|(path, line)| match line {
-            Some(line) => format!("{path}:{line}"),
-            None => path.clone(),
-        });
-        let (url, one) = (remark.url.clone(), remark.clone());
-        card(cx)
-            .p_3()
-            .gap_2()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_medium()
-                            .child(visible(&remark.author)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(crate::theme::scaled(12.))
-                            .text_color(p.soft)
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .children(place.map(|place| visible(&place))),
-                    )
-                    .when(remark.resolved, |this| {
-                        this.child(
-                            div()
-                                .text_size(crate::theme::scaled(12.))
-                                .text_color(p.faint)
-                                .child("Resolved"),
-                        )
-                    })
-                    .child(
-                        Button::new(("address", n))
-                            .xsmall()
-                            .outline()
-                            .label("Send to agent")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.address(std::slice::from_ref(&one), cx)
-                            })),
-                    )
-                    .when(is_web_link(&url), |this| {
-                        this.child(
-                            quiet(("remark-link", n), cx)
-                                .xsmall()
-                                .icon(IconName::ExternalLink)
-                                .tooltip("Open in the web browser")
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
-                        )
-                    }),
-            )
-            .child(markdown(("remark", n), remark.text.clone()))
-            .into_any_element()
-    }
-
     fn overview(&self, pull: &Pull, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let (icon, state, color) = state_look(pull.state, false, cx);
@@ -630,7 +897,10 @@ impl PullView {
             .iter()
             .enumerate()
             .filter(|(_, r)| self.show_resolved || !r.resolved)
-            .map(|(n, remark)| self.remark(n, remark, cx))
+            .map(|(n, remark)| {
+                let name = ElementId::from(("remark", n));
+                remark_card(name, remark, &self.id, &self.model, &self.session, cx)
+            })
             .collect();
         let list = (pull.checks.iter().enumerate())
             .map(|(n, check)| self.check_row(n, check, cx))
@@ -664,7 +934,12 @@ impl PullView {
                         div()
                             .text_size(crate::theme::scaled(16.))
                             .font_medium()
-                            .child(visible(&format!("{} #{}", pull.title, pull.number))),
+                            .child(visible(&format!(
+                                "{} {}{}",
+                                pull.title,
+                                pull.service.sign(),
+                                pull.number
+                            ))),
                     )
                     .child(
                         h_flex()
@@ -697,6 +972,15 @@ impl PullView {
                 h_flex()
                     .flex_wrap()
                     .gap_2()
+                    .child(
+                        Button::new("pull-changes")
+                            .small()
+                            .outline()
+                            .icon(IconName::Diff)
+                            .label("Review changes")
+                            .tooltip("The diff with the comments, where you can write your own")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PullEvent::ShowChanges))),
+                    )
                     .child(
                         Button::new("open-pull")
                             .small()
@@ -805,6 +1089,14 @@ impl PullView {
                     .gap_2()
                     .child(div().font_medium().child("Comments"))
                     .child(div().flex_1())
+                    .child(
+                        quiet("say", cx)
+                            .xsmall()
+                            .icon(IconName::MessageSquare)
+                            .label("Write one")
+                            .disabled(self.model.read(cx).pulls_busy.contains_key(&self.id))
+                            .on_click(cx.listener(|this, _, window, cx| this.say(window, cx))),
+                    )
                     .when(resolved > 0, |this| {
                         let label = match self.show_resolved {
                             true => "Hide resolved".to_string(),
@@ -823,9 +1115,9 @@ impl PullView {
                                 .xsmall()
                                 .outline()
                                 .label(format!("Send all {} open ones to agent", todo.len()))
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.address(&todo, cx)),
-                                ),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    address(&todo, &this.id, &this.model, cx)
+                                })),
                         )
                     }),
             )
@@ -838,6 +1130,26 @@ impl PullView {
             })
             .children(shown)
             .into_any_element()
+    }
+
+    /// A comment on all of it.
+    fn say(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (model, id) = (self.model.clone(), self.id.clone());
+        prompt_text(
+            "Comment on the pull request",
+            "Everybody who can see the pull request can read it",
+            "Send",
+            String::new(),
+            window,
+            cx,
+            move |text, _, cx| {
+                model.update(cx, |model, cx| {
+                    let work =
+                        move |dir: &Path, pull: &Pull| pull::comment(dir, pull, None, &text);
+                    model.change_pull(&id, work, cx)
+                })
+            },
+        );
     }
 
     fn close(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -861,6 +1173,8 @@ impl PullView {
     fn merge_menu(&self, pull: &Pull, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.weak_entity();
         let (number, commit) = (pull.number, pull.commit.clone());
+        // GitLab does what the settings of the project say.
+        let rebases = pull.service != Kind::GitLab;
         let count = |outcome| pull.checks.iter().filter(|c| c.outcome == outcome).count();
         let mut text = format!(
             "#{number} goes into {} on the server, for everyone.",
@@ -898,6 +1212,9 @@ impl PullView {
                     ("merge", "Keep all commits"),
                     ("rebase", "Rebase the commits"),
                 ] {
+                    if how == "rebase" && !rebases {
+                        continue;
+                    }
                     let (view, commit, text) = (view.clone(), commit.clone(), text.clone());
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                         let (view, commit) = (view.clone(), commit.clone());
@@ -922,10 +1239,15 @@ impl PullView {
     }
 }
 
-/// `12`, `#12` or the address of a pull request.
+/// `12`, `#12`, `!12` or the address of a pull request or of a page of it.
 fn pull_number(text: &str) -> Option<u64> {
-    let end = text.trim_end_matches('/').rsplit(['/', '#']).next();
-    end?.parse().ok()
+    let text = text.trim();
+    let marks = ["/pull/", "/pulls/", "/merge_requests/"];
+    let start = marks.iter().find_map(|mark| Some(text.split_once(mark)?.1));
+    let digits = start.unwrap_or(text.trim_start_matches(['#', '!']));
+    let (digits, rest) = digits.split_at(digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len()));
+    let ends = rest.is_empty() || start.is_some() && rest.starts_with(['/', '?', '#']);
+    digits.parse().ok().filter(|_| ends)
 }
 
 /// Commits ahead of the main branch as it is on the server, or here if it is not known.
@@ -940,6 +1262,7 @@ impl Render for PullView {
         if std::mem::take(&mut self.stale) {
             cx.defer_in(window, |this, window, cx| this.look(window, cx));
         }
+        self.ask_sign_in(window, cx);
         let p = palette(cx);
         let found = self.model.read(cx).pulls.get(&self.id).cloned();
         let loading = self.model.read(cx).pulls_loading.contains(&self.id);
@@ -954,6 +1277,10 @@ impl Render for PullView {
                 self.overview(&pull, cx)
             }
             Some(Fetch::Done(_)) => self.form(cx),
+            Some(Fetch::Failed(error)) if self.sign_in.is_some() => {
+                let form = self.sign_in.as_ref().expect("just checked");
+                self.sign_in_form(form, &error, cx)
+            }
             Some(Fetch::Failed(error)) => blank(
                 IconName::GitPullRequest,
                 "No pull request to show",

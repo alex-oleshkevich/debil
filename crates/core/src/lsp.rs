@@ -1,10 +1,11 @@
 //! Language servers: programs that know a language and tell the editor about errors,
-//! completions and definitions. Only what is installed already is started.
+//! completions and definitions. What is not installed can be fetched, see [`crate::programs`].
 //!
 //! Positions are given and returned as line and characters of that line, whatever the
 //! server counts in.
 
 use crate::host::{self, Host};
+use crate::programs;
 use crate::process::{GroupGuard, Launch, command};
 use crate::runtime::Runtime;
 use anyhow::{Result, bail, ensure};
@@ -34,6 +35,8 @@ const PAUSE: Duration = Duration::from_millis(300);
 pub struct Kind {
     pub name: &'static str,
     programs: &'static [&'static [&'static str]],
+    /// One of them that debil can fetch, as in [`crate::programs`], with what it is started with.
+    pub own: Option<(&'static str, &'static [&'static str])>,
     /// Ending of a file and what the protocol calls its language.
     endings: &'static [(&'static str, &'static str)],
 }
@@ -41,11 +44,13 @@ pub struct Kind {
 const KINDS: &[Kind] = &[
     Kind {
         name: "Rust",
+        own: Some(("rust-analyzer", &[])),
         programs: &[&["rust-analyzer"]],
         endings: &[("rs", "rust")],
     },
     Kind {
         name: "Python",
+        own: Some(("basedpyright", &["--stdio"])),
         programs: &[
             &["basedpyright-langserver", "--stdio"],
             &["pyright-langserver", "--stdio"],
@@ -55,6 +60,7 @@ const KINDS: &[Kind] = &[
     },
     Kind {
         name: "TypeScript",
+        own: Some(("typescript", &["--lsp", "--stdio"])),
         // The compiler is a server itself since version 7. The others need an older one.
         programs: &[
             &["tsc", "--lsp", "--stdio"],
@@ -74,11 +80,13 @@ const KINDS: &[Kind] = &[
     },
     Kind {
         name: "Go",
+        own: None,
         programs: &[&["gopls"]],
         endings: &[("go", "go")],
     },
     Kind {
         name: "C and C++",
+        own: Some(("clangd", &[])),
         programs: &[&["clangd"]],
         endings: &[
             ("c", "c"),
@@ -92,6 +100,7 @@ const KINDS: &[Kind] = &[
     },
     Kind {
         name: "C#",
+        own: None,
         programs: &[
             &["csharp-ls"],
             &["OmniSharp", "-lsp"],
@@ -122,8 +131,19 @@ impl Kind {
     /// What starts one of the programs that is installed, the first `skip` left aside. Tools
     /// a project brings go first. `None` if there is none.
     fn launch(&self, root: &Path, skip: usize) -> Option<(Launch, usize)> {
-        let programs = self.programs.get(skip..).filter(|p| !p.is_empty())?;
-        if let Some((program, args)) = host::program(root, TOOLS, programs) {
+        let count = self.programs.len();
+        if skip > count {
+            return None;
+        }
+        let own = self.own.and_then(|(id, args)| {
+            let mut words = programs::start(root, id)?;
+            words.extend(args.iter().map(|arg| arg.to_string()));
+            Some(words)
+        });
+        let words = |of: &&[&str]| of.iter().map(|word| word.to_string()).collect();
+        let choices: Vec<Vec<String>> = self.programs.iter().map(words).chain(own).collect();
+        let choices = choices.get(skip..).filter(|choices| !choices.is_empty())?;
+        if let Some((program, args)) = host::program(root, TOOLS, choices) {
             let cwd = "/".into();
             let launch = Launch {
                 program,
@@ -133,15 +153,15 @@ impl Kind {
             };
             return Some((launch, skip + 1));
         }
-        let mut found = programs.iter().enumerate().filter_map(|(at, words)| {
-            let own = root.join(TOOLS).join(words[0]);
+        let mut found = choices.iter().enumerate().filter_map(|(at, words)| {
+            let own = root.join(TOOLS).join(&words[0]);
             let program = match own.is_file() {
                 true => own,
-                false => crate::config::find_program(words[0])?,
+                false => crate::config::find_program(&words[0])?,
             };
             let launch = Launch {
                 program: program.to_string_lossy().into_owned(),
-                args: words[1..].iter().map(|a| a.to_string()).collect(),
+                args: words[1..].to_vec(),
                 cwd: root.into(),
                 ..Default::default()
             };
@@ -252,7 +272,11 @@ async fn serve(
 ) -> Result<Notice> {
     let mut last = Notice::Missing;
     let mut skip = 0;
-    while let Some((launch, next)) = kind.launch(root, skip) {
+    loop {
+        // It may have to ask another computer.
+        let place = root.to_owned();
+        let found = tokio::task::spawn_blocking(move || kind.launch(&place, skip)).await?;
+        let Some((launch, next)) = found else { break };
         let work = attempt(kind, root, &launch, &mut outs, notices);
         let (notice, was_ready) = tokio::select! {
             result = work => result?,

@@ -1,8 +1,16 @@
 //! A Chromium that sessions and the person share. It runs without a window of its own; we
 //! talk to it over the DevTools protocol through two pipes, so no port is open to others.
 
+mod design;
+mod tools;
+mod tunnel;
+
+pub use design::{Change, Draft, Look, PROPERTIES, Step, wish};
+pub(crate) use tunnel::listens;
+
 use crate::config::home;
 use crate::event::{Tool, ToolKind};
+use crate::host::Host;
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -14,6 +22,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
+use tunnel::Tunnels;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TEXT: usize = 20_000;
@@ -54,9 +63,22 @@ pub struct Tab {
     pub choice: Option<Choice>,
     /// The page wants files from the person.
     pub files: Option<FileWish>,
+    /// Where the agent did something last.
+    pub pointer: Option<Pointer>,
+    /// The tab that this one shows the developer tools for.
+    pub inspects: Option<String>,
     channel: String,
     /// When its title was last asked for.
     looked: Option<Instant>,
+}
+
+/// In pixels of the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pointer {
+    pub x: f64,
+    pub y: f64,
+    /// Counts what was done, so the same place again is seen as well.
+    pub turn: u64,
 }
 
 /// The open list of a `<select>`.
@@ -341,6 +363,8 @@ struct Connection {
     /// A browser that hangs does not read, so another thread does the writing.
     out: mpsc::Sender<Vec<u8>>,
     waiting: Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
+    /// What developer tools have asked, by the number we gave it.
+    relays: Mutex<HashMap<u64, tools::Relay>>,
     next: std::sync::atomic::AtomicU64,
     child: Mutex<std::process::Child>,
     alive: std::sync::atomic::AtomicBool,
@@ -426,6 +450,10 @@ struct State {
     /// Sessions and the sites the person let their agents use.
     allowed: HashSet<(String, String)>,
     connection: Option<Arc<Connection>>,
+    /// The other computers that sessions work on.
+    places: HashMap<String, Host>,
+    /// Open developer tools, by the id of their own tab.
+    tools: HashMap<String, tools::Link>,
     /// The newest last.
     history: Option<Vec<Visit>>,
     /// Files being downloaded, with their names, by the id of the download.
@@ -441,7 +469,10 @@ pub struct Hub {
     program: Mutex<Option<PathBuf>>,
     state: Mutex<State>,
     starting: tokio::sync::Mutex<()>,
+    /// A picture taken while the size changes puts the old size back.
+    sizing: tokio::sync::Mutex<()>,
     changed: watch::Sender<u64>,
+    tunnels: Arc<Tunnels>,
 }
 
 /// The first installed browser that speaks DevTools.
@@ -685,44 +716,38 @@ const CHOOSE: &str = r#"(() => {
   };
 })()"#;
 
-const DESCRIBE: &str = r#"((x, y) => {
-  let e = document.elementFromPoint(x, y);
-  if (!e) return null;
-  const parts = [];
-  for (let n = e; n && n.nodeType === 1 && parts.length < 5; n = n.parentElement) {
-    if (n.id) { parts.unshift('#' + CSS.escape(n.id)); break; }
-    let part = n.tagName.toLowerCase();
-    const twins = n.parentElement ? [...n.parentElement.children].filter(c => c.tagName === n.tagName) : [];
-    if (twins.length > 1) part += `:nth-of-type(${twins.indexOf(n) + 1})`;
-    parts.unshift(part);
-  }
-  const r = e.getBoundingClientRect();
-  const names = [];
-  // Only a build for development has names that mean something.
-  if (/^(localhost|127\.0\.0\.1|\[::1\]|.*\.localhost)$/.test(location.hostname)) {
+/// What an element is called: `path` for a selector, and `components` for those of React.
+const WHO: &str = r#"
+  const path = e => {
+    const parts = [];
+    for (let n = e; n && n.nodeType === 1 && parts.length < 5; n = n.parentElement) {
+      if (n.id) { parts.unshift('#' + CSS.escape(n.id)); break; }
+      let part = n.tagName.toLowerCase();
+      const twins = n.parentElement ? [...n.parentElement.children].filter(c => c.tagName === n.tagName) : [];
+      if (twins.length > 1) part += `:nth-of-type(${twins.indexOf(n) + 1})`;
+      parts.unshift(part);
+    }
+    return parts.join(' > ');
+  };
+  const components = e => {
+    const names = [];
+    // Only a build for development has names that mean something.
+    if (!/^(localhost|127\.0\.0\.1|\[::1\]|.*\.localhost)$/.test(location.hostname)) return names;
     const key = Object.keys(e).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
     for (let f = key && e[key]; f && names.length < 4; f = f.return) {
       const t = f.type && (f.type.render || f.type.type || f.type);
       const name = typeof t === 'function' && (f.type.displayName || t.displayName || t.name);
       if (name && names[names.length - 1] !== name) names.push(name);
     }
-  }
-  return JSON.stringify({ selector: parts.join(' > '), html: e.outerHTML.slice(0, 2000), rect: [r.x, r.y, r.width, r.height], names: names.reverse() });
-})"#;
+    return names.reverse();
+  };
+"#;
 
-/// The styles that differ from those of an element without any.
-const STYLES: &str = r#"((x, y) => {
+const DESCRIBE: &str = r#"((x, y) => {
   const e = document.elementFromPoint(x, y);
-  if (!e) return '';
-  const bare = document.createElement(e.tagName);
-  document.documentElement.append(bare);
-  const own = getComputedStyle(e), none = getComputedStyle(bare), lines = [];
-  for (const name of own) {
-    const value = own.getPropertyValue(name);
-    if (!name.startsWith('--') && !/^(-webkit-|block-size|inline-size|perspective-origin|transform-origin)/.test(name) && value !== none.getPropertyValue(name)) lines.push(`${name}: ${value}`);
-  }
-  bare.remove();
-  return lines.slice(0, 80).join('\n');
+  if (!e) return null;
+  const r = e.getBoundingClientRect();
+  return JSON.stringify({ selector: path(e), html: e.outerHTML.slice(0, 2000), rect: [r.x, r.y, r.width, r.height], names: components(e) });
 })"#;
 
 /// The largest elements that are completely inside an area.
@@ -748,7 +773,9 @@ impl Hub {
             program: Mutex::new(program),
             state: Mutex::default(),
             starting: tokio::sync::Mutex::new(()),
+            sizing: tokio::sync::Mutex::new(()),
             changed: watch::channel(0).0,
+            tunnels: Arc::default(),
         })
     }
 
@@ -791,6 +818,12 @@ impl Hub {
         tabs.cloned().collect()
     }
 
+    /// Those with a page in them.
+    fn own_tabs(&self, session: &str) -> Vec<Tab> {
+        let tabs = self.tabs(session).into_iter();
+        tabs.filter(|tab| !tab.is_tools()).collect()
+    }
+
     pub fn tab(&self, id: &str) -> Option<Tab> {
         self.state().tabs.iter().find(|t| t.id == id).cloned()
     }
@@ -815,6 +848,7 @@ impl Hub {
             let mut state = self.state();
             state.tabs.clear();
             state.records.clear();
+            state.tools.clear();
             state.downloads.clear();
             state.connection = Some(connection.clone());
         }
@@ -920,6 +954,7 @@ impl Hub {
         let connection = Arc::new(Connection {
             out,
             waiting: Mutex::default(),
+            relays: Mutex::default(),
             next: 1.into(),
             child: Mutex::new(child),
             alive: true.into(),
@@ -941,7 +976,10 @@ impl Hub {
                         continue;
                     };
                     if let Some(id) = message["id"].as_u64() {
-                        if let Some(reply) = connection.waiting.lock().unwrap().remove(&id) {
+                        let relay = connection.relays.lock().unwrap().remove(&id);
+                        if let Some(relay) = relay {
+                            relay.answer(&connection, message);
+                        } else if let Some(reply) = connection.waiting.lock().unwrap().remove(&id) {
                             let _ = reply.send(match message.get("error") {
                                 Some(error) => Err(anyhow!(
                                     "{}",
@@ -984,6 +1022,9 @@ impl Hub {
         let params = &message["params"];
         let channel = message["sessionId"].as_str().unwrap_or_default();
         let method = message["method"].as_str().unwrap_or_default();
+        if self.relay(connection, channel, &message) {
+            return;
+        }
         if self.record(channel, method, params) {
             return self.touch();
         }
@@ -1082,12 +1123,22 @@ impl Hub {
             }
             "Target.targetDestroyed" => {
                 let id = params["targetId"].as_str().unwrap_or_default();
+                self.end_tools(connection, id);
                 {
                     let mut state = self.state();
                     state.tabs.retain(|t| t.id != id);
                     state.records.remove(id);
                 }
+                for tools in self.tools_of(id) {
+                    let end = json!({ "targetId": tools });
+                    let _ = connection.send("", "Target.closeTarget", end);
+                }
                 self.touch();
+            }
+            "Fetch.requestPaused" => {
+                let (hub, connection) = (self.clone(), connection.clone());
+                let (channel, params) = (channel.to_owned(), params.clone());
+                runtime.spawn(async move { hub.lead(&connection, &channel, &params).await });
             }
             "Target.targetCreated" => {
                 // A page opened by one of ours, such as a link with target=_blank.
@@ -1228,9 +1279,62 @@ impl Hub {
         for domain in ["Runtime.enable", "Log.enable", "Network.enable"] {
             connection.call(&channel, domain, json!({})).await?;
         }
+        if self.place(session).is_some() {
+            let names = ["localhost", "127.0.0.1", "[::1]", "*.localhost"];
+            let all = names.iter().flat_map(|name| ["/*", ":*"].map(|end| format!("*://{name}{end}")));
+            let patterns: Vec<Value> = all.map(|all| json!({ "urlPattern": all })).collect();
+            let params = json!({ "patterns": patterns });
+            connection.call(&channel, "Fetch.enable", params).await?;
+        }
         self.start_frames(connection, &channel).await?;
         self.touch();
         Ok(())
+    }
+
+    /// Where a session works, so that `localhost` in its pages means that computer.
+    pub fn belongs(&self, session: &str, folder: &Path) {
+        let mut state = self.state();
+        match crate::host::of(folder) {
+            Some(host) => state.places.insert(session.into(), host),
+            None => state.places.remove(session),
+        };
+    }
+
+    fn place(&self, session: &str) -> Option<Host> {
+        self.state().places.get(session).cloned()
+    }
+
+    /// Makes a way to where an address leads on another computer. Returns the port of it here,
+    /// or nothing for any other address.
+    async fn way(&self, session: &str, url: &str) -> Result<Option<u16>> {
+        let port = tunnel::port_of(url).filter(|_| is_local(&host(url)));
+        let (Some(port), Some(place)) = (port, self.place(session)) else {
+            return Ok(None);
+        };
+        let tunnels = self.tunnels.clone();
+        let here = tokio::task::spawn_blocking(move || tunnels.to(&place, port)).await??;
+        Ok(Some(here))
+    }
+
+    /// Sends a request of a page for `localhost` on to the computer that is meant.
+    async fn lead(&self, connection: &Connection, channel: &str, params: &Value) {
+        let url = params["request"]["url"].as_str().unwrap_or_default();
+        let tab = |t: &&Tab| t.channel == channel;
+        let session = self.state().tabs.iter().find(tab).map(|t| t.session.clone());
+        let id = &params["requestId"];
+        let (method, answer) = match self.way(&session.unwrap_or_default(), url).await {
+            Ok(None) => ("Fetch.continueRequest", json!({ "requestId": id })),
+            Ok(Some(here)) => {
+                let url = tunnel::with_port(url, here);
+                ("Fetch.continueRequest", json!({ "requestId": id, "url": url }))
+            }
+            Err(error) => {
+                log::info!("browser: {error:#}");
+                let why = json!({ "requestId": id, "errorReason": "ConnectionRefused" });
+                ("Fetch.failRequest", why)
+            }
+        };
+        let _ = connection.send(channel, method, answer);
     }
 
     /// Asks for the title of a page, since the browser tells it only when the address changes.
@@ -1318,6 +1422,7 @@ impl Hub {
             .filter(|t| t.session == session)
         {
             tab.used = false;
+            tab.pointer = None;
         }
         self.touch();
     }
@@ -1391,7 +1496,13 @@ impl Hub {
         let id = created["targetId"].as_str().context("no tab came back")?;
         self.adopt(&connection, id.into(), session, None).await?;
         self.update(id, |tab| tab.agent = agent);
-        self.navigate(id, url).await?;
+        if let Err(error) = self.navigate(id, url).await {
+            // The browser has a page of its own for what it could not reach.
+            if !error.to_string().contains("net::ERR_") {
+                let _ = self.close(id).await;
+            }
+            return Err(error);
+        }
         Ok(id.into())
     }
 
@@ -1419,7 +1530,14 @@ impl Hub {
         self.update(id, |tab| {
             (tab.crashed, tab.loading) = (false, true);
             tab.wanted = url.clone();
+            tab.pointer = None;
         });
+        // Said here, it is more than that a connection was refused.
+        let session = self.tab(id).map(|tab| tab.session).unwrap_or_default();
+        if let Err(error) = self.way(&session, &url).await {
+            self.update(id, |tab| tab.loading = false);
+            return Err(error);
+        }
         let result = self
             .call(id, "Page.navigate", json!({ "url": url }))
             .await?;
@@ -1479,16 +1597,24 @@ impl Hub {
 
     pub async fn close(&self, id: &str) -> Result<()> {
         let (connection, _) = self.channel(id)?;
+        let mut all = self.tools_of(id);
+        all.push(id.into());
+        for id in &all {
+            self.end_tools(&connection, id);
+        }
         {
             let mut state = self.state();
-            state.tabs.retain(|t| t.id != id);
-            state.records.remove(id);
+            state.tabs.retain(|t| !all.contains(&t.id));
+            state.records.retain(|id, _| !all.contains(id));
         }
         self.touch();
-        connection
-            .call("", "Target.closeTarget", json!({ "targetId": id }))
-            .await
-            .map(|_| ())
+        let mut done = Ok(Value::Null);
+        for id in &all {
+            let end = json!({ "targetId": id });
+            done = connection.call("", "Target.closeTarget", end).await;
+        }
+        // The last one is the page itself.
+        done.map(|_| ())
     }
 
     /// Forgets everything that sites have stored, and which pages were looked at. The
@@ -1499,6 +1625,7 @@ impl Hub {
             let (tabs, connection) = {
                 let mut state = self.state();
                 state.records.clear();
+                state.tools.clear();
                 (std::mem::take(&mut state.tabs), state.connection.take())
             };
             if let Some(connection) = connection {
@@ -1527,20 +1654,21 @@ impl Hub {
         };
         self.touch();
         // The pages come back in any case.
-        for tab in tabs {
+        for tab in tabs.into_iter().filter(|tab| !tab.is_tools()) {
             self.open_for(&tab.session, &tab.url, tab.agent).await?;
         }
         cleared
     }
 
     pub async fn close_session(&self, session: &str) {
-        for tab in self.tabs(session) {
+        for tab in self.own_tabs(session) {
             let _ = self.close(&tab.id).await;
         }
     }
 
     /// Sets the page area. `scale` is the pixel ratio of the screen.
     pub async fn resize(&self, id: &str, size: (u32, u32), scale: f32, mobile: bool) -> Result<()> {
+        let _one = self.sizing.lock().await;
         self.update(id, |tab| {
             tab.size = size;
             tab.mobile = mobile;
@@ -1596,7 +1724,8 @@ impl Hub {
     }
 
     pub async fn element_at(&self, id: &str, x: f64, y: f64) -> Result<Option<Element>> {
-        let found = self.evaluate(id, &format!("{DESCRIBE}({x}, {y})")).await?;
+        let script = format!("(() => {{ {WHO}\nreturn {DESCRIBE}({x}, {y}) }})()");
+        let found = self.evaluate(id, &script).await?;
         let Some(text) = found.as_str() else {
             return Ok(None);
         };
@@ -1610,30 +1739,6 @@ impl Hub {
                 .collect(),
             rect: [side(0), side(1), side(2), side(3)],
         }))
-    }
-
-    /// Writes an element and what gives it its look into the console.
-    pub async fn inspect(&self, id: &str, x: f64, y: f64) -> Result<()> {
-        let Some(element) = self.element_at(id, x, y).await? else {
-            return Ok(());
-        };
-        let script = format!("{STYLES}({x}, {y})");
-        let styles = self.evaluate(id, &script).await?;
-        let [.., width, height] = element.rect;
-        let mut text = format!(
-            "{} ({width:.0} × {height:.0})\n{}",
-            element.selector, element.html
-        );
-        if !element.components.is_empty() {
-            text += &format!("\nComponent: {}", element.components.join(" > "));
-        }
-        text += &format!("\n{}", styles.as_str().unwrap_or_default());
-        let mut state = self.state();
-        let record = state.records.entry(id.into()).or_default();
-        record.say(LogLevel::Info, text, String::new());
-        drop(state);
-        self.touch();
-        Ok(())
     }
 
     /// The HTML of what is inside a part of the visible page.
@@ -1656,6 +1761,7 @@ impl Hub {
 
     /// A PNG of the visible page or a part of it, measured from the corner of what is visible.
     pub async fn picture(&self, id: &str, part: Option<[f64; 4]>) -> Result<Vec<u8>> {
+        let _one = self.sizing.lock().await;
         let mut params = json!({ "format": "png" });
         if let Some([x, y, width, height]) = part {
             // The browser counts from the top of the whole page.
@@ -1675,7 +1781,7 @@ impl Hub {
     /// The page an agent means. Without an id that is one of its own, or, if it has none, the
     /// one the person has open.
     fn target(&self, session: &str, args: &Value) -> Option<Tab> {
-        let mut tabs = self.tabs(session);
+        let mut tabs = self.own_tabs(session);
         match args["tab"].as_str().filter(|t| !t.is_empty()) {
             Some(id) => tabs.into_iter().find(|t| t.id == id),
             None if tabs.iter().any(|t| t.agent) => tabs.into_iter().rfind(|t| t.agent),
@@ -1743,7 +1849,7 @@ impl Hub {
             );
         }
         if action == "list" {
-            let tabs = self.tabs(session);
+            let tabs = self.own_tabs(session);
             let lines: Vec<String> = tabs
                 .iter()
                 .map(|t| {
@@ -1912,6 +2018,7 @@ impl Hub {
             }
             "click" => {
                 let (x, y) = self.point(id, args).await?;
+                self.point_out(id, x, y);
                 for input in [
                     Input::Move { x, y, held: false },
                     Input::Down { x, y, clicks: 1 },
@@ -1941,6 +2048,9 @@ impl Hub {
                         }})()"#
                     );
                     found = self.evaluate(id, &script).await?;
+                    if let Ok((x, y)) = self.point(id, args).await {
+                        self.point_out(id, x, y);
+                    }
                 }
                 match &found {
                     Value::Bool(true) => {
@@ -1970,6 +2080,14 @@ impl Hub {
             .await?;
         let now = now.as_str().unwrap_or_default();
         Ok((format!("Done. The page is now:\n{now}"), None))
+    }
+
+    /// Notes where the agent does something, for the person who watches.
+    fn point_out(&self, id: &str, x: f64, y: f64) {
+        self.update(id, |tab| {
+            let turn = tab.pointer.map_or(0, |last| last.turn) + 1;
+            tab.pointer = Some(Pointer { x, y, turn });
+        });
     }
 
     /// Gives a page that started loading some time to finish.
@@ -2593,5 +2711,83 @@ mod tests {
         assert_eq!(cookies(&id).await, 0);
         hub.close_session("s").await;
         assert!(hub.tabs("s").is_empty());
+    }
+
+    /// Needs a browser as well, see above.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn a_person_can_look_into_a_page_and_try_another_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = std::env::var_os("DEBIL_TEST_BROWSER").map(PathBuf::from);
+        let hub = Hub::new(dir.path().into(), program);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let body = "<title>T</title><body style='margin:0'><h1 id=top style='margin:0;color:red'>Hello</h1><div><b>a</b> b</div>";
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        let id = hub.open("s", &site).await.unwrap();
+        hub.settle(&id).await;
+
+        let set = |name: &str, value: &str| Step::Set(name.into(), value.into());
+        let draft = hub.design(&id, Step::At(10., 10.)).await.unwrap();
+        let look = draft.look.unwrap();
+        assert_eq!((look.selector.as_str(), look.text.as_deref()), ("#top", Some("Hello")));
+        assert_eq!(look.style("color"), "rgb(255, 0, 0)");
+        let draft = hub.design(&id, set("color", "blue")).await.unwrap();
+        assert_eq!(draft.look.unwrap().style("color"), "rgb(0, 0, 255)");
+        let bad = hub.design(&id, set("color", "nonsense")).await.unwrap_err();
+        assert!(bad.to_string().contains("nonsense"), "{bad}");
+        let draft = hub.design(&id, set("text", "Bye \"you\"")).await.unwrap();
+        assert_eq!(draft.changes.len(), 2, "{draft:?}");
+        assert_eq!(draft.changes[1].before, "Hello");
+        let text = hub.evaluate(&id, "document.querySelector('h1').innerText").await;
+        assert_eq!(text.unwrap(), "Bye \"you\"");
+        // What was there before comes back.
+        let draft = hub.design(&id, Step::Undo(0)).await.unwrap();
+        assert_eq!(draft.look.unwrap().style("color"), "rgb(255, 0, 0)");
+        let draft = hub.design(&id, set("text", "Hello")).await.unwrap();
+        assert!(draft.changes.is_empty(), "{draft:?}");
+        hub.design(&id, set("font-size", "50px")).await.unwrap();
+        let draft = hub.design(&id, Step::UndoAll).await.unwrap();
+        assert!(draft.changes.is_empty() && draft.look.unwrap().style("font-size") != "50px");
+        let draft = hub.design(&id, Step::Out).await.unwrap();
+        assert_eq!(draft.look.unwrap().selector, "html > body");
+        assert!(hub.design(&id, set("text", "x")).await.is_err(), "it has elements");
+
+        let tools = hub.open_tools(&id, Some((10., 10.)), true).await.unwrap();
+        assert_eq!(hub.tab(&tools).unwrap().inspects.as_deref(), Some(id.as_str()));
+        assert_eq!(hub.open_tools(&id, None, true).await.unwrap(), tools, "only once");
+        // The page has its elements in there, behind several borders of components.
+        let shown = "(() => { const all = n => (n.shadowRoot ? all(n.shadowRoot) : '') + [...n.childNodes].map(c => c.nodeType === 3 ? c.data : all(c)).join(''); return all(document.body) })()";
+        let mut text = String::new();
+        for _ in 0..50 {
+            text = hub.evaluate(&tools, shown).await.unwrap().to_string();
+            if text.contains("Hello") && text.contains("h1#top") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(text.contains("Hello") && text.contains("h1#top"), "{text}");
+        assert!(hub.evaluate(&tools, "matchMedia('(prefers-color-scheme: dark)').matches").await.unwrap() == true);
+        // An agent has no use of them.
+        let (list, _) = hub.act("s", &json!({ "action": "list" }), "").await.unwrap();
+        assert_eq!(list.lines().count(), 1, "{list}");
+        let sneaky = json!({ "action": "read", "tab": tools });
+        assert!(hub.act("s", &sneaky, &hub.site("s", &sneaky)).await.is_err());
+        // Both go together, but the page does not go with its tools.
+        hub.close(&tools).await.unwrap();
+        assert_eq!(hub.tabs("s").len(), 1);
+        hub.open_tools(&id, None, false).await.unwrap();
+        hub.close(&id).await.unwrap();
+        assert!(hub.tabs("s").is_empty() && hub.state().tools.is_empty());
     }
 }

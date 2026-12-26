@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,11 +27,21 @@ pub struct Sandbox {
     /// What commands cannot read, outside the folders of the session.
     pub hidden: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    /// Folders from the settings that commands may write into as well.
+    more: Vec<PathBuf>,
     folders: Vec<PathBuf>,
     /// The repositories of these folders.
     stores: Vec<PathBuf>,
     /// Stands in for the shared temporary folder and is deleted with this value.
-    temp: PathBuf,
+    temp: Arc<Temp>,
+}
+
+struct Temp(PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 const DEVICES: &[&str] = &[
@@ -47,23 +58,32 @@ const DEVICES: &[&str] = &[
 impl Sandbox {
     pub fn new(level: Level, folders: &[PathBuf], more: &[PathBuf]) -> Result<Self> {
         let temp = std::env::temp_dir().join(format!("debil-commands-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&temp)?;
+        Ok(Self::with(level, folders, more, Arc::new(Temp(temp))))
+    }
+
+    /// The same for an agent that works in other folders. They share the temporary one.
+    pub fn beside(&self, folders: &[PathBuf]) -> Self {
+        Self::with(self.level, folders, &self.more, self.temp.clone())
+    }
+
+    fn with(level: Level, folders: &[PathBuf], more: &[PathBuf], temp: Arc<Temp>) -> Self {
         let mut write = folders.to_vec();
         // A worktree keeps its commits in the repository it was made from.
         let stores = folders.iter().filter_map(|dir| crate::git::store(dir));
         let stores: Vec<PathBuf> = stores.collect();
         write.extend_from_slice(&stores);
         write.extend_from_slice(more);
-        write.push(temp.clone());
-        let sandbox = Self {
+        write.push(temp.0.clone());
+        Self {
             level,
+            more: more.to_vec(),
             hidden: vec![],
             write,
             folders: folders.to_vec(),
             stores,
             temp,
-        };
-        std::fs::create_dir(&sandbox.temp)?;
-        Ok(sandbox)
+        }
     }
 
     /// Whether commands can send nothing away, so that nobody has to be asked. Older kernels
@@ -186,7 +206,7 @@ impl Sandbox {
         let Some(rules): Option<OwnedFd> = rules.into() else {
             bail!("the kernel did not take the rules of the sandbox");
         };
-        command.env("TMPDIR", &self.temp);
+        command.env("TMPDIR", &self.temp.0);
         // Only plain system calls are safe between fork and exec.
         unsafe {
             command.pre_exec(move || {
@@ -251,12 +271,6 @@ fn around(hidden: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     open
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.temp);
-    }
 }
 
 /// How much the kernel can do; 0 or less if nothing.

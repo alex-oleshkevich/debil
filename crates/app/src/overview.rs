@@ -8,11 +8,28 @@ use crate::ui::*;
 use debil_core::event::*;
 use debil_core::session::{Session, State, millis, workspace_name};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress as Bar;
 use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::Path;
+
+/// What a session may cost, to choose from.
+pub const LIMITS: [Option<f64>; 8] = [
+    None,
+    Some(1.),
+    Some(2.),
+    Some(5.),
+    Some(10.),
+    Some(20.),
+    Some(50.),
+    Some(100.),
+];
+
+pub fn limit_name(limit: Option<f64>) -> String {
+    limit.map_or("No limit".into(), |limit| format!("${limit}"))
+}
 
 pub struct Overview {
     id: String,
@@ -40,6 +57,46 @@ impl Overview {
         }
     }
 
+    /// What the session cost, with a menu for how much it may.
+    fn cost(&self, text: String, limit: Option<f64>, cx: &App) -> Div {
+        let (model, id) = (self.model.clone(), self.id.clone());
+        let label = match limit {
+            Some(_) => "Limit",
+            None => "Set a limit",
+        };
+        h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(92.))
+                    .text_color(palette(cx).faint)
+                    .child("Cost"),
+            )
+            .child(div().flex_1().min_w_0().child(text))
+            .child(
+                quiet("limit", cx)
+                    .xsmall()
+                    .label(label)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for choice in LIMITS {
+                            let (model, id) = (model.clone(), id.clone());
+                            menu = menu.item(
+                                PopupMenuItem::new(limit_name(choice))
+                                    .checked(choice == limit)
+                                    .on_click(move |_, _, cx| {
+                                        model.update(cx, |model, cx| {
+                                            model.raise_limit(&id, choice, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+    }
+
     fn state(&self, session: &Session, cx: &App) -> Div {
         let p = palette(cx);
         let since = |start: Option<u64>| {
@@ -51,7 +108,7 @@ impl Overview {
                 let user = |i: &Item| matches!(i.body, Body::User(_));
                 // From the message on, as in the transcript.
                 let first = session.items.iter().rposition(user).unwrap_or(0);
-                let waited = session.waited(first..session.items.len());
+                let waited = session.waited(first..session.items.len(), true);
                 let start = session.items.get(first).map(|i| i.started + waited);
                 let title = match since(start) {
                     Some(time) => format!("Working for {time}"),
@@ -69,6 +126,11 @@ impl Overview {
                 dot(p.orange).into_any_element(),
                 "Waits for you".into(),
                 session.reason(),
+            ),
+            State::Ready if session.meta.limit_hit => (
+                dot(p.orange).into_any_element(),
+                "Stopped at its limit".into(),
+                None,
             ),
             State::Ready => (
                 Icon::new(IconName::Check)
@@ -237,8 +299,25 @@ impl Render for Overview {
                 .as_ref()
                 .map(|p| ("Pull request", format!("#{}", p.number))),
         );
-        facts.extend(meta.usage.cost.map(|c| ("Cost", dollars(c))));
         let usage = meta.usage;
+        let cost = match cost_of(&usage) {
+            Some(cost) => cost,
+            None if usage.unpriced => "No price known".into(),
+            None => "Nothing yet".into(),
+        };
+        let cost = match meta.limit {
+            Some(limit) => format!("{cost} of ${limit}"),
+            None => cost,
+        };
+        let cost = self.cost(cost, meta.limit, cx);
+        let blind = (usage.unpriced && meta.limit.is_some()).then(|| {
+            div()
+                .text_color(p.orange)
+                .child(match usage.cost {
+                    None => "The model has no price, so the limit cannot stop it. Its price can be set with the agent in the settings.",
+                    Some(_) => "Some of the work was done by a model without a price, and does not count towards the limit.",
+                })
+        });
         v_flex()
             .id("overview")
             .size_full()
@@ -290,6 +369,8 @@ impl Render for Overview {
                             .child(div().flex_none().w(px(92.)).text_color(p.faint).child(name))
                             .child(div().flex_1().min_w_0().child(visible(&value)))
                     }))
+                    .child(cost)
+                    .children(blind)
                     .into_any_element(),
             ))
             .into_any_element()

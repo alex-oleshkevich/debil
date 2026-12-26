@@ -10,6 +10,7 @@ use debil_core::config::{self, Agent, Appearance, Backend, Pace, Settings};
 use debil_core::event::Level;
 use debil_core::host;
 use debil_core::import;
+use debil_core::price::Price;
 use debil_core::rules::{EVERYWHERE, Effect, Rule};
 use debil_core::sandbox;
 use debil_core::store::SessionMeta;
@@ -93,6 +94,8 @@ pub struct SettingsView {
     rule_dir: Option<PathBuf>,
     rule_error: Option<String>,
     at_login: bool,
+    /// Language servers and debuggers that were downloaded.
+    fetched: Vec<debil_core::programs::Fetched>,
     /// The shortcut that waits for its new key.
     catching: Option<(&'static str, Subscription)>,
     key_focus: FocusHandle,
@@ -391,15 +394,6 @@ impl SettingsView {
                     this.change(cx, |s| s.browser = program);
                 }
             }),
-            cx.subscribe_in(
-                &rule,
-                window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => this.add_rule(window, cx),
-                    InputEvent::Change => cx.notify(),
-                    _ => {}
-                },
-            ),
         ];
         Self {
             model,
@@ -415,6 +409,7 @@ impl SettingsView {
             rule_effect: Effect::Allow,
             rule_about: 0,
             at_login: crate::login::is_on(),
+            fetched: vec![],
             fonts: std::iter::once(String::new())
                 .chain(cx.text_system().all_font_names())
                 .collect(),
@@ -557,6 +552,39 @@ impl SettingsView {
             |this, value, _, cx| this.change(cx, |s| s.default_agent = value),
             cx,
         );
+        let forges = v_flex()
+            .items_end()
+            .gap_1()
+            .when(settings.forges.is_empty(), |this| {
+                this.child(div().text_color(palette(cx).soft).child("Not signed in"))
+            })
+            .children(settings.forges.keys().map(|host| {
+                let (name, host) = (visible(host), host.clone());
+                h_flex().gap_2().child(name.clone()).child(
+                    Button::new(SharedString::from(format!("forge-{host}")))
+                        .outline()
+                        .small()
+                        .label("Sign out")
+                        .accessibility_label(format!("Sign out of {name}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.model
+                                .update(cx, |model, cx| model.sign_out_forge(&host, cx));
+                        })),
+                )
+            }));
+        let limits = crate::overview::LIMITS.into_iter();
+        let own = settings.spend_limit;
+        let own = own.filter(|l| !crate::overview::LIMITS.contains(&Some(*l)));
+        let spend_limit = self.choice(
+            "spend-limit",
+            &settings.spend_limit,
+            limits
+                .chain(own.map(Some))
+                .map(|l| (l, crate::overview::limit_name(l)))
+                .collect(),
+            |this, value, _, cx| this.change(cx, |s| s.spend_limit = value),
+            cx,
+        );
         let apis = agents.iter().filter(|a| a.backend == Backend::OpenAi);
         let tab_agent = self.choice(
             "tab-agent",
@@ -586,12 +614,26 @@ impl SettingsView {
                 let on = *on;
                 this.change(cx, |s| s.tab_clipboard = on);
             }));
+        let tab_chat = Switch::new("tab-chat")
+            .checked(settings.tab_chat)
+            .accessibility_label("Conversation for Tab")
+            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                let on = *on;
+                this.change(cx, |s| s.tab_chat = on);
+            }));
         let tab_jump = Switch::new("tab-jump")
             .checked(settings.tab_jump)
             .accessibility_label("Tab to other places")
             .on_change(cx.listener(|this, on: &bool, _, cx| {
                 let on = *on;
                 this.change(cx, |s| s.tab_jump = on);
+            }));
+        let lenses = Switch::new("lenses")
+            .checked(settings.lenses)
+            .accessibility_label("Buttons above functions")
+            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                let on = *on;
+                this.change(cx, |s| s.lenses = on);
             }));
         let tell_edits = Switch::new("tell-edits")
             .checked(settings.tell_edits)
@@ -629,6 +671,24 @@ impl SettingsView {
                 debil_core::host::forward_agent(on);
                 this.change(cx, |s| s.forward_ssh_agent = on);
             }));
+        let mut programs = vec![(String::new(), "All programs".to_string())];
+        let known = &self.model.read(cx).programs;
+        let chosen = Some(&settings.computer_program).filter(|p| !p.is_empty());
+        programs.extend(
+            known
+                .iter()
+                .chain(chosen.filter(|p| !known.contains(p)))
+                .map(|name| (name.clone(), visible(name))),
+        );
+        let computer_program = self.choice(
+            "computer-program",
+            &settings.computer_program,
+            programs,
+            |this, value, _, cx| {
+                (this.model).update(cx, |model, cx| model.limit_computer(value, cx));
+            },
+            cx,
+        );
         let computer = Switch::new("computer-use")
             .checked(settings.computer_use)
             .accessibility_label("Computer use")
@@ -706,6 +766,27 @@ impl SettingsView {
                 .accessibility_label(format!("Open {path}"))
                 .on_click(move |_, _, cx| cx.reveal_path(path.as_ref()))
         };
+        let fetched = self.fetched.clone();
+        let view = cx.weak_entity();
+        let programs = Button::new("fetched")
+            .small()
+            .outline()
+            .label(match fetched.len() {
+                0 => "None".into(),
+                n => SharedString::from(format!("{n} installed")),
+            })
+            .disabled(fetched.is_empty())
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for program in &fetched {
+                    let (view, id) = (view.clone(), program.offer.id.clone());
+                    let label = format!("Remove {} {}", program.offer.name, program.offer.version);
+                    menu = menu.item(PopupMenuItem::new(visible(&label)).on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| this.read_fetched(Some(id.clone()), cx));
+                    }));
+                }
+                menu
+            });
         use Section::{Appearance as Look, Editor, General, Programs};
         let parts: Vec<(Section, &str, Vec<Entry>)> = vec![
             (
@@ -728,9 +809,19 @@ impl SettingsView {
                         tell_problems,
                     ),
                     Entry::new(
+                        "Limit for new sessions",
+                        "A session stops once it has cost this much and asks how to go on. Claude tells its costs itself, others are estimated with the prices of models.dev, which are fetched once a day.",
+                        spend_limit,
+                    ),
+                    Entry::new(
                         "Computer use",
                         "Agents may ask to see your screen and to use mouse and keyboard, each time or once for a session.",
                         computer,
+                    ),
+                    Entry::new(
+                        "Programs for computer use",
+                        "With one program chosen, agents press its buttons and fill in its fields by name. They get no mouse and no keyboard, and see nothing else.",
+                        computer_program,
                     ),
                 ],
             ),
@@ -809,6 +900,16 @@ impl SettingsView {
                         tab_jump,
                     ),
                     Entry::new(
+                        "Buttons above functions",
+                        "Explain, refactor or describe a function, and debug a test. It takes a language server.",
+                        lenses,
+                    ),
+                    Entry::new(
+                        "Conversation for Tab",
+                        "Tab completion also sends the end of your last conversation in this project, so it knows what you are at.",
+                        tab_chat,
+                    ),
+                    Entry::new(
                         "Clipboard and terminal for Tab",
                         "Tab completion also sends what you copied last and the end of the terminal.",
                         tab_clipboard,
@@ -833,9 +934,19 @@ impl SettingsView {
                 "Servers and programs",
                 vec![
                     Entry::new(
+                        "GitLab, Gitea and Forgejo",
+                        "Pull requests there need a token. The Pull request tab asks for it. GitHub works through its program gh.",
+                        forges,
+                    ),
+                    Entry::new(
                         "Use your ssh keys on servers",
                         "Git and other programs on a server may sign in elsewhere as you, for as long as you are connected. Only for servers you trust. Counts from the next connection.",
                         forward,
+                    ),
+                    Entry::new(
+                        "Downloaded programs",
+                        "Language servers and debuggers that were fetched with your consent.",
+                        programs,
                     ),
                     Entry::new(
                         "Container program",
@@ -1104,8 +1215,38 @@ impl SettingsView {
         });
     }
 
+    /// Removes one of the downloaded programs, and reads which are there.
+    fn read_fetched(&self, remove: Option<String>, cx: &mut Context<Self>) {
+        let work = cx.background_spawn(async move {
+            let removed = remove.map_or(Ok(()), |id| debil_core::programs::remove(&id));
+            (removed, debil_core::programs::list())
+        });
+        cx.spawn(async move |this, cx| {
+            let (removed, fetched) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.fetched = fetched;
+                if let Err(error) = removed {
+                    let text = format!("{error:#}");
+                    this.model
+                        .update(cx, |model, cx| model.message(Level::Error, text, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reads what may have changed while something else was on screen.
+    pub fn look_again(&self, cx: &mut Context<Self>) {
+        self.read_fetched(None, cx);
+        if self.model.read(cx).settings.computer_use {
+            self.model.update(cx, |model, cx| model.look_for_programs(cx));
+        }
+    }
+
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
+        self.look_again(cx);
         if section == Section::Registry {
             // Something may have been installed since.
             self.installed.clear();
@@ -1857,6 +1998,7 @@ struct AgentForm {
     key_env: Entity<InputState>,
     key: Entity<InputState>,
     headers: Entity<TextareaState>,
+    prices: Entity<TextareaState>,
     window: Entity<InputState>,
     default_model: Entity<InputState>,
     review_model: Entity<InputState>,
@@ -1883,6 +2025,20 @@ fn parse_pairs(
         .map(|line| match line.split_once(separator) {
             Some((k, v)) if !k.trim().is_empty() => Ok((k.trim().to_owned(), v.trim().to_owned())),
             _ => Err(format!("{what}: “{line}” has no “{separator}”")),
+        })
+        .collect()
+}
+
+/// Names of models can have a colon themselves, as with Ollama.
+fn own_prices(text: &str) -> Result<BTreeMap<String, Price>, String> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let wrong = |why: &str| format!("Prices: “{line}”: {why}");
+            let (model, price) = (line.trim().rsplit_once(": "))
+                .ok_or_else(|| wrong("write the model, a colon and a space first"))?;
+            let price = Price::parse(price).map_err(|why| wrong(&why))?;
+            Ok((model.trim().to_owned(), price))
         })
         .collect()
 }
@@ -1948,6 +2104,12 @@ impl AgentForm {
         let args = area(agent.args.join("\n"), "One argument per line");
         let env = area(pairs(&agent.env, "="), "NAME=value, one per line");
         let headers = area(pairs(&agent.headers, ": "), "Header: value, one per line");
+        let prices = agent.prices.iter();
+        let prices = prices.map(|(model, price)| format!("{model}: {}", price.text()));
+        let prices = area(
+            prices.collect::<Vec<_>>().join("\n"),
+            "model: input, output, cached input",
+        );
         let folders: Vec<_> = agent
             .sandbox_folders
             .iter()
@@ -1973,6 +2135,7 @@ impl AgentForm {
             key_env,
             key,
             headers,
+            prices,
             window: context,
             default_model,
             review_model,
@@ -2008,6 +2171,7 @@ impl AgentForm {
                 return Err(format!("{} is not a full path.", dir.display()));
             }
             agent.headers = parse_pairs(&self.headers.read(cx).value(), ':', "Headers")?;
+            agent.prices = own_prices(&self.prices.read(cx).value())?;
             agent.context_window = match optional(&self.window) {
                 Some(value) => Some(
                     value
@@ -2199,6 +2363,12 @@ impl Render for AgentForm {
                     Input::new(&self.window).aria_label("Context window"),
                     cx,
                 ))
+                .child(field(
+                    "Prices",
+                    "Dollars for a million tokens, one model per line, such as qwen3:32b: 0.3, 1.2, 0.03. Needed for models that are not on models.dev at this address.",
+                    Textarea::new(&self.prices).aria_label("Prices"),
+                    cx,
+                ))
                 .child(self.sandbox(cx))
                 .child(field(
                     "Files that Git ignores",
@@ -2336,6 +2506,14 @@ mod tests {
         assert!(sends_in_the_clear("http://10.0.0.2:8000/v1"));
         assert!(sends_in_the_clear("http://localhost.example.com/v1"));
         assert!(sends_in_the_clear("HTTP://127.example.com/v1"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn prices_of_models_with_a_colon_are_read() {
+        let prices = own_prices("qwen3:32b: 0.3, 1.2\n\nother: $1, 2, 0.1").unwrap();
+        assert_eq!(prices["qwen3:32b"].text(), "0.3, 1.2");
+        assert_eq!(prices["other"].cache_read, Some(0.1));
+        assert!(own_prices("qwen3:32b").is_err() && own_prices("m: free").is_err());
     }
 
     #[::core::prelude::v1::test]

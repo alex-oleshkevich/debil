@@ -19,7 +19,7 @@ pub enum Keys {
 use Keys::{Fixed, Of};
 
 /// What the settings list. Shown with Cmd in place of Ctrl on macOS.
-pub const LIST: [(&str, &[(&str, Keys)]); 5] = [
+pub const LIST: [(&str, &[(&str, Keys)]); 7] = [
     (
         "General",
         &[
@@ -70,6 +70,26 @@ pub const LIST: [(&str, &[(&str, Keys)]); 5] = [
         ],
     ),
     (
+        "Changes",
+        &[
+            ("Next and previous line", Fixed("J, K")),
+            ("Next and previous change", Fixed("N, P")),
+            ("Next and previous file", Fixed("], [")),
+            ("Next and previous comment", Fixed("Shift+N, Shift+P")),
+            ("Comment", Fixed("C")),
+            ("Suggest a change", Fixed("S")),
+            ("Add the comment to the others", Fixed("Ctrl+Enter")),
+            ("Send the comment now", Fixed("Ctrl+Shift+Enter")),
+            ("Fold the file as viewed and go on", Fixed("V")),
+            ("Stage the part and go on", Fixed("Alt+Y")),
+            ("Stage the part and go back", Fixed("Alt+Shift+Y")),
+            ("Stage the file", Fixed("Shift+A")),
+            ("Side by side", Fixed("U")),
+            ("Open the line in the editor", Fixed("Ctrl+O")),
+            ("Find in the changes", Fixed("Ctrl+F")),
+        ],
+    ),
+    (
         "Browser",
         &[
             ("Load the page again", Fixed("F5")),
@@ -77,6 +97,7 @@ pub const LIST: [(&str, &[(&str, Keys)]); 5] = [
             ("Page after", Fixed("Alt+→")),
             ("Find on the page", Fixed("Ctrl+F")),
             ("Print the page", Fixed("Ctrl+P")),
+            ("Developer tools", Fixed("F12")),
         ],
     ),
     (
@@ -95,8 +116,26 @@ pub const LIST: [(&str, &[(&str, Keys)]); 5] = [
             ("Paste, fitted to the file", Fixed("Ctrl+Alt+V")),
             ("Explain a name", Fixed("Ctrl+Shift+Click")),
             ("Explain, refactor, fix", Fixed("Ctrl+.")),
+            ("Next change in the file", Fixed("F7")),
+            ("Previous change in the file", Fixed("Shift+F7")),
+            ("Accept the change of the agent", Fixed("Alt+Y")),
+            ("Reject the change of the agent", Fixed("Alt+N")),
             ("Accept the new code", Fixed("Ctrl+Enter")),
             ("Reject the new code", Fixed("Ctrl+Shift+Backspace")),
+        ],
+    ),
+    (
+        "Debugger",
+        &[
+            ("Start, or go on", Fixed("F5")),
+            ("Stop", Fixed("Shift+F5")),
+            ("Start again", Fixed("Ctrl+Shift+F5")),
+            ("Pause", Fixed("F6")),
+            ("Next line", Fixed("F10")),
+            ("Into the call", Fixed("F11")),
+            ("Out of the function", Fixed("Shift+F11")),
+            ("Add or remove a breakpoint", Fixed("F9")),
+            ("Condition or message of a breakpoint", Fixed("Shift+F9")),
         ],
     ),
 ];
@@ -188,6 +227,8 @@ pub fn shown(name: &str, cx: &App) -> String {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
     let first = keymap.bindings().find(|b| is_of(b, name));
+    // One that only works in its own place cannot be changed, but it is a key.
+    let first = first.or_else(|| keymap.bindings().find(|b| b.action().name() == name));
     let key = first.and_then(|b| b.keystrokes().first());
     key.map_or(String::new(), |key| Kbd::format(key.inner()))
 }

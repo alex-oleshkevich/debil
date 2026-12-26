@@ -70,6 +70,9 @@ pub struct Agent {
     /// Whether a key was put into the keyring; unknown in older settings. Asking the keyring for
     /// nothing makes some desktops offer to create one.
     pub stored_key: Option<bool>,
+    /// What its models cost, where that is not known or not right.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub prices: BTreeMap<String, crate::price::Price>,
     /// What the registry last said about how to start it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registry: Option<Start>,
@@ -160,9 +163,13 @@ pub struct Settings {
     pub tab_agent: String,
     /// What was copied last helps Tab.
     pub tab_clipboard: bool,
+    /// So does the end of the conversation with the agent.
+    pub tab_chat: bool,
     pub tab_pace: Pace,
     /// Tab also offers edits in other places of the file.
     pub tab_jump: bool,
+    /// Buttons above functions in the editor.
+    pub lenses: bool,
     /// Models that write code on Ctrl+I, by agent. The small one of the agent otherwise.
     pub inline_models: BTreeMap<String, String>,
     /// Agents hear what was edited and run in the app since their last answer.
@@ -179,10 +186,14 @@ pub struct Settings {
     pub without_container: BTreeSet<PathBuf>,
     /// Browser program for the panel; the first one found if empty.
     pub browser: String,
+    /// GitLab, Gitea and Forgejo, by the name of the computer. The tokens are in the keyring.
+    pub forges: BTreeMap<String, crate::pull::Login>,
     /// MCP servers with a sign-in in the keyring, by address.
     pub signed_in: Vec<String>,
     /// Agents may ask to use mouse, keyboard and screen of this computer.
     pub computer_use: bool,
+    /// The only program they may use there. All if it is empty.
+    pub computer_program: String,
     /// Web links in a conversation open in the browser tab.
     pub links_in_app: bool,
     /// Links were offered to open in the app once.
@@ -190,6 +201,8 @@ pub struct Settings {
     pub sidebar: Sidebar,
     /// The overview stands beside a session.
     pub details: bool,
+    /// New sessions stop once they have cost this many dollars.
+    pub spend_limit: Option<f64>,
     /// How a model was last used, by agent and model.
     pub tunings: BTreeMap<String, crate::store::Tuning>,
     /// The page with all sessions shows them in columns.
@@ -250,6 +263,7 @@ impl Default for Settings {
         Self {
             appearance: Appearance::System,
             computer_use: false,
+            computer_program: String::new(),
             links_in_app: false,
             links_offered: false,
             notifications: false,
@@ -263,9 +277,11 @@ impl Default for Settings {
             code_font_size: None,
             tab_agent: String::new(),
             tab_clipboard: false,
+            tab_chat: false,
             tab_pace: Pace::Normal,
             inline_models: BTreeMap::new(),
             tab_jump: true,
+            lenses: true,
             tell_edits: true,
             tell_problems: true,
             shell: String::new(),
@@ -274,8 +290,10 @@ impl Default for Settings {
             without_container: BTreeSet::new(),
             browser: String::new(),
             signed_in: vec![],
+            forges: BTreeMap::new(),
             sidebar: Sidebar::default(),
             details: true,
+            spend_limit: None,
             tunings: BTreeMap::new(),
             board: false,
             keys: BTreeMap::new(),

@@ -13,7 +13,7 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::tty;
-use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use debil_core::assist;
 use debil_core::event::Level;
 use gpui_kit::assets::IconName;
@@ -90,7 +90,9 @@ fn window_size(grid: Grid, cell: Size<Pixels>) -> WindowSize {
 
 pub struct Terminal {
     term: Arc<FairMutex<Term<Proxy>>>,
-    sender: EventLoopSender,
+    /// Without one it only shows what it is fed with.
+    sender: Option<EventLoopSender>,
+    parser: Processor,
     grid: Grid,
     cell: Size<Pixels>,
     origin: Point<Pixels>,
@@ -124,7 +126,7 @@ pub struct Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = self.sender.send(Msg::Shutdown);
+        self.tell(Msg::Shutdown);
     }
 }
 
@@ -208,9 +210,45 @@ impl Terminal {
             events,
         } = shell;
         let task = Self::follow(events, cx);
+        Self::with(term, Some(sender), task, (dir, agent), model, to_chat, cx)
+    }
+
+    /// Shows output that comes from somewhere else than a shell, colours included.
+    pub fn still(dir: PathBuf, model: Entity<Model>, to_chat: ToChat, cx: &mut Context<Self>) -> Self {
+        // Nobody listens: such output must not reach the clipboard or answer a question.
+        let proxy = Proxy(unbounded_channel().0);
+        let term = Term::new(Config::default(), &START_GRID, proxy);
+        let term = Arc::new(FairMutex::new(term));
+        let mut this = Self::with(term, None, Task::ready(()), (dir, None), model, to_chat, cx);
+        this.clear();
+        this
+    }
+
+    /// More text for one without a shell.
+    pub fn feed(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        self.parser.advance(&mut *self.term.lock(), text.as_bytes());
+    }
+
+    pub fn clear(&mut self) {
+        // Everything is as at the beginning, and nothing is typed here, so no cursor.
+        self.parser = Processor::new();
+        self.feed("\x1bc\x1b[3J\x1b[?25l");
+    }
+
+    fn with(
+        term: Arc<FairMutex<Term<Proxy>>>,
+        sender: Option<EventLoopSender>,
+        task: Task<()>,
+        (dir, agent): (PathBuf, Option<String>),
+        model: Entity<Model>,
+        to_chat: ToChat,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             term,
             sender,
+            parser: Processor::new(),
             grid: START_GRID,
             cell: size(px(8.), px(18.)),
             origin: Point::default(),
@@ -256,7 +294,7 @@ impl Terminal {
         match Shell::start(&self.dir, &own) {
             Ok(shell) => {
                 self.term = shell.term;
-                self.sender = shell.sender;
+                self.sender = Some(shell.sender);
                 self._events = Self::follow(shell.events, cx);
                 (self.grid, self.exited, self.touched) = (START_GRID, false, false);
                 (self.waiting, self.held, self.reported) = (None, None, None);
@@ -340,10 +378,16 @@ impl Terminal {
         .detach();
     }
 
+    fn tell(&self, message: Msg) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(message);
+        }
+    }
+
     fn send(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         let bytes = bytes.into();
         if !bytes.is_empty() {
-            let _ = self.sender.send(Msg::Input(bytes));
+            self.tell(Msg::Input(bytes));
         }
     }
 
@@ -448,7 +492,7 @@ impl Terminal {
 
     /// Puts a command that does what was described at the prompt, without running it.
     fn command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.exited || self.thinking.is_some() {
+        if self.exited || self.thinking.is_some() || self.sender.is_none() {
             return;
         }
         let view = cx.weak_entity();
@@ -509,7 +553,7 @@ impl Terminal {
         if grid != self.grid || cell != self.cell {
             (self.grid, self.cell) = (grid, cell);
             self.term.lock().resize(grid);
-            let _ = self.sender.send(Msg::Resize(window_size(grid, cell)));
+            self.tell(Msg::Resize(window_size(grid, cell)));
             cx.notify();
         }
     }
@@ -1168,6 +1212,8 @@ impl Render for Terminal {
                             })),
                     )
                     .into_any_element()
+            } else if self.sender.is_none() {
+                div().into_any_element()
             } else {
                 // Only under the pointer, because it covers the end of a line.
                 div()
@@ -1206,6 +1252,9 @@ impl Render for Terminal {
             .on_action(cx.listener(|this, _: &InlineCommand, window, cx| this.command(window, cx)))
             .on_action(cx.listener(|this, _: &CopyText, _, cx| this.copy(cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.sender.is_none() {
+                    return;
+                }
                 if this.exited && event.keystroke.key == "enter" {
                     this.start_again(cx);
                     return cx.stop_propagation();

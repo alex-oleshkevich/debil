@@ -1,13 +1,14 @@
 //! A page of the user's Chrome drawn in the panel, used together with the agent.
 
+mod design;
+
 use crate::model::{Model, ModelEvent};
 use crate::question::Question;
-use crate::session_view::SessionView;
 use crate::shell::confirm;
 use crate::theme::palette;
 use crate::ui::*;
-use crate::{FindText, PageBack, PageForward, PrintPage, ReloadPage};
-use debil_core::browser::{self, LogLevel, Tab};
+use crate::{FindText, OpenTools, PageBack, PageForward, PrintPage, ReloadPage};
+use debil_core::browser::{self, LogLevel, Step, Tab};
 use debil_core::event::{Level, Prompt};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::SelectDown;
@@ -19,11 +20,15 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
+use design::{DesignEvent, DesignPanel, short as last_part};
 use gpui_kit::*;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Sizes of common devices, in CSS pixels.
 const DEVICES: [(&str, u32, u32); 4] = [
@@ -38,7 +43,15 @@ enum Tool {
     Use,
     /// The next click picks an element for the chat, and a dragged rectangle everything in it.
     Pick,
+    /// The next click picks an element to try out another look.
+    Design,
 }
+
+/// Puts something into the message box that belongs to these pages.
+pub type ToChat = Rc<dyn Fn(Prompt, &mut Window, &mut App)>;
+
+/// An element under the pointer: its place on the page, and what it is.
+type Hovered = ([f64; 4], String);
 
 /// What the drawer below the page shows.
 #[derive(Clone, Copy, PartialEq)]
@@ -50,7 +63,7 @@ enum Drawer {
 pub struct BrowserView {
     session: String,
     model: Entity<Model>,
-    view: WeakEntity<SessionView>,
+    to_chat: ToChat,
     tab: Option<Tab>,
     /// The pages before and after the open one: how far away, title and address.
     visited: Vec<(i64, String, String)>,
@@ -75,10 +88,20 @@ pub struct BrowserView {
     lines: usize,
     tool: Tool,
     drag: Option<(Point<f64>, Point<f64>)>,
+    /// While the next click picks something.
+    hovered: Option<Hovered>,
+    /// Asks for one place at a time, and then for the last one meanwhile.
+    hovering: Option<Task<()>>,
+    hover_next: Option<Point<f64>>,
+    design: Option<(Entity<DesignPanel>, Subscription, Subscription)>,
+    /// The page has moved, so the picked element may be somewhere else.
+    follow: Option<Task<()>>,
     /// The button went down on the page.
     pressed: bool,
     /// Where the last click was.
     last: Point<f64>,
+    /// Where the pointer of the agent was before.
+    came_from: Point<f64>,
     /// Where the menu of the page was opened.
     menu_at: Point<f64>,
     device: Option<(u32, u32)>,
@@ -96,6 +119,8 @@ pub struct BrowserView {
     failed: Option<(String, String)>,
     /// Another page was chosen, so the address has to follow.
     renew: bool,
+    /// How wide all of it was drawn last.
+    width: Rc<Cell<Pixels>>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -125,10 +150,14 @@ impl BrowserView {
     pub fn new(
         session: String,
         model: Entity<Model>,
-        view: WeakEntity<SessionView>,
+        folder: Option<&Path>,
+        to_chat: ToChat,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if let Some(folder) = folder {
+            model.read(cx).hub.belongs(&session, folder);
+        }
         let address =
             cx.new(|cx| InputState::new(window, cx).placeholder("localhost:3000 or any address"));
         let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find on this page"));
@@ -162,7 +191,7 @@ impl BrowserView {
         let mut this = Self {
             session,
             model,
-            view,
+            to_chat,
             tab: None,
             visited: vec![],
             image: None,
@@ -181,8 +210,14 @@ impl BrowserView {
             lines: 0,
             tool: Tool::Use,
             drag: None,
+            hovered: None,
+            hovering: None,
+            hover_next: None,
+            design: None,
+            follow: None,
             pressed: false,
             last: Point::default(),
+            came_from: Point::default(),
             menu_at: Point::default(),
             device: None,
             zoom: 1.,
@@ -193,11 +228,21 @@ impl BrowserView {
             wish: None,
             failed: None,
             renew: false,
+            width: Rc::default(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
         this.sync(window, cx);
         this
+    }
+
+    /// What the open page is called.
+    pub fn title(&self) -> Option<String> {
+        let tab = self.tab.as_ref().filter(|tab| tab.url != "about:blank")?;
+        Some(match tab.title.is_empty() {
+            true => tab.url.clone(),
+            false => tab.title.clone(),
+        })
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -237,6 +282,13 @@ impl BrowserView {
             new.as_ref().map(|t| (&t.id, t.frames)) != self.tab.as_ref().map(|t| (&t.id, t.frames));
         if drawn {
             self.draw(new.as_ref().and_then(|t| t.frame.clone()), cx);
+            self.follow(cx);
+        }
+        // What was picked is on another page.
+        if let Some((panel, ..)) = &self.design
+            && new.as_ref().is_none_or(|t| t.id != panel.read(cx).tab)
+        {
+            self.end_design(cx);
         }
         if let Some(tab) = new.as_ref().filter(|_| moved)
             && !self.address.focus_handle(cx).is_focused(window)
@@ -259,6 +311,12 @@ impl BrowserView {
                 .map(|t| (t.id.clone(), t.url.clone(), t.title.clone(), t.loading))
         };
         let look = page(&new) != page(&self.tab) || renew;
+        let place = |tab: &Option<Tab>| tab.as_ref().and_then(|tab| tab.pointer);
+        if let (Some(old), Some(new)) = (place(&self.tab), place(&new))
+            && old != new
+        {
+            self.came_from = point(old.x, old.y);
+        }
         self.tab = new;
         let asked = self.tab.as_ref().and_then(|t| t.dialog.clone());
         if asked != self.asked_for {
@@ -524,6 +582,114 @@ impl BrowserView {
         cx.notify();
     }
 
+    /// Looks again where the picked element is, now and then while the page moves.
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        if self.design.is_none() || self.follow.is_some() {
+            return;
+        }
+        self.follow = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(120)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.follow = None;
+                if let Some((panel, ..)) = &this.design {
+                    panel.update(cx, |panel, cx| panel.step(Step::Look, cx));
+                }
+            });
+        }));
+    }
+
+    fn start_design(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab.as_ref().filter(|t| !t.is_tools()) else {
+            return;
+        };
+        let (model, id) = (self.model.clone(), tab.id.clone());
+        let panel = cx.new(|cx| DesignPanel::new(model, id, window, cx));
+        let told = cx.subscribe_in(&panel, window, |this, _, event, window, cx| match event {
+            DesignEvent::Send => this.send_design(window, cx),
+            DesignEvent::Close => this.end_design(cx),
+        });
+        let seen = cx.observe(&panel, |_, _, cx| cx.notify());
+        // What was changed before is still on the page.
+        panel.update(cx, |panel, cx| panel.step(Step::Look, cx));
+        self.design = Some((panel, told, seen));
+        self.tool = Tool::Design;
+        cx.notify();
+    }
+
+    fn end_design(&mut self, cx: &mut Context<Self>) {
+        self.design = None;
+        self.tool = Tool::Use;
+        self.hovered = None;
+        cx.notify();
+    }
+
+    /// Asks the agent to make the changes for good, with a picture of how it should look.
+    fn send_design(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((panel, ..)), Some(tab)) = (&self.design, &self.tab) else {
+            return;
+        };
+        let draft = panel.read(cx).draft.clone();
+        let text = browser::wish(&tab.url, &draft.changes);
+        let mut places: Vec<_> = draft.changes.iter().map(|c| &c.selector).collect();
+        places.dedup();
+        // One element fills the picture. Several are seen on the page as a whole.
+        let one = draft.look.filter(|look| places == [&look.selector]);
+        self.snap(tab.id.clone(), one.map(|look| look.rect), text, window, cx);
+        self.end_design(cx);
+    }
+
+    /// Finds out what is under the pointer while something is being picked.
+    fn hover(&mut self, at: Point<f64>, cx: &mut Context<Self>) {
+        self.hover_next = Some(at);
+        if self.hovering.is_none() {
+            self.hover_now(cx);
+        }
+    }
+
+    fn hover_now(&mut self, cx: &mut Context<Self>) {
+        let (Some(at), Some(tab)) = (self.hover_next.take(), &self.tab) else {
+            return self.hovering = None;
+        };
+        let id = tab.id.clone();
+        let found = self.model.update(cx, |model, cx| {
+            model.try_browse(cx, move |hub| async move { hub.element_at(&id, at.x, at.y).await })
+        });
+        self.hovering = Some(cx.spawn(async move |this, cx| {
+            let found = found.await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                let picking = this.tool != Tool::Use;
+                this.hovered = found.filter(|_| picking).map(|element| {
+                    let [.., width, height] = element.rect;
+                    let name = match element.components.last() {
+                        Some(component) => component.clone(),
+                        None => last_part(&element.selector).to_owned(),
+                    };
+                    (element.rect, format!("{name}  {width:.0} × {height:.0}"))
+                });
+                cx.notify();
+                this.hover_now(cx);
+            });
+        }));
+    }
+
+    /// Shows the browser's own developer tools, at the element of a place if there is one.
+    fn open_tools(&mut self, at: Option<Point<f64>>, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab.as_ref().filter(|t| !t.is_tools()) else {
+            return;
+        };
+        let (id, dark) = (tab.id.clone(), cx.theme().is_dark());
+        let opened = self.model.update(cx, |model, cx| {
+            model.browse(cx, move |hub| async move {
+                hub.open_tools(&id, at.map(|at| (at.x, at.y)), dark).await
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(id) = opened.await else { return };
+            let _ = this.update(cx, |this, cx| this.select(&id, cx));
+        })
+        .detach();
+    }
+
     /// Decodes a frame first and then swaps it in, so the page never flickers. One after the
     /// other, or a page that changes faster than that would never be drawn.
     fn draw(&mut self, frame: Option<Arc<Vec<u8>>>, cx: &mut Context<Self>) {
@@ -659,23 +825,25 @@ impl BrowserView {
     fn fit(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
         let Some(tab) = &self.tab else { return };
         self.bounds = bounds;
+        // The tools always fill the panel.
+        let device = self.device.filter(|_| !tab.is_tools());
         let zoom = self.zoom as f32;
         // A page that is zoomed in has fewer, larger pixels, which also moves its breakpoints.
         let shown = |side: Pixels| (f32::from(side).max(200.) / zoom).round() as u32;
         let zoomed = |side: u32| (side as f32 / zoom).round() as u32;
-        let size = match self.device {
+        let size = match device {
             Some((width, height)) => (zoomed(width), zoomed(height)),
             None => (shown(bounds.size.width), shown(bounds.size.height)),
         };
-        let mobile = self.device.is_some_and(|d| d.0 < 900);
+        let mobile = device.is_some_and(|d| d.0 < 900);
         let (id, scale) = (tab.id.clone(), window.scale_factor() * zoom);
         let asked = (size.0, size.1, mobile);
         if self.asked.insert(id.clone(), asked) == Some(asked) {
             return;
         }
-        self.run(cx, move |hub| async move {
-            hub.resize(&id, size, scale, mobile).await
-        });
+        // It may be closed by now, and nobody asked for this.
+        let work = move |hub: Arc<browser::Hub>| async move { hub.resize(&id, size, scale, mobile).await };
+        self.model.update(cx, |model, cx| model.try_browse(cx, work)).detach();
     }
 
     fn pressed(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -693,6 +861,11 @@ impl BrowserView {
                 cx,
             ),
             Tool::Pick => self.drag = Some((at, at)),
+            Tool::Design => {
+                if let Some((panel, ..)) = &self.design {
+                    panel.update(cx, |panel, cx| panel.step(Step::At(at.x, at.y), cx));
+                }
+            }
         }
         cx.notify();
     }
@@ -732,7 +905,8 @@ impl BrowserView {
                 hub.element_at(&id, at.x, at.y).await
             })
         });
-        self.tool = Tool::Use;
+        (self.tool, self.hovered) = (Tool::Use, None);
+        let tab = tab.id.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Some(Some(element)) = found.await else {
                 return;
@@ -746,7 +920,7 @@ impl BrowserView {
                     "Element `{}`{within} on {url}:\n```html\n{}\n```\n",
                     element.selector, element.html
                 );
-                this.snap(Some(element.rect), text, window, cx);
+                this.snap(tab, Some(element.rect), text, window, cx);
             });
         })
         .detach();
@@ -763,7 +937,8 @@ impl BrowserView {
                 move |hub| async move { hub.elements_in(&id, area).await },
             )
         });
-        self.tool = Tool::Use;
+        (self.tool, self.hovered) = (Tool::Use, None);
+        let tab = tab.id.clone();
         cx.spawn_in(window, async move |this, cx| {
             let found = found.await.unwrap_or_default();
             let _ = this.update_in(cx, |this, window, cx| {
@@ -774,7 +949,7 @@ impl BrowserView {
                         found.join("\n")
                     ),
                 };
-                this.snap(Some(area), text, window, cx);
+                this.snap(tab, Some(area), text, window, cx);
             });
         })
         .detach();
@@ -808,13 +983,12 @@ impl BrowserView {
     /// Puts a picture of a part of the page into the message box.
     fn snap(
         &mut self,
+        id: String,
         area: Option<[f64; 4]>,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = &self.tab else { return };
-        let id = tab.id.clone();
         let dir = self.model.read(cx).store.root.join("attachments");
         let path = dir.join(format!("{}.png", crate::model::uuid()));
         let file = path.clone();
@@ -836,9 +1010,7 @@ impl BrowserView {
                     images: vec![path],
                     ..Prompt::default()
                 };
-                let _ = this
-                    .view
-                    .update(cx, |view, cx| view.insert(prompt, window, cx));
+                (this.to_chat.clone())(prompt, window, cx);
             });
         })
         .detach();
@@ -925,7 +1097,55 @@ impl BrowserView {
         cx.notify();
     }
 
+    /// The tools have no address, only the page they are for.
+    fn tools_bar(&self, page: &str, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let title = match self.model.read(cx).hub.tab(page) {
+            Some(tab) if !tab.title.is_empty() => tab.title,
+            Some(tab) => tab.url,
+            None => String::new(),
+        };
+        let page = page.to_owned();
+        let own = self.tab.as_ref().map(|t| t.id.clone()).unwrap_or_default();
+        h_flex()
+            .flex_none()
+            .h(px(40.))
+            .px_2()
+            .gap_2()
+            .child(
+                quiet("tools-back", cx)
+                    .icon(IconName::ArrowLeft)
+                    .tooltip("Back to the page")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select(&page, cx);
+                        this.sync(window, cx);
+                    })),
+            )
+            .child(div().flex_none().child("Developer tools"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.soft)
+                    .child(visible(&title)),
+            )
+            .child(
+                quiet("tools-close", cx)
+                    .icon(IconName::X)
+                    .tooltip("Close the tools")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let id = own.clone();
+                        this.run(cx, move |hub| async move { hub.close(&id).await });
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(page) = self.tab.as_ref().and_then(|t| t.inspects.clone()) {
+            return self.tools_bar(&page, cx);
+        }
         let p = palette(cx);
         let none = self.tab.is_none();
         let id = self.tab.as_ref().map(|t| t.id.clone()).unwrap_or_default();
@@ -978,6 +1198,17 @@ impl BrowserView {
                     )
                     .disabled(none)
                     .on_click(cx.listener(|this, _, _, cx| this.choose(Tool::Pick, cx))),
+            )
+            .child(
+                quiet("design", cx)
+                    .icon(IconName::Paintbrush)
+                    .selected(self.design.is_some())
+                    .tooltip("Design Mode: change an element on the page and send the edit to the agent")
+                    .disabled(none)
+                    .on_click(cx.listener(|this, _, window, cx| match &this.design {
+                        Some(_) => this.end_design(cx),
+                        None => this.start_design(window, cx),
+                    })),
             )
             .child({
                 let errors = self.model.read(cx).hub.errors(&id);
@@ -1059,7 +1290,17 @@ impl BrowserView {
                             .item(item(
                                 "Add a picture of the page to the message".into(),
                                 IconName::Camera,
-                                |this, window, cx| this.snap(None, String::new(), window, cx),
+                                |this, window, cx| {
+                                    let id = this.tab.as_ref().map(|tab| tab.id.clone());
+                                    if let Some(id) = id {
+                                        this.snap(id, None, String::new(), window, cx);
+                                    }
+                                },
+                            ))
+                            .item(item(
+                                "Developer tools (F12)".into(),
+                                IconName::Wrench,
+                                |this, _, cx| this.open_tools(None, cx),
                             ))
                             .item(item(
                                 "Print (Ctrl+P)".into(),
@@ -1391,9 +1632,7 @@ impl BrowserView {
                         let end: String = text.chars().skip(skip).collect();
                         let note =
                             format!("{what} of {}:\n```\n{end}```\n", url.unwrap_or_default());
-                        let _ = this
-                            .view
-                            .update(cx, |view, cx| view.insert(note, window, cx));
+                        (this.to_chat.clone())(note.into(), window, cx);
                     })),
             )
             .child(
@@ -1460,7 +1699,9 @@ impl BrowserView {
     }
 
     fn choose(&mut self, tool: Tool, cx: &mut Context<Self>) {
-        self.tool = if self.tool == tool { Tool::Use } else { tool };
+        let next = if self.tool == tool { Tool::Use } else { tool };
+        self.end_design(cx);
+        self.tool = next;
         cx.notify();
     }
 
@@ -1476,7 +1717,9 @@ impl BrowserView {
         let pills = tabs.into_iter().map(|tab| {
             let on = Some(&tab.id) == current.as_ref();
             let (open, close) = (tab.id.clone(), tab.id.clone());
-            let title = if tab.url == "about:blank" {
+            let title = if tab.is_tools() {
+                "Developer tools"
+            } else if tab.url == "about:blank" {
                 "New page"
             } else if tab.title.is_empty() {
                 &tab.url
@@ -1605,21 +1848,38 @@ impl BrowserView {
             .item(item(
                 "Inspect",
                 IconName::SquareTerminal,
-                |this, id, _, cx| this.inspect(id, cx),
+                |this, _, _, cx| this.open_tools(Some(this.menu_at), cx),
             ))
         }
     }
 
-    /// Shows what an element is made of in the console.
-    fn inspect(&mut self, id: String, cx: &mut Context<Self>) {
-        self.drawer = Some(Drawer::Console);
-        self.lines = 0;
-        let at = self.menu_at;
-        self.run(
-            cx,
-            move |hub| async move { hub.inspect(&id, at.x, at.y).await },
-        );
-        cx.notify();
+    /// Shows where the agent clicked or wrote, so that a person can follow it.
+    fn agent_pointer(&self, cx: &App) -> Option<AnyElement> {
+        let tab = self.tab.as_ref().filter(|tab| tab.used || tab.busy)?;
+        let (to, from, scale) = (tab.pointer?, self.came_from, self.scale());
+        let p = palette(cx);
+        let arrow = h_flex()
+            .absolute()
+            .items_start()
+            .child(Icon::new(IconName::MousePointer2).small().text_color(p.blue))
+            .child(
+                div()
+                    .mt(px(12.))
+                    .px(px(6.))
+                    .rounded(px(6.))
+                    .bg(p.blue)
+                    .text_color(white())
+                    .text_size(crate::theme::scaled(11.))
+                    .child("Agent"),
+            );
+        let way = Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint());
+        let arrow = arrow.with_animation(("agent-pointer", to.turn), way, move |this, part| {
+            let part = f64::from(part);
+            let x = from.x + (to.x - from.x) * part;
+            let y = from.y + (to.y - from.y) * part;
+            this.left(px((x * scale.x) as f32)).top(px((y * scale.y) as f32))
+        });
+        Some(arrow.into_any_element())
     }
 
     fn page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1627,6 +1887,39 @@ impl BrowserView {
         let view = cx.entity();
         let picture = self.image.clone();
         let (tool, scale) = (self.tool, self.scale());
+        let tools = self.tab.as_ref().is_some_and(|tab| tab.is_tools());
+        let area = |[x, y, w, h]: [f64; 4]| {
+            div()
+                .absolute()
+                .left(px((x * scale.x) as f32))
+                .top(px((y * scale.y) as f32))
+                .w(px((w * scale.x) as f32))
+                .h(px((h * scale.y) as f32))
+        };
+        let label = |text: &str| {
+            div()
+                .absolute()
+                .left(px(-1.))
+                .top_full()
+                .px_1()
+                .whitespace_nowrap()
+                .bg(p.blue)
+                .text_color(white())
+                .text_size(crate::theme::scaled(11.))
+                .child(visible(text))
+        };
+        let hovered = self.hovered.as_ref().filter(|_| self.drag.is_none_or(|(a, b)| a == b));
+        let hovered = hovered.map(|(place, text)| {
+            area(*place)
+                .border_1()
+                .border_color(p.blue)
+                .bg(p.blue.opacity(0.08))
+                .child(label(text))
+        });
+        let picked = self.design.as_ref().and_then(|(panel, ..)| {
+            let look = panel.read(cx).draft.look.as_ref()?;
+            Some(area(look.rect).border_2().border_color(p.blue))
+        });
         let frame = self.drag.map(|(a, b)| {
             let (x, y) = (a.x.min(b.x) * scale.x, a.y.min(b.y) * scale.y);
             div()
@@ -1644,7 +1937,7 @@ impl BrowserView {
             .relative()
             .overflow_hidden()
             .bg(white())
-            .map(|this| match self.device {
+            .map(|this| match self.device.filter(|_| !tools) {
                 // A device keeps its shape, however narrow the panel is.
                 Some((w, h)) => {
                     let mut this = this
@@ -1680,6 +1973,9 @@ impl BrowserView {
             )
             .children(picture.map(|image| img(image).size_full().object_fit(ObjectFit::Fill)))
             .children(frame)
+            .children(picked)
+            .children(hovered)
+            .children(self.agent_pointer(cx))
             .cursor(if tool == Tool::Use {
                 CursorStyle::Arrow
             } else {
@@ -1701,7 +1997,9 @@ impl BrowserView {
                 if let Some(drag) = &mut this.drag {
                     drag.1 = at;
                     cx.notify();
-                } else if this.tool == Tool::Use {
+                } else if this.tool != Tool::Use {
+                    this.hover(at, cx);
+                } else {
                     let held = event.pressed_button == Some(MouseButton::Left);
                     this.send(
                         browser::Input::Move {
@@ -1711,6 +2009,12 @@ impl BrowserView {
                         },
                         cx,
                     );
+                }
+            }))
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if !over {
+                    (this.hover_next, this.hovering, this.hovered) = (None, None, None);
+                    cx.notify();
                 }
             }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
@@ -1884,18 +2188,57 @@ impl Render for BrowserView {
         } else {
             self.recent(cx)
         };
+        // Beside the page where there is room, as the page changes with its width.
+        let wide = self.width.get() > px(620.);
+        let content = match &self.design {
+            None => content,
+            Some((panel, ..)) => div()
+                .flex()
+                .when(!wide, |this| this.flex_col())
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(v_flex().flex_1().min_w_0().min_h_0().child(content))
+                .child(
+                    div()
+                        .flex_none()
+                        .border_color(p.line)
+                        .map(|this| match wide {
+                            true => this.w(px(300.)).h_full().border_l_1(),
+                            false => this.w_full().h(relative(0.45)).border_t_1(),
+                        })
+                        .child(panel.clone()),
+                )
+                .into_any_element(),
+        };
+        let chosen = (self.design.as_ref()).is_some_and(|(panel, ..)| panel.read(cx).draft.look.is_some());
         let hint = match self.tool {
             Tool::Use => None,
             Tool::Pick => {
                 Some("Click an element, or drag over a part of the page, to add it to your message")
             }
+            Tool::Design if self.hovered.is_none() && !chosen => Some("Click the element to change"),
+            Tool::Design => None,
         };
+        let width = self.width.clone();
         v_flex()
             .relative()
             .size_full()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        // The next drawing knows it.
+                        width.set(bounds.size.width);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .key_context("Browser")
             .on_action(cx.listener(|this, _: &PrintPage, _, cx| this.print(cx)))
             .on_action(cx.listener(|this, _: &ReloadPage, _, cx| this.reload(cx)))
+            .on_action(cx.listener(|this, _: &OpenTools, _, cx| this.open_tools(None, cx)))
             .on_action(cx.listener(|this, _: &PageBack, _, cx| this.travel(-1, cx)))
             .on_action(cx.listener(|this, _: &PageForward, _, cx| this.travel(1, cx)))
             .on_action(cx.listener(|this, _: &FindText, window, cx| this.open_find(window, cx)))

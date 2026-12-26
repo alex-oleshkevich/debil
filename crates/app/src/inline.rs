@@ -4,6 +4,8 @@ use crate::editor::{EditorView, OpenFile};
 use crate::theme::palette;
 use crate::ui::*;
 use debil_core::event::{Level, ModelInfo};
+use crate::edit::Edit;
+use debil_core::diff::{Part, Place};
 use debil_core::{assist, diff};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
@@ -26,11 +28,32 @@ pub(crate) struct Rewrite {
     old: String,
 }
 
+/// So many lines that are gone are shown. A whole file is better looked at in the changes.
+const MOST_GONE: usize = 300;
+
+/// Moves the places the agent changed when somebody types.
+pub(crate) fn follow(places: &mut Vec<Place>, edit: &Edit) {
+    places.retain_mut(|place| {
+        let Some(start) = edit.line(place.rows.start as u32 + 1) else {
+            return false;
+        };
+        let start = start as usize - 1;
+        let end = match place.rows.is_empty() {
+            true => start,
+            false => edit.line(place.rows.end as u32).map_or(start, |line| line as usize),
+        };
+        place.rows = start..end.max(start);
+        true
+    });
+}
+
 /// Which lines are new, and what stood in their place.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Marks {
     new: Vec<Range<usize>>,
     old: Vec<Gone>,
+    /// Rows with buttons above them.
+    lenses: Vec<usize>,
 }
 
 /// Lines that are gone, and the row they are shown at.
@@ -43,6 +66,28 @@ struct Gone {
 }
 
 impl Marks {
+    /// What the agent changed. `last` is the last row of the text.
+    pub fn changed<'a>(places: impl Iterator<Item = &'a Place>, last: usize) -> Self {
+        let mut marks = Self::default();
+        for Place { rows, gone, .. } in places {
+            if !gone.is_empty() {
+                let mut lines: Vec<String> = gone.iter().take(MOST_GONE).cloned().collect();
+                if gone.len() > MOST_GONE {
+                    lines.push(format!("… {} more lines", gone.len() - MOST_GONE));
+                }
+                marks.old.push(Gone {
+                    row: rows.start.min(last),
+                    above: rows.start <= last,
+                    lines,
+                });
+            }
+            if !rows.is_empty() {
+                marks.new.push(rows.clone());
+            }
+        }
+        marks
+    }
+
     fn of(rewrite: &Rewrite) -> Self {
         let Rewrite { text, range, old } = rewrite;
         let start = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
@@ -80,7 +125,9 @@ impl SpacerProvider for Marks {
             };
             spacer.with_background(color)
         };
-        self.old.iter().map(spacer).collect()
+        // Of two above one row the first is the upper one.
+        let lenses = self.lenses.iter().map(|row| Spacer::above(*row, 1));
+        self.old.iter().map(spacer).chain(lenses).collect()
     }
 }
 
@@ -125,7 +172,10 @@ fn notes(
         };
         edge = left - editor.scroll_offset().x;
         let top = match gone.above {
-            true => row.top() - height * gone.lines.len() as f32,
+            true => {
+                let lens = marks.lenses.contains(&gone.row) as usize;
+                row.top() - height * (gone.lines.len() + lens) as f32
+            }
             false => row.bottom(),
         };
         notes.extend(gone.lines.iter().enumerate().map(|(n, line)| Note {
@@ -149,6 +199,90 @@ fn notes(
         }
     }
     (edge, notes)
+}
+
+/// Buttons at the end of each place the agent changed, where the editor has it.
+pub(crate) fn part_buttons(file: &OpenFile, view: WeakEntity<EditorView>) -> impl IntoElement + use<> {
+    let editor = file.editor.clone();
+    let lenses: Vec<usize> = file.lenses.iter().map(|lens| lens.row).collect();
+    let places: Vec<(usize, usize, Part)> = file
+        .changed
+        .iter()
+        .filter_map(|place| Some((place.rows.start, place.gone.len(), place.part.clone()?)))
+        .collect();
+    let prepaint = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        let state = editor.read(cx);
+        let height = state.line_height().unwrap_or(px(20.));
+        let last = state.text().offset_to_position(state.text().len()).line as usize;
+        let mut tops = Vec::new();
+        for (index, (row, gone, _)) in places.iter().enumerate() {
+            let Some(at) = state.row_bounds((*row).min(last)) else {
+                continue;
+            };
+            let gone = (*gone).min(MOST_GONE + 1) + lenses.contains(row) as usize;
+            let gone = height * gone as f32;
+            let top = if *row <= last { at.top() - gone } else { at.bottom() };
+            // One whose beginning is scrolled away keeps its buttons as long as it is seen.
+            let end = if *row <= last { at.top() } else { top + gone };
+            let top = if top < bounds.top() && end > bounds.top() { bounds.top() } else { top };
+            if top >= bounds.top() && top + height <= bounds.bottom() {
+                tops.push((index, top));
+            }
+        }
+        let mut shown = Vec::new();
+        for (index, top) in tops {
+            let part = &places[index].2;
+            let mut buttons = decide_buttons(index, part, height, &view, cx);
+            let size = buttons.layout_as_root(AvailableSpace::min_size(), window, cx);
+            let at = point(bounds.right() - size.width - px(20.), top);
+            buttons.prepaint_at(at, window, cx);
+            shown.push(buttons);
+        }
+        shown
+    };
+    canvas(prepaint, |_, shown: Vec<AnyElement>, window, cx| {
+        for mut buttons in shown {
+            buttons.paint(window, cx);
+        }
+    })
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+fn decide_buttons(
+    index: usize,
+    part: &Part,
+    height: Pixels,
+    view: &WeakEntity<EditorView>,
+    cx: &App,
+) -> AnyElement {
+    let p = palette(cx);
+    let button = |id: &'static str, label: &'static str, action: &dyn Action, keep: bool| {
+        let (view, part) = (view.clone(), part.clone());
+        quiet((id, index), cx)
+            .xsmall()
+            .h(height - px(2.))
+            .label(label)
+            .tooltip_with_action(label, action, None)
+            .on_click(move |_, window, cx| {
+                let part = part.clone();
+                let _ = view.update(cx, |this, cx| this.decide_part(part, keep, window, cx));
+            })
+    };
+    h_flex()
+        .h(height)
+        .items_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(p.line)
+        .bg(p.card)
+        .font_family(cx.theme().font_family.clone())
+        .occlude()
+        .child(button("take-part", "Accept", &crate::AcceptPart, true))
+        .child(button("reject-part", "Reject", &crate::RejectPart, false))
+        .into_any_element()
 }
 
 /// Paints the lines that are gone and `note`, a row and its text, where the editor has them.
@@ -205,6 +339,81 @@ pub(crate) fn overlay(
 }
 
 impl EditorView {
+    /// Whether the parts of the open file can be decided about now.
+    pub(crate) fn can_decide_parts(&self, cx: &App) -> bool {
+        let file = self.open.get(self.active);
+        let file = file.filter(|f| !f.dirty && f.rewrite.is_none() && !f.changed.is_empty());
+        let review = self.review.as_ref().map(|(review, _)| review.read(cx));
+        file.zip(review).is_some_and(|(file, review)| review.can_decide(&file.path, cx))
+    }
+
+    pub(crate) fn decide_part(
+        &mut self,
+        part: Part,
+        keep: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.open.get(self.active) else {
+            return;
+        };
+        if let Some((review, _)) = &self.review {
+            let path = file.path.clone();
+            review.update(cx, |review, cx| review.decide(&path, part, keep, cx));
+        }
+        self.focus_file(window, cx);
+    }
+
+    /// The place the cursor is in. A change that only took lines away has the line after them.
+    fn part_here(&self, cx: &App) -> Option<usize> {
+        let file = self.open.get(self.active)?;
+        let row = file.editor.read(cx).cursor_position().line as usize;
+        file.changed.iter().position(|place| {
+            (place.rows.start..place.rows.end.max(place.rows.start + 1)).contains(&row)
+        })
+    }
+
+    pub(crate) fn decide_here(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_decide_parts(cx) {
+            let dirty = self.open.get(self.active).is_some_and(|f| f.dirty && !f.changed.is_empty());
+            if dirty {
+                self.say(Level::Info, "Save the file first", cx);
+            }
+            return;
+        }
+        let part = self.part_here(cx).and_then(|at| {
+            let place = &self.open[self.active].changed[at];
+            Some((place.rows.start, place.part.clone()?))
+        });
+        if let Some((row, part)) = part {
+            // The next press is about what comes after it.
+            self.go_to(Some(lsp_types::Position::new(row as u32, 0)), window, cx);
+            self.decide_part(part, keep, window, cx);
+        } else {
+            // Nobody decides about what they have not seen.
+            self.step_part(false, window, cx);
+        }
+    }
+
+    pub(crate) fn step_part(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.open.get(self.active) else {
+            return;
+        };
+        let row = file.editor.read(cx).cursor_position().line as usize;
+        let mut rows = file.changed.iter().map(|place| place.rows.start);
+        let next = match back {
+            true => rows.rfind(|start| *start < row),
+            false => rows.find(|start| *start > row),
+        };
+        match next {
+            Some(row) => {
+                self.go_to(Some(lsp_types::Position::new(row as u32, 0)), window, cx)
+            }
+            // On to the next file.
+            None => self.step_change(back, window, cx),
+        }
+    }
+
     /// Rewrites the selection as described. Undo brings the old text back.
     pub(crate) fn inline_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let file = self.open.get(self.active);
@@ -399,7 +608,7 @@ impl EditorView {
             range,
             old: first.unwrap_or(old),
         });
-        self.show_rewrite(index, cx);
+        self.show_marks(index, cx);
     }
 
     /// The text was edited while new code waits for a decision.
@@ -418,13 +627,34 @@ impl EditorView {
                 None => file.rewrite = None,
             }
         }
-        self.show_rewrite(index, cx);
+        self.show_marks(index, cx);
     }
 
-    /// Shows what the new code replaced, or nothing any more.
-    pub(crate) fn show_rewrite(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Shows what the new code replaced, or what the agent changed.
+    pub(crate) fn show_marks(&mut self, index: usize, cx: &mut Context<Self>) {
         let file = &mut self.open[index];
-        let marks = file.rewrite.as_ref().map(Marks::of).unwrap_or_default();
+        let marks = match &file.rewrite {
+            Some(rewrite) => Marks::of(rewrite),
+            // New code that waits for a decision comes first.
+            None if file.changed.is_empty() => Marks::default(),
+            None => {
+                let text = file.editor.read(cx).text();
+                let last = text.offset_to_position(text.len()).line as usize;
+                // An undone change is none, though the diff is only read again when it is saved.
+                let same = |place: &&Place| {
+                    let lines = place.rows.clone().filter(|row| *row <= last);
+                    lines.map(|row| text.slice_line(row).to_string()).eq(place.gone.iter().cloned())
+                };
+                Marks::changed(file.changed.iter().filter(|place| !same(place)), last)
+            }
+        };
+        let text = file.editor.read(cx).text();
+        let last = text.offset_to_position(text.len()).line as usize;
+        let rows = file.lenses.iter().map(|lens| lens.row);
+        let marks = Marks {
+            lenses: rows.filter(|row| *row <= last).collect(),
+            ..marks
+        };
         if marks == *file.marks {
             return;
         }
@@ -453,7 +683,7 @@ impl EditorView {
                 editor.replace(done.old, window, cx);
             });
         }
-        self.show_rewrite(index, cx);
+        self.show_marks(index, cx);
         self.focus_file(window, cx);
         cx.notify();
     }
@@ -497,14 +727,14 @@ impl EditorView {
                     .label("Reject")
                     .on_click(cx.listener(|this, _, window, cx| this.decide(false, window, cx))),
             )
-            .children(key("secondary-shift-backspace"))
+            .children(key(crate::cmd!("shift-backspace")))
             .child(
                 solid("rewrite-accept", cx)
                     .small()
                     .label("Accept")
                     .on_click(cx.listener(|this, _, window, cx| this.decide(true, window, cx))),
             )
-            .children(key("secondary-enter"))
+            .children(key(crate::cmd!("enter")))
         };
         let card = card(cx)
             .absolute()

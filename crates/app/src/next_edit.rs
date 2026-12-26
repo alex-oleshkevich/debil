@@ -80,7 +80,8 @@ impl EditorView {
                     return None;
                 }
                 let edits = diff::file_diff(&name, Some(&file.before), Some(&text));
-                let prompt = assist::next_edit(&name, &edits, &text, cursor);
+                let context = this.model.read(cx).tab_context(&path, cx);
+                let prompt = assist::next_edit(&name, &edits, &text, cursor, &context);
                 // An answer repeats whole lines twice.
                 let answer = this.model.update(cx, |model, _| model.tab(prompt, 1500))?;
                 Some((answer, text, cursor, name))

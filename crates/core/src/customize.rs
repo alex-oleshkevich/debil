@@ -96,6 +96,9 @@ pub struct Subagent {
     pub model: Option<String>,
     /// Names of the tools it may use; empty means all.
     pub tools: Vec<String>,
+    /// How deep the subagents may go that it sets to work itself. The main agent is at 0.
+    #[serde(default)]
+    pub max_nesting: Option<usize>,
     pub prompt: String,
     pub path: PathBuf,
     pub scope: Scope,
@@ -823,6 +826,7 @@ impl Loader {
                 description: first(&fields, "description"),
                 model: Some(first(&fields, "model")).filter(|m| !m.is_empty()),
                 tools,
+                max_nesting: first(&fields, "max-nesting").parse().ok(),
                 prompt: body.trim().to_owned(),
                 path,
                 scope: scope.clone(),

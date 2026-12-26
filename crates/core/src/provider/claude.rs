@@ -5,6 +5,7 @@ use super::{Io, LOST, SessionSpec, tool_from_input};
 use crate::customize::{self, Scope, Subagent};
 use crate::diff::file_diff;
 use crate::event::*;
+use crate::price::Tokens;
 use crate::process::{Launch, LineProcess};
 use crate::rules::{Effect, Subject};
 use crate::store::Team;
@@ -312,11 +313,29 @@ struct Claude {
     usage: Usage,
     /// What earlier processes of this session cost; each counts from zero.
     spent: f64,
+    /// Messages of subagents whose price is in the cost already.
+    counted: HashSet<String>,
+    /// The model and the tokens of the message that is being written.
+    writing: (String, Tokens),
     /// The input of the current message, which later updates may leave out.
     input: u64,
     /// Set when a mode change has to relaunch the CLI once the turn is over.
     restart: bool,
     models: Vec<ModelInfo>,
+}
+
+fn tokens(usage: &Value) -> Tokens {
+    let n = |key: &str| usage[key].as_u64().unwrap_or(0);
+    let (cached, written) = (
+        n("cache_read_input_tokens"),
+        n("cache_creation_input_tokens"),
+    );
+    Tokens {
+        input: n("input_tokens") + cached + written,
+        cached,
+        written,
+        output: n("output_tokens"),
+    }
 }
 
 pub async fn run(mut spec: SessionSpec, io: Io, first: Prompt) -> Result<()> {
@@ -360,6 +379,8 @@ pub async fn run(mut spec: SessionSpec, io: Io, first: Prompt) -> Result<()> {
         edited: HashMap::new(),
         usage: Usage::default(),
         spent: 0.,
+        counted: HashSet::new(),
+        writing: Default::default(),
         input: 0,
         restart: false,
         models,
@@ -554,6 +575,7 @@ impl Claude {
                 agent: about["task_type"]
                     .as_str()
                     .is_some_and(|t| t.contains("agent")),
+                movable: false,
             }
         };
         match frame["subtype"].as_str().unwrap_or_default() {
@@ -635,6 +657,8 @@ impl Claude {
                 self.blocks.clear();
                 self.message = event["message"]["id"].as_str().unwrap_or_default().into();
                 self.streamed.insert(self.message.clone());
+                let model = event["message"]["model"].as_str().unwrap_or_default();
+                self.writing = (model.into(), tokens(&event["message"]["usage"]));
                 self.context(&event["message"]["usage"], true);
             }
             "content_block_start" => {
@@ -660,8 +684,24 @@ impl Claude {
                     });
                 }
             }
-            "message_delta" => self.context(&event["usage"], false),
+            "message_delta" => {
+                let output = tokens(&event["usage"]).output;
+                let (model, mut tokens) = std::mem::take(&mut self.writing);
+                tokens.output = output;
+                self.charge(&model, tokens);
+                self.context(&event["usage"], false);
+            }
             _ => {}
+        }
+    }
+
+    /// The real cost comes with the end of the turn. Until then the list of prices has to do, so
+    /// that a limit can stop a long turn.
+    fn charge(&mut self, model: &str, tokens: Tokens) {
+        let price = crate::price::of(&self.spec.agent, model, "");
+        if price.is_some() {
+            let fast = self.spec.tuning.fast;
+            self.usage.charge(price.as_ref(), tokens, fast, None);
         }
     }
 
@@ -682,6 +722,11 @@ impl Claude {
         let parent = frame["parent_tool_use_id"].as_str().map(String::from);
         let id = frame["message"]["id"].as_str().unwrap_or_default();
         let streamed = self.streamed.contains(id);
+        if !streamed && parent.is_some() && self.counted.insert(id.into()) {
+            let model = frame["message"]["model"].as_str().unwrap_or_default();
+            self.charge(model, tokens(&frame["message"]["usage"]));
+            self.io.send(Event::Usage(self.usage));
+        }
         for (index, block) in frame["message"]["content"]
             .as_array()
             .into_iter()
@@ -1028,7 +1073,10 @@ impl Claude {
         self.usage.cached += n("cache_read_input_tokens");
         self.usage.output += n("output_tokens");
         let cost = frame["total_cost_usd"].as_f64();
-        self.usage.cost = cost.map(|c| self.spent + c).or(self.usage.cost);
+        if let Some(cost) = cost {
+            self.usage.cost = Some(self.spent + cost);
+            self.usage.estimated = false;
+        }
         if let Some(window) = frame["modelUsage"]
             .as_object()
             .into_iter()
@@ -1223,6 +1271,7 @@ mod tests {
             prompt: "p".into(),
             path: "/a.md".into(),
             scope: Scope::Project,
+            max_nesting: None,
         };
         let one = helpers(&[agent("swe-1", &["read", "exec", "mcp__x__y"])]);
         let tools = json!(["Read", "Bash", "mcp__x__y"]);

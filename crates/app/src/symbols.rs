@@ -34,7 +34,7 @@ pub(crate) struct Explained {
 }
 
 /// The smallest function, type or the like around a position, from the answer of a server.
-fn around(symbols: &Value, at: Position) -> Option<(String, lsp_types::Range)> {
+pub(crate) fn around(symbols: &Value, at: Position) -> Option<(String, lsp_types::Range)> {
     let mut found: Option<(String, lsp_types::Range)> = None;
     let mut left: Vec<&Value> = symbols.as_array()?.iter().collect();
     while let Some(symbol) = left.pop() {
@@ -172,20 +172,8 @@ impl CodeActionProvider for Ours {
         let (range, what) = (at("start")..at("end"), data["what"].clone());
         // The editor that asks is still being updated.
         window.defer(cx, move |window, cx| {
-            let _ = view.update(cx, |view, cx| match what.as_str() {
-                Some("fix") => view.fix_with_agent(range, window, cx),
-                Some("explain") => view.explain(range, window, cx),
-                Some("refactor") => view.may_send(window, cx, move |view, window, cx| {
-                    view.select(range.clone(), cx);
-                    view.describe(false, window, cx);
-                }),
-                Some("comment") => view.may_send(window, cx, move |view, window, cx| {
-                    let wish = "Put a documentation comment on it, in the form this language uses, that \
-                                says what it does and what is not obvious. If it has one, make it fit the \
-                                code. Leave the code itself exactly as it is.";
-                    view.start_writing(false, range.clone(), wish, window, cx);
-                }),
-                _ => {}
+            let _ = view.update(cx, |view, cx| {
+                view.do_with(what.as_str().unwrap_or_default(), range, window, cx)
             });
         });
         Task::ready(Ok(()))
@@ -193,6 +181,31 @@ impl CodeActionProvider for Ours {
 }
 
 impl EditorView {
+    /// Lets the agent do something with a piece of the open file.
+    pub(crate) fn do_with(
+        &mut self,
+        what: &str,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match what {
+            "fix" => self.fix_with_agent(range, window, cx),
+            "explain" => self.explain(range, window, cx),
+            "refactor" => self.may_send(window, cx, move |view, window, cx| {
+                view.select(range.clone(), cx);
+                view.describe(false, window, cx);
+            }),
+            "comment" => self.may_send(window, cx, move |view, window, cx| {
+                let wish = "Put a documentation comment on it, in the form this language uses, that \
+                            says what it does and what is not obvious. If it has one, make it fit the \
+                            code. Leave the code itself exactly as it is.";
+                view.start_writing(false, range.clone(), wish, window, cx);
+            }),
+            _ => {}
+        }
+    }
+
     /// Goes to a function, a type or the like of the open file.
     pub(crate) fn go_to_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let file = self.open.get(self.active).filter(|f| f.other.is_none());

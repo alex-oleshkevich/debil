@@ -95,6 +95,9 @@ struct Said;
 /// Marks the note that offers to undo something.
 struct Undoable;
 
+/// That an agent uses the computer.
+struct Using;
+
 /// Adds a button to a message with this text: next to a short one, under a long one, which would
 /// be very narrow otherwise.
 pub fn with_button(
@@ -191,7 +194,7 @@ impl Shell {
             cx.subscribe_in(&editor, window, |this, _, code: &ToChat, window, cx| {
                 this.home.update(cx, |home, cx| {
                     home.composer
-                        .update(cx, |c, cx| c.insert(code.0.as_str().into(), window, cx))
+                        .update(cx, |c, cx| c.insert(code.0.clone(), window, cx))
                 })
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_theme(window, cx)),
@@ -350,6 +353,19 @@ impl Shell {
                 });
                 window.push_notification(note, cx);
             }
+            ModelEvent::Visit(dir) if window.is_window_active() => {
+                let sessions = self.model.read(cx).sessions.iter();
+                let mut inside = sessions.filter(|s| s.meta.cwd == *dir && !s.meta.archived);
+                match inside.next().map(|s| s.meta.id.clone()) {
+                    Some(id) => self.open(Page::Sessions(vec![id]), window, cx),
+                    None => {
+                        self.home.update(cx, |home, cx| home.set_dir(dir, cx));
+                        self.open(Page::Home, window, cx);
+                    }
+                }
+                self.ide = true;
+                self.show(window, cx);
+            }
             ModelEvent::Done(ids) if crate::windows::speaks(window, cx) => {
                 let text = match ids.as_slice() {
                     [id] => match self.model.read(cx).session(id) {
@@ -419,6 +435,22 @@ impl Shell {
                     }),
                 };
                 window.push_notification(note, cx);
+            }
+            ModelEvent::Using(on) if !on => {
+                window.remove_notification::<Using>(cx);
+            }
+            ModelEvent::Using(_) if crate::windows::speaks(window, cx) => {
+                let model = self.model.clone();
+                let text = "An agent uses this computer";
+                let note = Notification::warning(text).id::<Using>();
+                let note = with_button(note, text, move |_, cx| {
+                    let model = model.clone();
+                    Button::new("stop-agent")
+                        .small()
+                        .label("Stop")
+                        .on_click(cx.listener(move |_, _, _, cx| model.read(cx).computer.stop()))
+                });
+                window.push_notification(note.autohide(false), cx);
             }
             ModelEvent::Draft if self.ide && self.shown().is_empty() => self.point_editor(cx),
             ModelEvent::Folders(id) if self.front_id().as_ref() == Some(id) => {
@@ -679,6 +711,9 @@ impl Shell {
         if matches!(self.page(), Page::Home | Page::Sessions(_) | Page::All) {
             self.last_work = self.page().clone();
         }
+        if matches!(self.page(), Page::Settings) {
+            self.settings.update(cx, |view, cx| view.look_again(cx));
+        }
         crate::voice::hush(cx);
         // A window that is being made has no place for notifications yet.
         let seen = ids.clone();
@@ -862,7 +897,11 @@ impl Shell {
     pub fn set_ide(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.ide = on;
         if on && !matches!(self.page(), Page::Sessions(_) | Page::Home) {
-            self.open(Page::Home, window, cx);
+            let page = match self.last_work.clone() {
+                page @ Page::Sessions(_) => page,
+                _ => Page::Home,
+            };
+            self.open(page, window, cx);
             self.ide = true;
         }
         self.model.update(cx, |model, cx| {
@@ -1352,14 +1391,9 @@ impl Shell {
 
     fn remove_worktree(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (model, id) = (self.model.clone(), id.to_owned());
-        confirm(
-            "Remove worktree?",
-            "The worktree's folder is deleted if everything in it is committed. The branch stays, and the session goes on in the original folder. Files that git ignores, such as .env, are copied into the repository's .git folder first, but not what tools make again, such as node_modules.",
-            "Remove worktree",
-            window,
-            cx,
-            move |_, cx| model.update(cx, |model, cx| model.remove_worktree(&id, cx)),
-        );
+        ask_removal(window, cx, move |_, cx| {
+            model.update(cx, |model, cx| model.remove_worktree(&id, cx))
+        });
     }
 
     fn delete(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1816,7 +1850,7 @@ impl Shell {
         }
     }
 
-    fn content(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn content(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = colors(cx);
         if self.ide {
             // Next to the editor there is room for one session, the one whose files are shown.
@@ -1824,7 +1858,12 @@ impl Shell {
                 Some(id) => self.panes(&[id], cx),
                 None => self.home.clone().into_any_element(),
             };
-            return h_resizable("ide-split")
+            // Panels keep their size when the window gets smaller, so a small one has its own.
+            let (split, beside) = match is_small(window) {
+                true => ("ide-split-small", 320.),
+                false => ("ide-split", 460.),
+            };
+            return h_resizable(split)
                 .child(
                     resizable_panel()
                         .size_range(px(320.)..px(4000.))
@@ -1832,7 +1871,7 @@ impl Shell {
                 )
                 .child(
                     resizable_panel()
-                        .size(px(460.))
+                        .size(px(beside))
                         .size_range(px(320.)..px(1200.))
                         .fixed()
                         .child(
@@ -1936,6 +1975,22 @@ pub fn confirm(
 ) {
     let red = ButtonVariant::Danger;
     question(red, title.into(), text.into(), ok, window, cx, done);
+}
+
+/// Asks before a worktree is removed.
+pub fn ask_removal(
+    window: &mut Window,
+    cx: &mut App,
+    done: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    confirm(
+        "Remove worktree?",
+        "The worktree's folder is deleted if everything in it is committed. The branch stays, and sessions in it go on in the original folder. Files that git ignores, such as .env, are copied into the repository's .git folder first, but not what tools make again, such as node_modules.",
+        "Remove worktree",
+        window,
+        cx,
+        done,
+    );
 }
 
 /// Asks before work would be lost that can be saved. Enter saves it.
@@ -2068,7 +2123,7 @@ impl Render for Shell {
             window.set_window_title(&format!("{} — debil", visible(&name)));
             self.named = name;
         }
-        let content = self.content(cx);
+        let content = self.content(window, cx);
         let drop_here = matches!(self.page(), Page::Sessions(_)) && !self.ide;
         let main = div()
             .id("main")
@@ -2201,6 +2256,10 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenBrowser, window, cx| {
+                if this.ide {
+                    let editor = this.editor.clone();
+                    return editor.update(cx, |editor, cx| editor.toggle_pages(window, cx));
+                }
                 this.show_beside(Kind::Browser, window, cx)
             }))
             .on_action(cx.listener(|this, _: &FindInFiles, window, cx| {

@@ -8,6 +8,8 @@ use debil_core::provider::SessionSpec;
 use debil_core::rules::RuleStore;
 use debil_core::runtime::Runtime;
 use debil_core::{askpass, customize, git, tools};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command as Program;
@@ -15,6 +17,7 @@ use std::sync::Arc;
 
 const SSH: &str = "#!/bin/sh
 echo \"$@\" >> \"$HOME/calls\"
+case \"$*\" in *'-O forward'*) echo 'mux_client_forward: refused' >&2; exit 255;; esac
 while [ \"$1\" != -- ]; do shift; done
 [ \"$2\" = closed ] && echo 'ssh: connect to host closed port 22: Connection refused' >&2 && exit 255
 case \"$2\" in locked|refused)
@@ -96,6 +99,34 @@ fn works_in_a_folder_on_another_computer() {
     let error = git::remove_worktree(&dir, &tree.path).unwrap_err();
     assert!(error.to_string().starts_with("git worktree"), "{error}");
 
+    // A program over there that a page of the browser wants to see.
+    let site = TcpListener::bind("localhost:0").unwrap();
+    let port = site.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in site.incoming().flatten() {
+            let mut text = String::new();
+            stream.read_to_string(&mut text).unwrap();
+            write!(stream, "{}!", text.repeat(50_000)).unwrap();
+        }
+    });
+    assert!(host.call::<bool>("listens", (port,)).unwrap());
+    assert!(!host.call::<bool>("listens", (1u16,)).unwrap());
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = free.local_addr().unwrap().port();
+    let taken = host.forward(here, port).unwrap_err().to_string();
+    assert!(taken.contains("in use"), "{taken}");
+    drop(free);
+    host.forward(here, port).unwrap();
+    for _ in 0..2 {
+        let mut stream = TcpStream::connect(("127.0.0.1", here)).unwrap();
+        stream.write_all(b"hello").unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        assert_eq!(text.len(), 250_001);
+        assert!(text.ends_with("hello!"));
+    }
+
     let (files, more) = tools::files(&dir, 10);
     assert!(files.contains(&"a.txt".into()) && !more);
     let found = customize::load(&dir, false);
@@ -150,6 +181,7 @@ fn works_in_a_folder_on_another_computer() {
         tuning: Default::default(),
         memory_file: root.join("memory.md"),
         browser: None,
+        debugger: None,
         computer: None,
         logins: Logins::new().0,
         bridge: None,
@@ -167,9 +199,15 @@ fn works_in_a_folder_on_another_computer() {
     let ran = std::fs::read_to_string(real.join("ran")).unwrap();
     assert_eq!(ran.trim(), real.display().to_string());
 
-    // One connection did all of it.
+    // One connection did all of it, except for what the browser asked.
     let calls = std::fs::read_to_string(root.join("calls")).unwrap();
-    assert_eq!(calls.lines().filter(|l| l.contains("-- box ")).count(), 1);
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|l| l.contains("-- box ") && !l.contains(&format!("connect {port}")))
+            .count(),
+        1
+    );
     let error = host::canonicalize(&Host::ssh("closed").unwrap().join("/~")).unwrap_err();
     assert!(error.to_string().contains("Connection refused"), "{error}");
 

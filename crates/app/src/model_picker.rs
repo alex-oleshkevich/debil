@@ -1,8 +1,9 @@
 //! The list behind the model name: search, Adaptive, Fusion and every model.
 
 use crate::theme::palette;
-use crate::ui::{Pick, model_label, quiet, visible};
+use crate::ui::{Pick, model_label, quiet, rate, tokens, visible};
 use debil_core::event::ModelInfo;
+use debil_core::price::Price;
 use debil_core::store::{Team, Tuning};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
@@ -10,6 +11,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Step {
@@ -21,6 +23,7 @@ enum Step {
 
 pub struct ModelPicker {
     models: Vec<ModelInfo>,
+    prices: HashMap<String, Price>,
     current: Option<String>,
     team: Team,
     tuning: Tuning,
@@ -88,6 +91,7 @@ impl ModelPicker {
         );
         let mut this = Self {
             models,
+            prices: HashMap::new(),
             current,
             team,
             tuning,
@@ -113,11 +117,13 @@ impl ModelPicker {
     pub fn fill(
         &mut self,
         models: Vec<ModelInfo>,
+        prices: HashMap<String, Price>,
         note: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.note = note;
+        self.prices = prices;
         if self.models != models {
             self.models = models;
             self.mark_current(cx);
@@ -327,10 +333,15 @@ impl ModelPicker {
         (id, icon, checked, marked): (String, Option<IconName>, bool, bool),
         name: String,
         detail: String,
+        price: Option<Price>,
         cx: &mut Context<Self>,
         run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
         let p = palette(cx);
+        let detail = match &price {
+            Some(price) => format!("{detail}\n\n{}", in_words(price)),
+            None => detail,
+        };
         let about = (name.clone(), detail);
         h_flex()
             .id(SharedString::from(format!("model-{id}")))
@@ -346,6 +357,13 @@ impl ModelPicker {
             .when(marked, |this| this.bg(p.fill))
             .children(icon.map(|i| Icon::new(i).small().text_color(p.soft)))
             .child(div().flex_1().min_w_0().truncate().child(visible(&name)))
+            .children(price.map(|price| {
+                div()
+                    .flex_none()
+                    .text_size(crate::theme::scaled(12.))
+                    .text_color(p.faint)
+                    .child(rate(&price))
+            }))
             .when(checked, |this| {
                 this.child(Icon::new(IconName::Check).small())
             })
@@ -360,6 +378,25 @@ impl ModelPicker {
             .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
             .into_any_element()
     }
+}
+
+fn in_words(price: &Price) -> String {
+    let mut text = format!(
+        "A million tokens: ${} in, ${} out",
+        price.input, price.output
+    );
+    if let Some(cached) = price.cache_read {
+        text.push_str(&format!(", ${cached} in from the cache"));
+    }
+    if let Some((size, above)) = price.tiers.first() {
+        text.push_str(&format!(
+            ". With more than {} tokens in one request ${} and ${}",
+            tokens(*size),
+            above.input,
+            above.output
+        ));
+    }
+    text + "."
 }
 
 /// `xhigh` as people read it.
@@ -398,6 +435,7 @@ impl Render for ModelPicker {
                 ),
                 "Adaptive".into(),
                 ADAPTIVE.into(),
+                None,
                 cx,
                 Self::adapt,
             ));
@@ -420,6 +458,7 @@ impl Render for ModelPicker {
                 ),
                 "Fusion".into(),
                 detail,
+                None,
                 cx,
                 Self::fuse,
             ));
@@ -455,10 +494,12 @@ impl Render for ModelPicker {
                 true => format!("{} (recommended)", model.name),
                 false => model.name,
             };
+            let price = self.prices.get(&model.id).cloned();
             rows.push(self.row(
                 (model.id, None, checked, self.marked == extras.len() + n),
                 name,
                 detail,
+                price,
                 cx,
                 move |this, window, cx| this.choose(id.clone(), window, cx),
             ));

@@ -11,8 +11,11 @@ mod csv_view;
 mod customize_view;
 mod desktop;
 mod diagram;
+mod edit;
 mod editor;
+mod editor_pages;
 mod explorer;
+mod fetching;
 mod find;
 #[cfg(all(test, feature = "driver"))]
 mod headless;
@@ -20,6 +23,7 @@ mod home;
 mod inline;
 mod keys;
 mod language;
+mod lens;
 mod login;
 mod menus;
 mod model;
@@ -40,12 +44,15 @@ mod question;
 mod rail;
 mod remote;
 mod report;
+mod debugger;
+mod review;
 mod review_bar;
 mod session_view;
 mod sessions_page;
 mod settings_view;
 mod shell;
 mod sidebar;
+mod stop_window;
 mod symbols;
 mod terminal;
 mod theme;
@@ -78,6 +85,10 @@ actions!(
         AddToChat,
         AllowAlways,
         AllowRequest,
+        AcceptPart,
+        RejectPart,
+        NextPart,
+        PreviousPart,
         CloseTab,
         CopyLink,
         CopyText,
@@ -108,6 +119,7 @@ actions!(
         OpenModels,
         OpenPalette,
         OpenSettings,
+        OpenTools,
         PageBack,
         PageForward,
         PasteText,
@@ -141,8 +153,23 @@ macro_rules! cmd {
         }
     };
 }
+pub(crate) use cmd;
 
-/// The keys of the app. What a person changed about them is applied in `keys`.
+struct Pictures;
+
+impl AssetSource for Pictures {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match debugger::picture(path) {
+            Some(picture) => Ok(Some(picture.into())),
+            None => gpui_kit::assets::AllAssets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        gpui_kit::assets::AllAssets.list(path)
+    }
+}
+
 fn own_keys() -> Vec<KeyBinding> {
     let copy = if cfg!(target_os = "macos") {
         ["cmd-c", "cmd-v"]
@@ -195,7 +222,20 @@ fn own_keys() -> Vec<KeyBinding> {
         KeyBinding::new("f12", GoToDefinition, None),
         KeyBinding::new("shift-f12", FindUses, None),
         KeyBinding::new("f2", RenameSymbol, None),
+        KeyBinding::new("f5", debugger::StartDebug, Some("Files")),
+        KeyBinding::new("shift-f5", debugger::StopDebug, Some("Files")),
+        KeyBinding::new(cmd!("shift-f5"), debugger::RestartDebug, Some("Files")),
+        KeyBinding::new("f6", debugger::PauseDebug, Some("Files")),
+        KeyBinding::new("f9", debugger::TogglePoint, Some("Files")),
+        KeyBinding::new("shift-f9", debugger::EditPoint, Some("Files")),
+        KeyBinding::new("f10", debugger::StepOver, Some("Files")),
+        KeyBinding::new("f11", debugger::StepInto, Some("Files")),
+        KeyBinding::new("shift-f11", debugger::StepOut, Some("Files")),
         KeyBinding::new("shift-alt-f", FormatFile, None),
+        KeyBinding::new("f7", NextPart, Some("Files")),
+        KeyBinding::new("shift-f7", PreviousPart, Some("Files")),
+        KeyBinding::new("alt-y", AcceptPart, Some("Files")),
+        KeyBinding::new("alt-n", RejectPart, Some("Files")),
         KeyBinding::new("alt-l", NextChange, Some("Files")),
         KeyBinding::new("alt-h", PreviousChange, Some("Files")),
         KeyBinding::new("alt-g", GoToLine, None),
@@ -212,6 +252,9 @@ fn own_keys() -> Vec<KeyBinding> {
         KeyBinding::new(cmd!("p"), PrintPage, Some("Browser")),
         KeyBinding::new(cmd!("p"), PrintPage, Some("Page")),
         KeyBinding::new(cmd!("p"), PrintPage, Some("Browser > Input")),
+        KeyBinding::new("f12", OpenTools, Some("Browser")),
+        KeyBinding::new("f12", OpenTools, Some("Page")),
+        KeyBinding::new(cmd!("shift-i"), OpenTools, Some("Browser")),
         KeyBinding::new("f5", ReloadPage, Some("Browser")),
         KeyBinding::new(cmd!("r"), ReloadPage, Some("Browser")),
         KeyBinding::new(cmd!("q"), Quit, None),
@@ -221,6 +264,7 @@ fn own_keys() -> Vec<KeyBinding> {
         KeyBinding::new(copy[0], CopyText, Some("Terminal")),
         KeyBinding::new(copy[1], PasteText, Some("Terminal")),
     ];
+    keys.extend(review::bindings());
     // These belong to the program in the terminal while it has the focus.
     let shell_keys = [
         // Without this it would copy what is selected elsewhere in the window.
@@ -364,12 +408,13 @@ fn main() {
     }
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(Pictures)
         .run(move |cx| {
             debil_core::host::mark_window_thread();
             gpui_kit::init(cx);
             theme::load_fonts(cx);
             let model = cx.new(|cx| Model::new(store, config_dir, cx));
+            model.update(cx, |model, cx| model.keep_prices(cx));
             picture::init(&model, cx);
             let changed = model.read(cx).settings.keys.clone();
             keys::bind(&changed, cx);

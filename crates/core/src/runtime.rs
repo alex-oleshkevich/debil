@@ -58,6 +58,7 @@ type Job = Box<dyn FnOnce(watch::Receiver<bool>) -> Pin<Box<dyn Future<Output = 
 pub struct Runtime {
     /// Given to sessions that can use a browser.
     pub browser: Option<Arc<Hub>>,
+    pub debugger: Option<Arc<crate::debug::Hub>>,
     /// Given to sessions if the person lets agents use this computer.
     pub computer: Option<Arc<Computer>>,
     pub logins: Arc<Logins>,
@@ -109,6 +110,7 @@ impl Runtime {
         let (logins, renewed) = Logins::new();
         Self {
             browser: None,
+            debugger: None,
             computer: None,
             logins,
             renewed: Some(renewed),
@@ -212,7 +214,6 @@ async fn supervise(
         let io = Io {
             commands: inner_rx,
             events: event_tx,
-            helper: None,
         };
         async move {
             spec.renew_logins().await;

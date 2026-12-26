@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub struct Question {
-    title: &'static str,
+    title: SharedString,
     placeholder: &'static str,
     ok: &'static str,
     value: String,
@@ -20,9 +20,9 @@ pub struct Question {
 }
 
 impl Question {
-    pub fn new(title: &'static str, placeholder: &'static str, ok: &'static str) -> Self {
+    pub fn new(title: impl Into<SharedString>, placeholder: &'static str, ok: &'static str) -> Self {
         Self {
-            title,
+            title: title.into(),
             placeholder,
             ok,
             value: String::new(),
@@ -96,12 +96,12 @@ impl Question {
             let (on_ok, on_click) = (ok.clone(), ok);
             let red = palette(cx).red;
             dialog
-                .title(self.title)
+                .title(self.title.clone())
                 .w(px(440.))
                 .child(
                     v_flex()
                         .gap_2()
-                        .child(Input::new(&input).aria_label(self.title))
+                        .child(Input::new(&input).aria_label(self.title.clone()))
                         .when_some(why, |box_, (_, why)| {
                             box_.child(
                                 div()
@@ -139,7 +139,7 @@ impl Question {
 
 /// A question that takes any answer.
 pub fn prompt_text(
-    title: &'static str,
+    title: impl Into<SharedString>,
     placeholder: &'static str,
     ok: &'static str,
     value: String,
