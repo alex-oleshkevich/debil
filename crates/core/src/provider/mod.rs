@@ -9,7 +9,7 @@ use crate::config::{Agent, Backend};
 use crate::customize::{Customizations, McpServer, Scope};
 use crate::event::*;
 use crate::oauth::Logins;
-use crate::rules::{Effect, RuleStore, Subject, decide_in};
+use crate::rules::{Effect, Rule, RuleStore, Subject, decide_for};
 use crate::store::{Team, Tuning};
 use anyhow::Result;
 use serde_json::Value;
@@ -26,6 +26,8 @@ pub struct SessionSpec {
     pub extra: Vec<PathBuf>,
     /// The folder whose permission rules apply; the original one when `cwd` is a worktree.
     pub project: PathBuf,
+    /// What `cwd` is a copy of, for a subagent that has one of its own.
+    pub original: Option<Arc<crate::rules::Original>>,
     pub mode: Mode,
     pub agent_mode: Option<String>,
     /// Other settings the agent brings along, by their id.
@@ -72,8 +74,11 @@ impl SessionSpec {
 
     /// What the rules say, if any of them does.
     pub(crate) fn rule(&self, subject: &Subject) -> Option<Effect> {
-        let rules = self.rules.for_project(&self.project);
-        decide_in(&rules, subject, &self.folders(), &self.project)
+        self.rule_in(&self.rules.for_project(&self.project), subject)
+    }
+
+    fn rule_in(&self, rules: &[Rule], subject: &Subject) -> Option<Effect> {
+        decide_for(rules, subject, &self.folders(), &self.project, self.original.as_deref())
     }
 
     /// Whether a path is in one of the session's folders.

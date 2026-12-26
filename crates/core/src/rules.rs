@@ -16,7 +16,7 @@ use crate::safety::is_control;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -76,6 +76,7 @@ impl Subject {
             Subject::Fetch(url) => vec![format!("Fetch({})", host_of(url).unwrap_or_default())],
             Subject::Tool(name) => match name.strip_prefix("BrowserTab ") {
                 Some(site) => vec![format!("BrowserTab({site})")],
+                None if name.ends_with('*') => vec![format!("Tool(={name})")],
                 None => vec![format!("Tool({name})")],
             },
             Subject::Read(path) => vec![path_pattern("Read", path, workspace)],
@@ -184,6 +185,7 @@ impl Rule {
                 whole.or_else(|| hidden().then_some(EXACT - 1))
             }
             ("Tool", Subject::Tool(name)) => match body.strip_suffix('*') {
+                _ if body.starts_with('=') => (name == &body[1..]).then_some(EXACT),
                 Some(prefix) => name.starts_with(prefix).then_some(prefix.len()),
                 None => (name == body).then_some(EXACT),
             },
@@ -423,11 +425,86 @@ pub fn decide_in<'a>(
     }
 }
 
+/// The project that a subagent works in a copy of. Its rules hold in the copy too.
+pub struct Original {
+    pub copy: PathBuf,
+    pub root: PathBuf,
+    /// The folders of the agent that set it to work.
+    pub folders: Vec<PathBuf>,
+    /// That one may work in a copy as well.
+    pub above: Option<Arc<Original>>,
+}
+
+impl Original {
+    fn all(first: Option<&Self>) -> impl Iterator<Item = &Self> {
+        std::iter::successors(first, |place| place.above.as_deref())
+    }
+
+    /// The same, as if it was about the original.
+    fn subject(&self, subject: &Subject) -> Subject {
+        let copy = resolve(&self.copy, &self.copy);
+        let path = |path: &PathBuf| {
+            let base = self.folders.first().unwrap_or(&self.root);
+            let full = resolve(base, path);
+            full.strip_prefix(&copy).map(|rest| self.root.join(rest)).unwrap_or(full)
+        };
+        match subject {
+            Subject::Edit(paths) => Subject::Edit(paths.iter().map(path).collect()),
+            Subject::Read(file) => Subject::Read(path(file)),
+            Subject::Exec(command) => {
+                let root = self.root.to_string_lossy();
+                let mut command = command.clone();
+                for copy in [&copy, &self.copy] {
+                    command = command.replace(&*copy.to_string_lossy(), &root);
+                }
+                Subject::Exec(command)
+            }
+            other => other.clone(),
+        }
+    }
+}
+
+/// The same for an agent that may work in a copy.
+pub fn decide_for(
+    rules: &[Rule],
+    subject: &Subject,
+    folders: &[PathBuf],
+    project: &Path,
+    original: Option<&Original>,
+) -> Option<Effect> {
+    let effect = decide_in(rules, subject, folders, project);
+    let mut subject = subject.clone();
+    for place in Original::all(original) {
+        subject = place.subject(&subject);
+        let about_files = rules.iter().filter(|rule| {
+            rule.effect != Effect::Allow
+                && ["Read(", "Edit("].iter().any(|kind| rule.pattern.starts_with(kind))
+        });
+        // Who answers questions sees only the copy, and could let it pass by another rule.
+        if decide_in(about_files, &subject, &place.folders, project) > effect {
+            return Some(Effect::Deny);
+        }
+    }
+    effect
+}
+
 /// What `Deny Read` rules name, as places that can be hidden from commands. The second value is
 /// true if some rule cannot be put that way: it stands for a kind of file, or for something in
 /// the folders where commands have to work.
-pub fn hidden(rules: &[Rule], folders: &[PathBuf], project: &Path) -> (Vec<PathBuf>, bool) {
+pub fn hidden(
+    rules: &[Rule],
+    folders: &[PathBuf],
+    project: &Path,
+    original: Option<&Original>,
+) -> (Vec<PathBuf>, bool) {
     let roots: Vec<PathBuf> = folders.iter().map(|f| resolve(f, f)).collect();
+    let within = |place: &Path| {
+        roots
+            .iter()
+            .any(|r| place.starts_with(r) || r.starts_with(place))
+    };
+    let mut others = vec![project];
+    others.extend(Original::all(original).flat_map(|o| o.folders.iter().map(PathBuf::as_path)));
     let (mut places, mut open) = (Vec::new(), false);
     for rule in rules.iter().filter(|rule| rule.effect == Effect::Deny) {
         let body = rule.pattern.strip_prefix("Read(");
@@ -442,13 +519,24 @@ pub fn hidden(rules: &[Rule], folders: &[PathBuf], project: &Path) -> (Vec<PathB
         }
         if !place.starts_with('/') {
             open |= roots.iter().any(|root| root.join(place).exists());
+            let there = others.iter().map(|root| resolve(root, Path::new(place)));
+            places.extend(there.filter(|place| place.exists() && !within(place)));
             continue;
         }
         let place = resolve(project, Path::new(place));
-        if roots
-            .iter()
-            .any(|r| place.starts_with(r) || r.starts_with(&place))
-        {
+        let mut copied = place.clone();
+        let copies: Vec<&Original> = Original::all(original).collect();
+        for original in copies.into_iter().rev() {
+            if let Ok(rest) = copied.strip_prefix(&original.root) {
+                copied = resolve(&original.copy, rest);
+                match within(&copied) {
+                    true => open |= copied.exists(),
+                    false if copied.exists() => places.push(copied.clone()),
+                    false => {}
+                }
+            }
+        }
+        if within(&place) {
             open = true;
         } else {
             places.push(place);
@@ -1104,6 +1192,67 @@ mod tests {
         let edit = |path: &str| decide(Subject::Edit(vec![path.into()]));
         assert_eq!(edit("/other/src/a.rs"), Some(Effect::Allow));
         assert_eq!(edit("/other/a.rs"), None);
+    }
+
+    #[test]
+    fn rules_of_the_project_hold_in_a_copy_and_in_a_copy_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().canonicalize().unwrap().join(path);
+        for path in ["p/secret", "p/ignored", "extra/ignored", "one/secret", "two/secret"] {
+            std::fs::create_dir_all(at(path)).unwrap();
+            std::fs::write(at(path).join("a"), "").unwrap();
+        }
+        let copy = |copy: &str, root: &str, folders: &[&str], above| Original {
+            copy: at(copy),
+            root: at(root),
+            folders: folders.iter().map(|f| at(f)).collect(),
+            above,
+        };
+        let one = copy("one", "p", &["p", "extra"], None);
+        let two = copy("two", "one", &["one"], Some(Arc::new(copy("one", "p", &["p", "extra"], None))));
+        let full = |kind: &str, path: &str| format!("{kind}({})", at(path).display());
+        let rules = [
+            rule(Effect::Allow, "Read(/**)"),
+            rule(Effect::Deny, &full("Read", "p/secret/**")),
+            rule(Effect::Deny, "Read(ignored)"),
+            rule(Effect::Ask, &full("Edit", "p/asked")),
+            rule(Effect::Ask, "Edit(both)"),
+        ];
+        let project = at("p");
+        for (name, original) in [("one", &one), ("two", &two)] {
+            let folders = [at(name)];
+            let decide = |subject| decide_for(&rules, &subject, &folders, &project, Some(original));
+            let read = |path: PathBuf| decide(Subject::Read(path));
+            let edit = |path: PathBuf| decide(Subject::Edit(vec![path]));
+            assert_eq!(read(at(name).join("secret/a")), Some(Effect::Deny), "{name}");
+            assert_eq!(read(at(name).join("other")), Some(Effect::Allow));
+            assert_eq!(read(at("extra/ignored/a")), Some(Effect::Deny));
+            assert_eq!(edit(at(name).join("asked")), Some(Effect::Deny));
+            assert_eq!(edit(at(name).join("both")), Some(Effect::Ask));
+            assert_eq!(decide(exec("cat secret/a")), Some(Effect::Deny));
+            let line = format!("cat {}/secret/a", at(name).display());
+            assert_eq!(decide(exec(&line)), Some(Effect::Deny));
+            assert_eq!(decide(exec("cat other")), None);
+
+            let (places, open) = hidden(&rules, &folders, &project, Some(original));
+            assert!(open, "the copy holds a file that cannot be hidden");
+            for path in ["p/secret", "p/ignored", "extra/ignored"] {
+                assert!(places.contains(&at(path)), "{name} {path}: {places:?}");
+            }
+        }
+        let (places, _) = hidden(&rules, &[at("two")], &project, Some(&two));
+        assert!(places.contains(&at("one/secret")), "{places:?}");
+    }
+
+    #[test]
+    fn a_star_in_what_was_allowed_stands_for_itself() {
+        let subject = Subject::Tool("Debugger start ls *".into());
+        let pattern = subject.patterns(Path::new("/w")).remove(0);
+        let rules = [rule(Effect::Allow, &pattern)];
+        let w = Path::new("/w");
+        assert_eq!(decide(&rules, &subject, w, w), Some(Effect::Allow));
+        let other = Subject::Tool("Debugger start ls x; rm y".into());
+        assert_eq!(decide(&rules, &other, w, w), None);
     }
 
     #[test]

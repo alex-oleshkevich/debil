@@ -544,6 +544,7 @@ impl Session {
             cwd: self.meta.cwd.clone(),
             extra: self.meta.extra.iter().map(|e| e.dir.clone()).collect(),
             project: self.meta.project().into(),
+            original: None,
             mode: self.meta.mode,
             agent_mode: self.meta.agent_mode.clone(),
             agent_options: self.meta.agent_options.clone(),

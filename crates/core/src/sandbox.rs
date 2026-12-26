@@ -100,7 +100,8 @@ impl Sandbox {
             files.extend(entries(&store.join("hooks")));
         }
         for folder in &self.folders {
-            files.push(folder.join(".mcp.json"));
+            files.extend([folder.join(".mcp.json"), folder.join(".git")]);
+            files.extend(common_dir(folder));
             for name in crate::safety::AGENTS {
                 let found = entries(&folder.join(name)).into_iter();
                 files.extend(found.filter(|path| crate::safety::is_control(path)));
@@ -235,8 +236,10 @@ impl Watch {
     pub fn restore(&self, paths: &[PathBuf]) -> Result<()> {
         for path in paths {
             // Never through a link that was put there.
-            if path.symlink_metadata().is_ok() {
-                std::fs::remove_file(path)?;
+            match path.symlink_metadata() {
+                Ok(data) if data.is_dir() => std::fs::remove_dir_all(path)?,
+                Ok(_) => std::fs::remove_file(path)?,
+                Err(_) => {}
             }
             if let Some(old) = self.0.get(path) {
                 std::fs::write(path, old)?;
@@ -249,6 +252,16 @@ impl Watch {
         }
         Ok(())
     }
+}
+
+/// The file that says which repository a folder belongs to. Commands may write there.
+fn common_dir(folder: &Path) -> Option<PathBuf> {
+    let git = folder.ancestors().map(|dir| dir.join(".git")).find(|git| git.exists())?;
+    let own = match std::fs::read_to_string(&git) {
+        Ok(text) => git.parent()?.join(text.strip_prefix("gitdir:")?.trim()),
+        Err(_) => git,
+    };
+    Some(own.join("commondir"))
 }
 
 fn entries(dir: &Path) -> Vec<PathBuf> {
@@ -391,6 +404,24 @@ mod tests {
         let done = crate::process::run_shell(line, &tree.path, &[], Some(&fence), time, 9999).await;
         let done = done.unwrap();
         assert_eq!(done.code, Some(0), "{}", done.text);
+        let (link, before) = (tree.path.join(".git"), fence.watch());
+        let old = std::fs::read(&link).unwrap();
+        let own = PathBuf::from(String::from_utf8_lossy(&old)["gitdir: ".len()..].trim());
+        let common = std::fs::read(own.join("commondir")).unwrap();
+        assert!(fence.changed(&before).0.is_empty());
+        for line in [
+            format!("echo 'gitdir: {out}' >.git"),
+            "rm .git; mkdir -p .git/objects".into(),
+            format!("echo {out} >{}/commondir", own.display()),
+        ] {
+            let done = crate::process::run_shell(&line, &tree.path, &[], Some(&fence), time, 9999);
+            assert_eq!(done.await.unwrap().code, Some(0), "{line}");
+            let (paths, _) = fence.changed(&before);
+            assert!(!paths.is_empty(), "{line}");
+            before.restore(&paths).unwrap();
+            assert_eq!(std::fs::read(&link).unwrap(), old, "{line}");
+            assert_eq!(std::fs::read(own.join("commondir")).unwrap(), common, "{line}");
+        }
         // Only newer kernels can do this, and it takes a program that can talk to a socket.
         let talk = format!(
             "python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{}\")'",

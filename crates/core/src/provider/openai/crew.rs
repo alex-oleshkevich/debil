@@ -498,15 +498,24 @@ impl Loop {
             Ok(fork) => {
                 kept.fork = fork;
                 let mut folders = self.spec.folders();
+                let mut original = self.spec.original.clone();
                 if let Some(fork) = &kept.fork {
                     // The others have no copies, and somebody else may be at work there.
+                    let below = fork.dir.strip_prefix(&fork.root).map_or(0, |p| p.components().count());
+                    let cwd = rules::resolve(&self.spec.cwd, &self.spec.cwd);
+                    original = Some(Arc::new(rules::Original {
+                        copy: fork.root.clone(),
+                        root: cwd.ancestors().nth(below).unwrap_or(&cwd).to_owned(),
+                        folders,
+                        above: original,
+                    }));
                     folders = vec![fork.dir.clone()];
                 }
                 let sandbox = self.sandbox.as_ref().map(|s| s.beside(&folders));
-                Ok((folders, sandbox))
+                Ok((folders, original, sandbox))
             }
         };
-        let (folders, sandbox) = match ready {
+        let (folders, original, sandbox) = match ready {
             Ok(ready) => ready,
             Err(error) => {
                 let text = format!("Error: {error:#}.");
@@ -531,6 +540,7 @@ impl Loop {
             spec: SessionSpec {
                 cwd: folders[0].clone(),
                 extra: folders[1..].to_vec(),
+                original,
                 ..self.spec.clone()
             },
             io: Io {

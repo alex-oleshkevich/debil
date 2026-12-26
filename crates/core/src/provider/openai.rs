@@ -1936,7 +1936,6 @@ impl Loop {
                 let (args, cwd, spec) = (args.clone(), cwd.clone(), self.spec.clone());
                 let work = tokio::task::spawn_blocking(move || {
                     let rules = spec.rules.for_project(&spec.project);
-                    let folders = spec.folders();
                     // What has to be asked about is not handed out on the side either.
                     tools::grep_but(&args, &cwd, |file| {
                         let subject = Subject::Read(file.to_owned());
@@ -1944,7 +1943,7 @@ impl Loop {
                             spec.mode == Mode::Smart
                                 && safety::touches_secrets(&file.display().to_string())
                         };
-                        match rules::decide_in(&rules, &subject, &folders, &spec.project) {
+                        match spec.rule_in(&rules, &subject) {
                             Some(Effect::Deny) => true,
                             Some(Effect::Ask) => !shown,
                             Some(Effect::Allow) => false,
@@ -2172,7 +2171,8 @@ impl Loop {
     /// What `Deny Read` rules keep from commands, and whether some of it cannot be hidden.
     fn hidden(&self) -> (Vec<PathBuf>, bool) {
         let rules = self.spec.rules.for_project(&self.spec.project);
-        rules::hidden(&rules, &self.spec.folders(), &self.spec.project)
+        let spec = &self.spec;
+        rules::hidden(&rules, &spec.folders(), &spec.project, spec.original.as_deref())
     }
 
     /// Where a command runs. A rule goes before what the model wants.
