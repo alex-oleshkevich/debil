@@ -1032,6 +1032,7 @@ impl Model {
         let cwd = dir.map_or_else(config::home, Path::to_owned);
         let key = (agent_id.to_owned(), host::of(&cwd));
         let spec = provider::SessionSpec {
+            original: None,
             clean: agent.clean,
             short: true,
             agent,

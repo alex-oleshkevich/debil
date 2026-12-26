@@ -331,7 +331,7 @@ impl Service for GitLab<'_> {
         };
         let body = vec![
             ("title", title),
-            ("description", new.body.clone()),
+            ("description", crate::review::for_gitlab(&new.body, None)),
             ("source_branch", new.branch.clone()),
             ("target_branch", new.base.clone()),
         ];

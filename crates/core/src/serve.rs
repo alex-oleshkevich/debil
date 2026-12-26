@@ -141,6 +141,7 @@ impl Start {
             extra: self.extra,
             project: self.project,
             mode: self.mode,
+            original: None,
             agent_mode: self.agent_mode,
             agent_options: self.agent_options,
             model: self.model,

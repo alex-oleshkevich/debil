@@ -157,6 +157,7 @@ fn works_in_a_folder_on_another_computer() {
     std::fs::set_permissions(&agent, PermissionsExt::from_mode(0o755)).unwrap();
     let runtime = Runtime::new();
     let spec = SessionSpec {
+        original: None,
         agent: Agent {
             backend: Backend::Acp,
             command: agent.display().to_string(),

@@ -301,6 +301,7 @@ fn start(agent: Agent, change: impl FnOnce(&mut SessionSpec)) -> Run {
     let cwd = dir.path().join("work");
     std::fs::create_dir(&cwd).unwrap();
     let mut spec = SessionSpec {
+        original: None,
         agent,
         project: cwd.clone(),
         cwd,

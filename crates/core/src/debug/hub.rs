@@ -932,11 +932,22 @@ pub fn only_looks(action: &str) -> bool {
     matches!(action, "targets" | "state" | "variables" | "wait")
 }
 
-/// What a rule about a call is for. One for a command says nothing about others.
+/// What a rule about a call is for. One for some code says nothing about other code.
 pub fn subject(args: &Value) -> String {
     let action = args["action"].as_str().unwrap_or_default();
-    let command = args["command"].as_str().filter(|_| action == "start");
-    format!("Debugger {action} {}", command.unwrap_or_default()).trim().to_owned()
+    let runs: &[&str] = match action {
+        "start" => &["command"],
+        "evaluate" => &["expression"],
+        "break" => &["condition", "hits", "message"],
+        _ => &[],
+    };
+    let mut text = format!("Debugger {action}");
+    for (n, key) in runs.iter().enumerate() {
+        if let Some(code) = args[key].as_str().filter(|code| !code.is_empty()) {
+            text += &if n == 0 { format!(" {code}") } else { format!(" {key}: {code}") };
+        }
+    }
+    text.trim().to_owned()
 }
 
 pub const QUESTION: &str = "Use the debugger?";
@@ -1050,5 +1061,16 @@ mod tests {
         assert!(!hub.is_free(folder, "s", &state), "what the person's program printed");
         hub.state().runs.insert(folder.into(), run(Some("s")));
         assert!(hub.is_free(folder, "s", &state));
+    }
+
+    #[test]
+    fn a_rule_is_only_about_the_code_that_was_shown() {
+        let evaluate = |code: &str| subject(&json!({ "action": "evaluate", "expression": code }));
+        assert_ne!(evaluate("x"), evaluate("os.remove(x)"));
+        let point = |condition: &str| subject(&json!({ "action": "break", "file": "a", "line": 1, "condition": condition }));
+        assert_eq!(point(""), "Debugger break");
+        assert_ne!(point("x"), point("f(x)"));
+        let hits = subject(&json!({ "action": "break", "hits": "x" }));
+        assert_ne!(point("x"), hits);
     }
 }
