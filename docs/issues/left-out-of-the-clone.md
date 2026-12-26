@@ -3,23 +3,16 @@
 **Need a hosted service:** cloud agents and their machines, handing a session over to them, sharing conversations by link,
 team administration. A server of your own works instead, see [REMOTE.md](../REMOTE.md).
 
+Extensions, `tasks.json`, `launch.json`, CMake and Makefile tools were not wanted.
+
 **Not started**
 
-- Debugging and extensions in the editor. Integrations with issue trackers and chat. Design Mode in the browser, and its full developer tools:
-  “Inspect” writes the element and its styles into the console.
-- `tasks.json`, CMake and Makefile tools in the editor.
-- An explanation by a model while the mouse rests on a name. Ctrl+Shift+Click and Ctrl+. give one.
-- Buttons above functions and classes. Explain, refactor and describe are in the menu behind Ctrl+.
-- The chat as context for Tab.
+- Integrations with issue trackers and chat.
 - A terminal of its own for the agent, with the aliases and variables of your shell. It runs commands without one.
 - A script that an automation runs before it starts.
-- Staging single files before a commit. You choose the files while committing.
-- Subagents of the built-in agent that work in the background: every conversation would need its own queue of questions, and two agents
-  would write the same files. They run one after the other, and a single one can be stopped. Nested and resumed subagents belong to it.
 - The sandbox for the built-in agent on macOS, a list of allowed domains for it, and a sandbox that grows with an answer.
-- Computer use through the accessibility tree, for single programs, on GNOME and KDE under Wayland, and with a setup for macOS and Windows.
+- Computer use with a setup for macOS and Windows.
 - A search on the web for the built-in agent. It can read pages, but needs a service to find them.
-- Prices and a fast mode for models, since other servers do not tell them.
 - Settings in Devin's `config.json` other than `read_config_from`, `hooks`, MCP servers and `permissions`: model, theme, keys, proxy,
   attribution, ignored files. They have their own place in the settings of the app, or none.
 - `permissions.allow` in the settings files of a folder. Only `ask` and `deny` count there, because somebody else may have written it.
@@ -35,17 +28,21 @@ team administration. A server of your own works instead, see [REMOTE.md](../REMO
 - An index of the code for searching by meaning.
 - MCP servers that start in the background before the first message, and switching them for Claude Code and Codex during a session.
 - Plans of other sessions in the `@` menu.
-- Taking or rejecting single parts of a change inside the editor. It colours the lines and works on whole files; parts are in the Changes tab.
-- The browser as a tab of the IDE view, and the pointer of the agent on the page.
-- Pages of a remote session: `localhost` in the browser is this computer.
-- The diff of a pull request, and answering or resolving its comments. The button to GitHub opens it there.
-- A list of all worktrees in the IDE view.
+- The debugger as a tool for agents on a server. The person can debug there.
+- In the debugger tool of agents: threads, changing a variable, and the choice of exceptions to stop at.
+- A list of the programs that were downloaded to a server, and removing them there.
+- WebSockets of a page on a server whose port had to be changed here.
+- Moving elements in Design Mode.
 
 **Smaller than the original:**
 
 - An ACP agent's costs are only added up in US dollars.
-- Language servers are not downloaded. The app uses those that are installed, and says which one is missing.
-- Pull requests work with GitHub only, through its `gh` program.
+- GitLab publishes a draft that somebody writes on its web page at the very moment a review is sent.
+- Forgejo cannot resolve discussions from outside, and GitHub shows the first 100 discussions of a pull request only.
+- A comment that is changed here keeps the hidden marks of bots, but at its end.
+- The tokens of Codex' own subagents are not counted by themselves.
+- The limit for the cost of a session can be passed by one request, which is broken off at once.
+- Fusion uses its helper also if subagents are switched off.
 - Undoing the agent's changes to a file keeps what you changed in it by hand between its turns, but not what you changed while it was at work.
 - The lines between parts of a diff are grey, not blue. The kit does not let an app choose that colour.
 - Icons in the file list have no colours.

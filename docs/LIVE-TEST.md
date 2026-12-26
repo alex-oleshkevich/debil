@@ -1,5 +1,44 @@
 # Live test
 
+## Second plan, 26 December 2026
+
+The six stages of [PLAN-2.md](PLAN-2.md): the normal way and the ways each can fail, in the real window with screenshots. X11 (Xvfb with a software
+renderer), debug builds; computer use also on GNOME Shell 48 under Wayland, in a container without a graphics card. **The agents were scripted
+models**: this tests the program, not how well a model works. Two other models read the whole change twice before.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Prices | per answer, session and subagent; a limit; prices beside the models | a model without a price, a limit that is reached |
+| Staging | files, parts, lines, commit of what is staged | a locked index, a conflict, something staged elsewhere meanwhile |
+| Gitea and Forgejo (real servers in containers) | sign-in, diff, discussions, answers, reviews, approval | wrong token, new commits meanwhile, no keyring |
+| GitLab | against a stand-in only | draft of somebody else, refused approval |
+| Subagents | at the same time, in the background, nested, resumed, merged | same lines changed twice, one that fails, stopped while at work |
+| Downloads | basedpyright, debugpy, CodeLLDB and js-debug from their real sources, each after a yes | no network, cancelled |
+| Debugger | Python, Rust, JavaScript: breakpoints, conditions, steps, variables, exceptions, the test at the cursor; the tool for agents | wrong program, missing file, build error, program that ends early |
+| Accept and reject in the editor | by mouse and keys, Undo and Redo, breakpoints that follow | file changed meanwhile |
+| Browser | Design Mode, developer tools, tab in the editor, pointer of the agent, picture into the message | unreachable page, wrong value, no browser |
+| `localhost` of a server | page and its requests from a container without a network, over ssh | unknown host key, a port nobody listens at |
+| Computer use on GNOME | reading a program, pressing by name, clicks at the right place, typing, one program only, remembered permission | question cancelled, shared without control, Stop during an action, switched off meanwhile |
+| Windows | one session in two windows with the same drafts, a window of 760 pixels | |
+
+What only the real GNOME showed, all mended:
+
+- No button of a GTK 4 program could be pressed by name: a library asks for a property under a wrong name.
+- The small Stop window took the keyboard from the program the agent was typing into.
+- Sharing the screen without “Allow Remote Interaction” was remembered, and every later step failed without a new question.
+- Letters that the keyboard layout lacks were dropped, and the agent was told that all was well.
+- An agent could have read the question of the desktop about its own permission, and pressed the button.
+
+Others that would have hurt:
+
+- A project could choose the program that runs as `cargo` when targets for the debugger are looked for, which asks nobody.
+- Deleting a session could delete the work of a subagent, if its project had been moved.
+- A subagent that only reads could set one to work that writes.
+- A locked index emptied the list of changes and spoke of conflicts.
+
+**Not tried:** GitLab with a real server, GitHub with the real `gh`, KDE, several screens, real models with subagents, Fusion or computer use,
+the debugger on a server far away.
+
 ## Third version, 25 and 26 December 2026
 
 Every feature was gone through again, the normal way and the ways it can fail. Linux, X11 (Xvfb with a software renderer), debug builds,
