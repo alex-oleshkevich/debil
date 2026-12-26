@@ -6,43 +6,18 @@ use crate::shell::confirm;
 use crate::theme::palette;
 use crate::ui::*;
 use crate::{NextChange, PreviousChange};
-use debil_core::diff::{self, Rows};
+use debil_core::diff::{self, Part, Place};
 use debil_core::event::Level;
 use debil_core::git;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::diff::{DiffFile, DiffFileStatus};
-use gpui_kit::component::input::{LineDecoration, LineDecorationProvider};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::cell::RefCell;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 const MAX_DIFF: usize = 4_000_000;
-
-/// The changed lines of one open file.
-#[derive(Clone, Default)]
-pub struct Marks(pub Rc<RefCell<Rows>>);
-
-impl LineDecorationProvider for Marks {
-    fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
-        let p = palette(cx);
-        let marks = self.0.borrow();
-        let inside = |row: &&usize| rows.contains(*row);
-        let added = marks.added.iter().filter(inside);
-        let added = added.map(|row| LineDecoration::new(*row).with_background(p.added));
-        let gone = marks.gone.iter().filter(inside);
-        let icon =
-            |row: &usize| LineDecoration::new(*row).with_gutter_icon(IconName::Minus.path(), p.red);
-        added.chain(gone.map(icon)).collect()
-    }
-
-    fn has_gutter_icons(&self) -> bool {
-        !self.0.borrow().gone.is_empty()
-    }
-}
 
 struct Changed {
     path: PathBuf,
@@ -54,7 +29,7 @@ struct Changed {
     names: Vec<String>,
     new: bool,
     counts: (usize, usize),
-    rows: Rows,
+    places: Arc<Vec<Place>>,
 }
 
 pub struct ReviewBar {
@@ -93,7 +68,7 @@ impl ReviewBar {
             let mut all = Vec::new();
             for (base, own, dir) in folders {
                 // The Changes tab says what is wrong with a folder.
-                let Ok(mut look) = git::look(&dir, base.as_deref(), MAX_DIFF) else {
+                let Ok(mut look) = git::look(&dir, base.as_deref(), MAX_DIFF, true) else {
                     continue;
                 };
                 look.text = git::only_own(&dir, look.text, own.as_deref());
@@ -118,7 +93,7 @@ impl ReviewBar {
                         names: std::iter::once(name).chain(old).collect(),
                         new: file.status() == DiffFileStatus::Added,
                         counts: diff::stats(&text),
-                        rows: diff::rows(&text),
+                        places: diff::places(&text).into(),
                     });
                 }
             }
@@ -133,9 +108,31 @@ impl ReviewBar {
         });
     }
 
-    pub fn rows(&self, path: &Path) -> Rows {
+    /// The places the agent changed in a file.
+    pub fn places(&self, path: &Path) -> Arc<Vec<Place>> {
         let file = self.files.iter().find(|f| f.path == path);
-        file.map(|f| f.rows.clone()).unwrap_or_default()
+        file.map(|f| f.places.clone()).unwrap_or_default()
+    }
+
+    /// Whether a part can be decided about now.
+    pub fn can_decide(&self, path: &Path, cx: &App) -> bool {
+        let file = self.files.iter().find(|f| f.path == path);
+        let model = self.model.read(cx);
+        file.is_some_and(|file| {
+            file.base.is_some() && model.busy(&self.id, std::slice::from_ref(&file.dir)).is_none()
+        })
+    }
+
+    /// Takes one part of a file, or puts it back.
+    pub fn decide(&self, path: &Path, part: Part, keep: bool, cx: &mut Context<Self>) {
+        let Some(file) = self.files.iter().find(|f| f.path == path) else {
+            return;
+        };
+        let (id, dir) = (self.id.clone(), file.dir.clone());
+        self.model.update(cx, |model, cx| match keep {
+            true => model.accept_some(&id, &dir, Taken::Part(part), cx),
+            false => model.put_back(&id, Back::Part(dir, part), cx),
+        });
     }
 
     /// The next or the previous changed file, and the line where its first change is.
@@ -152,8 +149,8 @@ impl ReviewBar {
             None => 0,
         };
         let file = self.files.get(next)?;
-        let first = file.rows.added.iter().chain(&file.rows.gone).min();
-        Some((file.path.clone(), first.map_or(1, |row| *row as u32 + 1)))
+        let first = file.places.first().map(|place| place.rows.start);
+        Some((file.path.clone(), first.map_or(1, |row| row as u32 + 1)))
     }
 
     fn reject(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {

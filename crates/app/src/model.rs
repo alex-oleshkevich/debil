@@ -16,13 +16,14 @@ use debil_core::host::{self, Host};
 use debil_core::oauth::{self, Login};
 use debil_core::provider;
 use debil_core::pull::{self, Pull};
+use debil_core::review::{Reviews, Saved};
 use debil_core::rules::{RuleStore, Subject};
 use debil_core::runtime::Runtime;
 use debil_core::session::{Remember, Session, When, first_line, slug, workspace_name};
 use debil_core::speech::{self, SpeechModel};
 use debil_core::store::{
     Arena, Checkpoint, Extra, SessionMeta, Space, Spans, Store, Team, Tuning, WorktreeInfo, broken,
-    now, read_json, read_or_keep, write_json,
+    delete_session, now, read_json, read_or_keep, write_json,
 };
 use debil_core::undo::{Put, Undo};
 use debil_core::{diff, event, git};
@@ -96,6 +97,8 @@ pub enum ModelEvent {
     Edits,
     /// The next session will work in another folder.
     Draft,
+    /// The person wants to see this folder, with the session that works in it if there is one.
+    Visit(PathBuf),
     /// A browser tab drew something.
     Browser,
     Message(Level, String),
@@ -107,6 +110,8 @@ pub enum ModelEvent {
     Done(Vec<String>),
     /// A page was opened in the browser, or should have been: what to say, and its address.
     Page(String, String),
+    /// An agent uses the computer and there is no window to stop it, or it is done.
+    Using(bool),
 }
 
 impl EventEmitter<ModelEvent> for Model {}
@@ -294,9 +299,16 @@ impl Back {
 pub struct Model {
     /// The pull request of a session's branch, once somebody looked for it.
     pub pulls: HashMap<String, Fetch<Option<Pull>>>,
+    /// Comments that are not sent, by session. Every window shows the same.
+    pub reviews: HashMap<String, Reviews>,
     pub pulls_loading: HashSet<String>,
     /// Why what is known of a pull request may be old.
     pub pulls_failed: HashMap<String, String>,
+    /// Something about these is being changed on the server.
+    /// How many changes are on their way, by session.
+    pub pulls_busy: HashMap<String, usize>,
+    /// Where the pull requests are that could not be read.
+    pub pull_sites: HashMap<String, pull::Site>,
     /// MCP servers whose sign-in page is open. Dropping the sender ends the wait for it.
     pub signing_in: HashMap<String, oneshot::Sender<()>>,
     /// Messages that could not be sent, for the message box of their session.
@@ -331,7 +343,14 @@ pub struct Model {
     pub hub: Arc<Hub>,
     /// What the last reject or "put files back" of a session took away.
     pub undos: HashMap<String, Vec<(PathBuf, Undo)>>,
-    computer: Arc<Computer>,
+    /// Copies of sessions whose agent does not know the conversation yet.
+    copying: HashSet<String>,
+    pub computer: Arc<Computer>,
+    screen: Arc<Screen>,
+    /// Programs that tell what is in their windows, for the choice of one.
+    pub programs: Vec<String>,
+    /// Breakpoints, and the programs that are debugged.
+    pub debugger: Arc<debil_core::debug::Hub>,
     /// What voice input works with, once somebody wanted it.
     pub speech: Option<&'static SpeechModel>,
     speech_load: Option<SpeechLoad>,
@@ -374,6 +393,10 @@ fn unreadable<T: serde::de::DeserializeOwned>(file: PathBuf) -> Option<PathBuf> 
 
 fn credential_url(agent: &str) -> String {
     format!("debil://agent/{agent}")
+}
+
+fn forge_url(host: &str) -> String {
+    format!("debil://forge/{host}")
 }
 
 fn login_url(server: &str) -> String {
@@ -423,8 +446,12 @@ impl Model {
         let hub = Hub::new(store.root.join("browser"), program.map(PathBuf::from));
         let mut runtime = Runtime::new();
         runtime.browser = Some(hub.clone());
-        let (screen, looking) = Screen::new();
-        let computer = Computer::new(Arc::new(screen));
+        let debugger = debil_core::debug::Hub::new(store.root.join("breakpoints.json"));
+        runtime.debugger = Some(debugger.clone());
+        let (screen, looking) = Screen::new(store.root.join("remote-control.token"));
+        screen.limit(&settings.computer_program);
+        let screen = Arc::new(screen);
+        let computer = Computer::new(screen.clone());
         computer.switch(settings.computer_use);
         runtime.computer = settings.computer_use.then(|| computer.clone());
         let automations = read_or_keep(&store.root.join("automations.json")).unwrap_or_default();
@@ -446,10 +473,14 @@ impl Model {
             unmapped: HashMap::new(),
             hub,
             undos: HashMap::new(),
+            copying: HashSet::new(),
             computer,
+            debugger,
             speech: speech::installed(),
             speech_load: None,
             looking: Some(looking),
+            screen,
+            programs: Vec::new(),
             visible: HashMap::new(),
             reviewing: HashSet::new(),
             unsaved: HashMap::new(),
@@ -464,8 +495,11 @@ impl Model {
             checks: HashMap::new(),
             key_source: BTreeMap::new(),
             pulls: HashMap::new(),
+            reviews: HashMap::new(),
             pulls_loading: HashSet::new(),
             pulls_failed: HashMap::new(),
+            pulls_busy: HashMap::new(),
+            pull_sites: HashMap::new(),
             signing_in: HashMap::new(),
             unsent: HashMap::new(),
             keys: HashMap::new(),
@@ -480,6 +514,7 @@ impl Model {
         };
         model.load_keys(cx);
         model.load_logins(cx);
+        model.load_forges(cx);
         model.watch_browser(cx);
         model.count_recent(cx);
         cx.spawn(async move |this, cx| {
@@ -519,10 +554,37 @@ impl Model {
         cx.notify();
     }
 
+    /// Lets agents use only this program, or all if the name is empty.
+    pub fn limit_computer(&mut self, program: String, cx: &mut Context<Self>) {
+        self.screen.limit(&program);
+        self.settings.computer_program = program;
+        self.save_settings(cx);
+    }
+
+    /// Asks which programs there are to choose from.
+    pub fn look_for_programs(&mut self, cx: &mut Context<Self>) {
+        let screen = self.screen.clone();
+        let found = cx.background_spawn(async move { screen.programs() });
+        cx.spawn(async move |this, cx| {
+            let found = found.await;
+            let _ = this.update(cx, |this, cx| {
+                match found {
+                    Ok(programs) => this.programs = programs,
+                    Err(error) => log::info!("programs: {error:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn let_use_computer(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.computer_use = on;
         self.save_settings(cx);
         self.computer.switch(on);
+        if on {
+            self.look_for_programs(cx);
+        }
         self.runtime.computer = on.then(|| self.computer.clone());
         // An agent learns its tools when it starts, which it does again with the next message.
         let idle = self.sessions.iter().filter(|s| !s.is_needed());
@@ -991,6 +1053,7 @@ impl Model {
             memory_file: PathBuf::new(),
             browser: None,
             computer: None,
+            debugger: None,
             logins: self.runtime.logins.clone(),
             bridge: None,
         };
@@ -1054,6 +1117,34 @@ impl Model {
             ),
         };
         self.message(Level::Info, text, cx);
+    }
+
+    /// The list of prices, once a day.
+    pub fn keep_prices(&mut self, cx: &mut Context<Self>) {
+        let root = self.store.root.clone();
+        debil_core::price::load(&root);
+        cx.spawn(async move |this, cx| {
+            loop {
+                if !debil_core::price::is_fresh(&root) {
+                    let root = root.clone();
+                    let Ok(work) = this.update(cx, |this, _| {
+                        this.runtime.run(move || async move {
+                            debil_core::price::refresh(&root).await
+                        })
+                    }) else {
+                        return;
+                    };
+                    if let Ok(Err(error)) = work.await {
+                        // The older list does as well.
+                        log::info!("The list of prices was not renewed: {error:#}");
+                    }
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(60 * 60))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     pub fn load_registry(&mut self, cx: &mut Context<Self>) {
@@ -1369,6 +1460,7 @@ impl Model {
                     worktree,
                     base: base.unwrap_or_default(),
                     model: draft.model,
+                    limit: this.settings.spend_limit,
                     mode,
                     team: draft.team,
                     tuning: draft.tuning,
@@ -1512,6 +1604,11 @@ impl Model {
         let Some(index) = self.index(id) else {
             return false;
         };
+        if self.copying.contains(id) {
+            let text = "The conversation is still being copied. Send the message again in a moment.";
+            self.message(Level::Info, text, cx);
+            return false;
+        }
         let agent_id = self.sessions[index].meta.agent.clone();
         let Some(agent) = self.runnable(&agent_id) else {
             self.message(
@@ -1743,6 +1840,27 @@ impl Model {
         }
     }
 
+    /// Allows a session that its limit stopped to cost more, and goes on with it.
+    pub fn raise_limit(&mut self, id: &str, limit: Option<f64>, cx: &mut Context<Self>) {
+        if !self.session(id).is_some_and(|s| s.meta.limit_hit) {
+            self.with(id, cx, |s, store| s.set_limit(limit, store));
+            return;
+        }
+        let cut = self.with(id, cx, |s, store| {
+            s.set_limit(limit, store);
+            let cut = s.meta.last_end == Some(debil_core::event::TurnEnd::Interrupted);
+            cut && s.meta.queue.is_empty() && !s.is_running() && !s.is_over()
+        });
+        match cut {
+            Some(true) => {
+                let text = "Continue where you left off.";
+                self.submit(id, text.into(), When::Next, cx);
+            }
+            Some(false) => self.resume_queue(id, cx),
+            None => {}
+        }
+    }
+
     /// Leaves plan mode and asks for the plan to be carried out.
     pub fn implement(&mut self, id: &str, cx: &mut Context<Self>) {
         // The file may have been edited, so the agent gets it as it is now.
@@ -1794,8 +1912,20 @@ impl Model {
                 // The model's side of the conversation is where the agent runs.
                 if let Some(host) = host::of(&session.meta.cwd) {
                     let names = (id.to_owned(), new.clone());
-                    cx.background_spawn(async move { host.call::<()>("session.copy", names) })
-                        .detach_and_log_err(cx);
+                    let work = cx.background_spawn(async move { host.call::<()>("session.copy", names) });
+                    let id = new.clone();
+                    self.copying.insert(id.clone());
+                    cx.spawn(async move |this, cx| {
+                        let copied = work.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.copying.remove(&id);
+                            if let Err(error) = copied {
+                                let text = format!("The agent of the copy does not know the conversation so far: {error:#}");
+                                this.message(Level::Error, text, cx);
+                            }
+                        });
+                    })
+                    .detach();
                 }
                 let names = (id.to_owned(), new.clone());
                 let folders = session.meta.folders();
@@ -1884,19 +2014,65 @@ impl Model {
             }
         })
         .detach();
-        self.pumps.remove(id);
+        let pump = self.pumps.remove(id);
+        self.reviews.remove(id);
         self.close_pages(id);
-        if let Some(host) = far.filter(Host::is_connected) {
-            let id = id.to_owned();
-            cx.background_spawn(async move { host.call::<()>("session.delete", (id,)) })
-                .detach_and_log_err(cx);
+        let (dir, own) = (self.store.session_dir(id), id.to_owned());
+        let work = async move {
+            let there = far.filter(Host::is_connected);
+            let there = there.map(|host| host.call::<Vec<String>>("session.delete", (&own,)));
+            let mut saved = delete_session(&dir)?;
+            saved.extend(there.transpose()?.unwrap_or_default());
+            anyhow::Ok(saved)
+        };
+        cx.spawn(async move |this, cx| {
+            if let Some(pump) = pump {
+                // It ends with the agent, which may still write.
+                let mut left = 100;
+                while !pump.is_ready() && left > 0 {
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    left -= 1;
+                }
+            }
+            let work = cx.background_spawn(work);
+            let (level, text) = match work.await {
+                Ok(saved) if saved.is_empty() => return,
+                Ok(saved) => (
+                    Level::Warning,
+                    format!("Subagents had unfinished work. It is in {}.", saved.join(", ")),
+                ),
+                Err(error) => (
+                    Level::Error,
+                    format!("The session's files could not be deleted: {error:#}"),
+                ),
+            };
+            let _ = this.update(cx, |this, cx| this.message(level, text, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn load_review(&mut self, id: &str) {
+        let load = || Reviews::load(&self.store.session_dir(id));
+        self.reviews.entry(id.to_owned()).or_insert_with(load);
+    }
+
+    pub fn change_review(
+        &mut self,
+        id: &str,
+        about: &str,
+        change: impl FnOnce(&mut Saved),
+        cx: &mut Context<Self>,
+    ) {
+        if self.session(id).is_none() {
+            return;
         }
-        if let Err(error) = self.store.delete_session(id) {
-            self.message(
-                Level::Error,
-                format!("The session's files could not be deleted: {error:#}"),
-                cx,
-            );
+        self.load_review(id);
+        let Some(all) = self.reviews.get_mut(id) else { return };
+        all.change(about, change);
+        if let Err(error) = all.save(&self.store.session_dir(id)) {
+            let text = format!("Your comments could not be saved: {error:#}");
+            self.message(Level::Error, text, cx);
         }
         cx.notify();
     }
@@ -1948,7 +2124,7 @@ impl Model {
         let Some(tree) = self.session(id).and_then(|s| s.meta.worktree.clone()) else {
             return;
         };
-        self.take_worktree(tree, None, cx);
+        self.take_worktree(tree, None, false, cx);
     }
 
     /// Removes a worktree, and lets its sessions go on in the original folder. With
@@ -1957,6 +2133,8 @@ impl Model {
         &mut self,
         tree: WorktreeInfo,
         shelve: Option<&'static str>,
+        // The editor is in it and goes to where it came from.
+        visit: bool,
         cx: &mut Context<Self>,
     ) {
         let (all, busy) = self.users_of(&tree);
@@ -1982,6 +2160,9 @@ impl Model {
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok((bases, removed, tree)) => {
+                    if visit {
+                        cx.emit(ModelEvent::Visit(tree.origin.clone()));
+                    }
                     for (id, base) in all.iter().zip(bases) {
                         if let Err(error) = &base {
                             this.message(Level::Warning, no_base(&tree.origin, error), cx);
@@ -2018,6 +2199,122 @@ impl Model {
         .detach();
     }
 
+    /// Changes something about the pull request of a session on the server, then looks again.
+    pub fn change_pull(
+        &mut self,
+        id: &str,
+        work: impl FnOnce(&Path, &Pull) -> anyhow::Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.try_pull(id, work, cx).detach();
+    }
+
+    /// The same, and tells whether it was done. The person has read why not.
+    pub fn try_pull(
+        &mut self,
+        id: &str,
+        work: impl FnOnce(&Path, &Pull) -> anyhow::Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let dir = self.session(id).map(|s| s.meta.cwd.clone());
+        let (Some(dir), Some(Fetch::Done(Some(pull)))) = (dir, self.pulls.get(id).cloned()) else {
+            return Task::ready(false);
+        };
+        let id = id.to_owned();
+        *self.pulls_busy.entry(id.clone()).or_default() += 1;
+        cx.notify();
+        let work = cx.background_spawn(async move { work(&dir, &pull) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let fine = result.is_ok();
+            let _ = this.update(cx, |this, cx| {
+                if let Some(count) = this.pulls_busy.get_mut(&id) {
+                    *count -= 1;
+                    if *count == 0 {
+                        this.pulls_busy.remove(&id);
+                    }
+                }
+                // A part may have been done, or there is something new.
+                this.load_pull(&id, cx);
+                if let Err(error) = result {
+                    this.message(Level::Error, format!("{error:#}"), cx);
+                }
+                cx.notify();
+            });
+            fine
+        })
+    }
+
+    /// Reads the tokens for GitLab, Gitea and Forgejo.
+    fn load_forges(&mut self, cx: &mut Context<Self>) {
+        for (host, login) in self.settings.forges.clone() {
+            // The kind and the address help even without the token.
+            pull::use_login(&host, Some(login.clone()));
+            let read = cx.read_credentials(&forge_url(&host));
+            cx.spawn(async move |this, cx| {
+                let token = match read.await {
+                    Ok(found) => found.and_then(|(_, secret)| String::from_utf8(secret).ok()),
+                    Err(error) => {
+                        let text = format!(
+                            "The token for {host} could not be read from the keyring: {error:#}"
+                        );
+                        let _ = this.update(cx, |this, cx| this.message(Level::Warning, text, cx));
+                        None
+                    }
+                };
+                // The person may have signed out or in meanwhile.
+                let _ = this.update(cx, |this, _| {
+                    if this.settings.forges.get(&host) == Some(&login) {
+                        pull::use_login(&host, Some(pull::Login { token, ..login }));
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Keeps a token for a service with pull requests, once that has accepted it.
+    pub fn sign_in_forge(
+        &mut self,
+        host: String,
+        login: pull::Login,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let asked = login.clone();
+        let check = cx.background_spawn(async move { pull::check_login(&asked) });
+        cx.spawn(async move |this, cx| {
+            check.await.map_err(|error| format!("{error:#}"))?;
+            pull::use_login(&host, Some(login.clone()));
+            let token = login.token.clone().unwrap_or_default();
+            let write = this.update(cx, |this, cx| {
+                this.settings.forges.insert(host.clone(), login);
+                this.save_settings(cx);
+                cx.write_credentials(&forge_url(&host), "token", token.as_bytes())
+            });
+            if let Ok(write) = write
+                && let Err(error) = write.await
+            {
+                log::warn!("keyring: {error:#}");
+                let text = "No system keyring is available. You are signed in until you quit.";
+                let _ = this.update(cx, |this, cx| this.message(Level::Warning, text, cx));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn sign_out_forge(&mut self, host: &str, cx: &mut Context<Self>) {
+        self.settings.forges.remove(host);
+        self.save_settings(cx);
+        pull::use_login(host, None);
+        cx.delete_credentials(&forge_url(host)).detach();
+        // What was read with it is not to be seen any more.
+        let read: Vec<String> = self.pulls.drain().map(|(id, _)| id).collect();
+        for id in read {
+            self.load_pull(&id, cx);
+        }
+        cx.notify();
+    }
+
     /// Looks for the pull request of the branch a session works on.
     pub fn load_pull(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(dir) = self.session(id).map(|s| s.meta.cwd.clone()) else {
@@ -2027,10 +2324,19 @@ impl Model {
             return;
         }
         let id = id.to_owned();
-        let work = cx.background_spawn(async move { pull::find(&dir) });
+        let work = cx.background_spawn(async move {
+            let found = pull::find(&dir);
+            // To offer a sign-in where that is what is missing.
+            let site = found.is_err().then(|| pull::site(&dir).ok()).flatten();
+            (found, site)
+        });
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let (result, site) = work.await;
             let _ = this.update(cx, |this, cx| {
+                match site {
+                    Some(site) => this.pull_sites.insert(id.clone(), site),
+                    None => this.pull_sites.remove(&id),
+                };
                 this.pulls_loading.remove(&id);
                 this.pulls_failed.remove(&id);
                 let old = this.pulls.get(&id);
@@ -2089,6 +2395,8 @@ impl Model {
                     }
                     s.save_meta(store);
                 });
+                // A turn that began by itself was not a part of the work until now.
+                this.count(&id, cx);
             });
         })
         .detach();
@@ -2818,17 +3126,37 @@ impl Model {
         self.tab(assist::completion(path, before, after, context), 200)
     }
 
-    /// What was copied last and what the terminal shows, if Tab may know.
-    pub fn tab_context(&self, path: &Path, cx: &App) -> String {
-        if !self.settings.tab_clipboard {
+    /// The end of the last conversation about the folder of a file.
+    fn chat_near(&self, path: &Path) -> String {
+        let near = |s: &&Session| s.meta.folders().iter().any(|dir| path.starts_with(dir));
+        let open = self.sessions.iter().filter(|s| !s.meta.archived && !s.meta.side);
+        let Some(session) = open.filter(near).max_by_key(|s| s.meta.updated) else {
             return String::new();
+        };
+        let items = session.items.iter().filter(|item| item.parent.is_none());
+        let said = items.filter_map(|item| match &item.body {
+            Body::User(prompt) => Some((true, prompt.text.clone())),
+            Body::Assistant { text } => Some((false, text.clone())),
+            _ => None,
+        });
+        assist::chat_end(said)
+    }
+
+    /// What was said, what was copied last and what the terminal shows, if Tab may know.
+    pub fn tab_context(&self, path: &Path, cx: &App) -> String {
+        let chat = match self.settings.tab_chat {
+            true => self.chat_near(path),
+            false => String::new(),
+        };
+        if !self.settings.tab_clipboard {
+            return assist::tab_context(&chat, "", "");
         }
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         let open = self.terminals.values().filter_map(WeakEntity::upgrade);
         let near = open.filter(|t| path.starts_with(&t.read(cx).dir));
         let last = near.max_by_key(|t| t.read(cx).used);
         let shown = last.map(|t| t.read(cx).recent());
-        assist::tab_context(&copied.unwrap_or_default(), &shown.unwrap_or_default())
+        assist::tab_context(&chat, &copied.unwrap_or_default(), &shown.unwrap_or_default())
     }
 
     /// Whether Tab may suggest something now.
@@ -3212,6 +3540,7 @@ impl Model {
                 worktree: old.worktree,
                 base: old.base,
                 model: old.model,
+                limit: self.settings.spend_limit,
                 ..SessionMeta::default()
             };
             let mut session = Session::new(meta);
@@ -3300,7 +3629,7 @@ impl Model {
         let working = self.sessions.iter().filter(|s| s.is_working());
         let ids: Vec<String> = working.map(|s| s.meta.id.clone()).collect();
         for id in &ids {
-            self.with(id, cx, |s, store| s.stop(store));
+            self.with(id, cx, |s, store| s.stop_all(store));
         }
         let text = match ids.len() {
             0 => "No agent is working.".into(),
@@ -3431,7 +3760,7 @@ pub fn transcript(session: &Session) -> String {
 
 /// What went wrong, as a person reads it: an error from below starts small, and the path of
 /// the person's own folder says nothing.
-fn sentence(text: &str) -> String {
+pub fn sentence(text: &str) -> String {
     let home = debil_core::config::home().display().to_string();
     let text = match home.len() > 1 {
         true => text.replace(&format!("{home}/"), "~/"),

@@ -61,8 +61,8 @@ pub fn solid(id: impl Into<ElementId>, _: &App) -> Button {
 }
 
 /// Blue words that do something.
-pub fn link(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button {
-    let p = palette(cx);
+pub fn link(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Button {
+    let (p, label) = (palette(cx), label.into());
     let look = ButtonCustomVariant::new(cx)
         .color(transparent_black())
         .foreground(p.blue)
@@ -73,7 +73,7 @@ pub fn link(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button {
         .small()
         .compact()
         .custom(look)
-        .accessibility_label(label)
+        .accessibility_label(label.clone())
         .child(div().text_size(crate::theme::scaled(13.)).child(label))
 }
 
@@ -308,8 +308,34 @@ pub fn moment(ms: u64) -> String {
 pub fn dollars(cost: f64) -> String {
     match cost {
         c if c < 0.01 => "under $0.01".into(),
-        c => format!("about ${c:.2}"),
+        c => format!("${c:.2}"),
     }
+}
+
+/// What something cost, and how sure that is.
+pub fn cost_of(usage: &debil_core::event::Usage) -> Option<String> {
+    let cost = usage.cost.filter(|c| *c > 0.)?;
+    let text = dollars(cost);
+    Some(match (usage.unpriced, usage.estimated) {
+        // Some models are not in the sum.
+        (true, _) => format!("≥ ${:.2}", (cost * 100.).floor() / 100.),
+        (false, true) => format!("≈ {text}"),
+        (false, false) => text,
+    })
+}
+
+/// The same, or that nobody knows the price.
+pub fn cost_or_blind(usage: &debil_core::event::Usage) -> Option<String> {
+    cost_of(usage).or(usage.unpriced.then(|| "no price known".into()))
+}
+
+/// A price for a million tokens, as short as it can be.
+pub fn rate(price: &debil_core::price::Price) -> String {
+    let short = |n: f64| {
+        let text = format!("{n:.3}");
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    };
+    format!("${} / ${}", short(price.input), short(price.output))
 }
 
 /// What a turn took, below its answer.
@@ -328,8 +354,13 @@ pub fn turn_numbers(seconds: u64, usage: &debil_core::event::Usage) -> String {
     if usage.output > 0 {
         parts.push(format!("{} out", tokens(usage.output)));
     }
-    parts.extend(usage.cost.filter(|c| *c > 0.).map(dollars));
+    parts.extend(cost_or_blind(usage));
     parts.join(" · ")
+}
+
+/// Whether a window has little room for things beside each other.
+pub fn is_small(window: &Window) -> bool {
+    window.viewport_size().width < px(1000.)
 }
 
 /// Shows characters that could hide part of a command from the reader.
@@ -344,6 +375,16 @@ pub fn visible(text: &str) -> String {
         }
     }
     out
+}
+
+/// The same for a text of several lines, whose ends may be those of Windows.
+pub fn visible_lines(text: &str) -> String {
+    visible(&text.replace("\r\n", "\n"))
+}
+
+pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
 }
 
 /// A picture on this computer that text in `cwd` refers to.
@@ -631,10 +672,16 @@ mod tests {
         let mut usage = debil_core::event::Usage::default();
         assert_eq!(turn_numbers(0, &usage), "");
         usage.cost = Some(0.123);
-        assert_eq!(turn_numbers(75, &usage), "1m 15s · about $0.12");
+        assert_eq!(turn_numbers(75, &usage), "1m 15s · $0.12");
         (usage.input, usage.cached, usage.output) = (12_300, 10_000, 900);
-        let text = "12.3k tokens in (10.0k cached) · 900 out · about $0.12";
+        let text = "12.3k tokens in (10.0k cached) · 900 out · $0.12";
         assert_eq!(turn_numbers(0, &usage), text);
+        usage.estimated = true;
+        assert_eq!(cost_of(&usage).unwrap(), "≈ $0.12");
+        usage.unpriced = true;
+        assert_eq!(cost_of(&usage).unwrap(), "≥ $0.12");
+        usage.cost = None;
+        assert!(turn_numbers(0, &usage).ends_with("no price known"));
     }
 
     #[::core::prelude::v1::test]

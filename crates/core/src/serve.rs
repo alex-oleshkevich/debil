@@ -8,7 +8,7 @@ use crate::provider::SessionSpec;
 use crate::rules::{Rule, RuleStore};
 use crate::runtime::{Handle, Runtime};
 use crate::store::{Team, Tuning, project_dir, session_dir};
-use crate::{customize, git, host, pull, tools};
+use crate::{customize, git, host, programs, pull, tools};
 use anyhow::{Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -153,6 +153,7 @@ impl Start {
             team: self.team,
             tuning: self.tuning,
             browser: None,
+            debugger: None,
             computer: None,
             logins,
             bridge: None,
@@ -341,6 +342,7 @@ type Two = (PathBuf, Option<String>);
 fn answer(name: &str, args: Value) -> Result<Value> {
     match name {
         "is_dir" => plain(args, |(p,): One| p.is_dir()),
+        "listens" => plain(args, |(port,): (u16,)| crate::browser::listens(port)),
         "is_file" => plain(args, |(p,): One| p.is_file()),
         "are_files" => plain(args, |(paths,): (Vec<PathBuf>,)| {
             paths.iter().map(|p| p.is_file()).collect::<Vec<_>>()
@@ -364,17 +366,33 @@ fn answer(name: &str, args: Value) -> Result<Value> {
         "stamp" => tried(args, |(p,): One| host::stamp(&p)),
         "folders" => tried(args, |(p,): One| host::folders(&p)),
 
+        "programs.start" => plain(args, |(dir, id): (PathBuf, String)| programs::start(&dir, &id)),
+        "programs.offer" => tried(args, |(id,): (String,)| programs::offer(&id)),
+        "programs.fetch" => tried(args, |(offer,): (programs::Offer,)| {
+            programs::fetch(&offer, |_| true)
+        }),
+        "programs.list" => plain(args, |(): ()| programs::list()),
+        "programs.remove" => tried(args, |(id,): (String,)| programs::remove(&id)),
+        "debug.tests" => plain(args, |(d, path, lines): (PathBuf, PathBuf, Vec<u32>)| {
+            crate::debug::plan::tests(&d, &path, &lines)
+        }),
+        "debug.targets" => plain(args, |(d, file): (PathBuf, Option<(PathBuf, u32)>)| {
+            let file = file.as_ref().map(|(path, line)| (path.as_path(), *line));
+            crate::debug::plan::targets(&d, file)
+        }),
+
         "git.root" => plain(args, |(d,): One| git::root(&d)),
         "git.store" => plain(args, |(d,): One| git::store(&d)),
         "git.head" => plain(args, |(d,): One| git::head(&d)),
         "git.branch" => plain(args, |(d,): One| git::branch(&d)),
-        "git.worktrees" => tried(args, |(d,): One| git::worktrees(&d)),
+        "git.checkouts" => tried(args, |(d,): One| git::checkouts(&d)),
         "git.create_worktree" => tried(args, |(d, name): (PathBuf, String)| {
             git::create_worktree(&d, &data_dir().join("worktrees"), &name)
         }),
         "git.changes" => tried(args, |(d, base): Two| git::changes(&d, base.as_deref())),
-        "git.look" => tried(args, |(d, base, max): (PathBuf, Option<String>, usize)| {
-            git::look(&d, base.as_deref(), max)
+        "git.look" => tried(args, |(d, base, max, spaces)| {
+            let (d, base): (PathBuf, Option<String>) = (d, base);
+            git::look(&d, base.as_deref(), max, spaces)
         }),
         "git.snapshot" => tried(args, |(d, owner): (PathBuf, String)| {
             git::snapshot(&d, &owner)
@@ -411,6 +429,24 @@ fn answer(name: &str, args: Value) -> Result<Value> {
             let d: PathBuf = d;
             git::undo_part(&d, &part)
         }),
+        "git.look_staging" => tried(args, |(d, staged, max, spaces)| {
+            let d: PathBuf = d;
+            git::look_staging(&d, staged, max, spaces)
+        }),
+        "git.index_tree" => tried(args, |(d,): One| git::index_tree(&d)),
+        "git.staged" => tried(args, |(d,): One| git::staged(&d)),
+        "git.stage" => tried(args, |(d, paths, on)| {
+            let (d, paths): (PathBuf, Vec<String>) = (d, paths);
+            git::stage(&d, &paths, on)
+        }),
+        "git.stage_part" => tried(args, |(d, part, on)| {
+            let d: PathBuf = d;
+            git::stage_part(&d, &part, on)
+        }),
+        "git.commit_staged" => tried(args, |(d, text)| {
+            let (d, text): (PathBuf, String) = (d, text);
+            git::commit_staged(&d, &text)
+        }),
         "git.take_part" => tried(args, |(d, tree, part)| {
             let (d, tree): Two = (d, tree);
             git::take_part(&d, tree.as_deref(), &part)
@@ -444,6 +480,28 @@ fn answer(name: &str, args: Value) -> Result<Value> {
             let paths: Option<Vec<String>> = paths;
             git::commit(&d, &text, paths.as_deref())
         }),
+        "git.remote_head" => plain(args, |(d, remote): (PathBuf, String)| {
+            git::remote_head(&d, &remote)
+        }),
+        "git.remote_url" => plain(args, |(d, remote): (PathBuf, String)| {
+            git::remote_url(&d, &remote)
+        }),
+        "git.new_branch" => tried(args, |(d, name): (PathBuf, String)| {
+            git::new_branch(&d, &name)
+        }),
+        "git.push" => tried(args, |(d, remote, branch): (PathBuf, String, String)| {
+            git::push(&d, &remote, &branch)
+        }),
+        "git.contains" => plain(args, |(d, branch, commit): (PathBuf, String, String)| {
+            git::contains(&d, &branch, &commit)
+        }),
+        "git.is_fetched" => plain(args, |(d, branch): (PathBuf, String)| git::is_fetched(&d, &branch)),
+        "git.switch_to_fetched" => tried(args, |(d, remote, from, branch)| {
+            let (d, remote): (PathBuf, String) = (d, remote);
+            let (from, branch): (String, String) = (from, branch);
+            git::switch_to_fetched(&d, &remote, &from, &branch)
+        }),
+        "git.since" => plain(args, |(d, commit): (PathBuf, String)| git::since(&d, &commit)),
         "git.remotes" => plain(args, |(d,): One| git::remotes(&d)),
         "git.ahead" => tried(args, |(d, base): (PathBuf, String)| git::ahead(&d, &base)),
 
@@ -486,6 +544,27 @@ fn answer(name: &str, args: Value) -> Result<Value> {
         "pull.change" => tried(args, |(d, number, what): (PathBuf, u64, String)| {
             pull::change(&d, number, &what)
         }),
+        "pull.diff" => tried(args, |(d, number): (PathBuf, u64)| pull::diff(&d, number)),
+        "pull.comment" => tried(args, |(d, pull, at, text)| {
+            let (d, at, text): (PathBuf, Option<pull::Place>, String) = (d, at, text);
+            pull::comment(&d, &pull, at.as_ref(), &text)
+        }),
+        "pull.reply" => tried(args, |(d, pull, thread, text)| {
+            let (d, text): (PathBuf, String) = (d, text);
+            pull::reply(&d, &pull, &thread, &text)
+        }),
+        "pull.resolve" => tried(args, |(d, pull, thread, on)| {
+            let d: PathBuf = d;
+            pull::resolve(&d, &pull, &thread, on)
+        }),
+        "pull.rewrite" => tried(args, |(d, pull, thread, note, text)| {
+            let (d, note, text): (PathBuf, String, Option<String>) = (d, note, text);
+            pull::rewrite(&d, &pull, &thread, &note, text.as_deref())
+        }),
+        "pull.submit" => tried(args, |(d, pull, review)| {
+            let d: PathBuf = d;
+            pull::submit(&d, &pull, &review)
+        }),
         "pull.push" => tried(args, |(d,): One| pull::push(&d)),
 
         "models" => tried(args, |(start,): (Start,)| {
@@ -499,14 +578,11 @@ fn answer(name: &str, args: Value) -> Result<Value> {
             if file(&from).exists() {
                 host::write(&file(&to), std::fs::read(file(&from))?)?;
             }
-            Ok(())
+            let dir = |id: &str| session_dir(&data_dir(), id);
+            crate::store::copy_agents(&dir(&from), &dir(&to))
         }),
         "session.delete" => tried(args, |(id,): (String,)| {
-            let dir = session_dir(&data_dir(), &id);
-            if dir.exists() {
-                std::fs::remove_dir_all(dir)?;
-            }
-            Ok(())
+            crate::store::delete_session(&session_dir(&data_dir(), &id))
         }),
         _ => bail!("the server does not know {name}"),
     }

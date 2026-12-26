@@ -3,7 +3,7 @@
 use crate::diff::Part;
 use crate::host;
 use crate::undo::{self, Put, Safe, Undo};
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
@@ -286,8 +286,14 @@ impl Worktree {
 
 /// Linked worktrees of the repository, without the main one.
 pub fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
+    Ok(checkouts(dir)?.into_iter().skip(1).collect())
+}
+
+/// All folders the repository is checked out in, the main one first. The copies that
+/// subagents work in for a while are left out.
+pub fn checkouts(dir: &Path) -> Result<Vec<Worktree>> {
     if let Some(host) = host::of(dir) {
-        return Ok((host.call::<Vec<Worktree>>("git.worktrees", (dir,))?)
+        return Ok((host.call::<Vec<Worktree>>("git.checkouts", (dir,))?)
             .into_iter()
             .map(|t| t.on(&host))
             .collect());
@@ -295,10 +301,16 @@ pub fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     let text = git(dir, &["worktree", "list", "--porcelain"])?;
     Ok(text
         .split("\n\n")
-        .skip(1)
         .filter(|block| !block.lines().any(|l| l.starts_with("prunable")))
         .filter_map(|block| {
             let path = block.lines().find_map(|l| l.strip_prefix("worktree "))?;
+            let copy = |path: &Path| {
+                let name = path.file_name()?.to_str()?;
+                Some(name.starts_with("copy-") && path.parent()?.ends_with("agents"))
+            };
+            if copy(Path::new(path)) == Some(true) {
+                return None;
+            }
             let branch = block
                 .lines()
                 .find_map(|l| l.strip_prefix("branch refs/heads/"));
@@ -355,12 +367,16 @@ pub struct Look {
     pub text: String,
     /// All files at that moment, as a tree. It is not kept from being cleaned up by git.
     pub tree: String,
+    /// Files that a program made, as `.gitattributes` says.
+    #[serde(default)]
+    pub generated: Vec<String>,
 }
 
 /// The same with all unchanged lines of the changed files, unless that is more than `max`.
-pub fn look(dir: &Path, base: Option<&str>, max: usize) -> Result<Look> {
+/// Without `spaces`, lines that differ only in white space count as unchanged.
+pub fn look(dir: &Path, base: Option<&str>, max: usize, spaces: bool) -> Result<Look> {
     if let Some(host) = host::of(dir) {
-        let look: Look = host.call("git.look", (dir, base, max))?;
+        let look: Look = host.call("git.look", (dir, base, max, spaces))?;
         return Ok(Look {
             root: host.join(look.root),
             ..look
@@ -368,12 +384,39 @@ pub fn look(dir: &Path, base: Option<&str>, max: usize) -> Result<Look> {
     }
     let root = need_root(dir)?;
     let index = everything(&root)?;
-    let mut text = diff(&index, base, "-U1000000")?;
+    seen(&index, base, max, spaces)
+}
+
+fn seen(index: &Index, base: Option<&str>, max: usize, spaces: bool) -> Result<Look> {
+    let how = |context: &'static str| match spaces {
+        true => vec![context],
+        false => vec![context, "-w", "--ignore-blank-lines"],
+    };
+    let mut text = diff_as(index, base, &how("-U1000000"))?;
     if text.len() > max {
-        text = diff(&index, base, "-U3")?;
+        text = diff_as(index, base, &how("-U3"))?;
     }
-    let tree = index.git(&["write-tree"])?.trim().to_owned();
-    Ok(Look { root, text, tree })
+    Ok(Look {
+        generated: generated(&index.root, &text),
+        tree: index.git(&["write-tree"])?.trim().to_owned(),
+        root: index.root.clone(),
+        text,
+    })
+}
+
+/// The files of a diff that a program made. Nothing depends on it, so errors are left out.
+fn generated(root: &Path, text: &str) -> Vec<String> {
+    let files = crate::diff::split_files(text);
+    let mut args = vec!["check-attr", "-z", "linguist-generated", "gitlab-generated", "--"];
+    // A command line cannot have any length.
+    args.extend(files.iter().take(1000).map(|(path, _)| path.as_str()));
+    let said = match files.is_empty() {
+        true => String::new(),
+        false => git(root, &args).unwrap_or_default(),
+    };
+    let fields: Vec<&str> = said.split('\0').collect();
+    let set = fields.as_chunks::<3>().0.iter().filter(|three| matches!(three[2], "set" | "true"));
+    set.map(|three| three[0].to_owned()).collect()
 }
 
 /// Leaves only the files in a diff that changed while the agent was at work. Without its turns,
@@ -442,7 +485,145 @@ const AS_PATCH: [&str; 5] = [
     "--dst-prefix=b/",
 ];
 
+/// The tree of what is staged.
+fn staged_tree(root: &Path) -> Result<String> {
+    // Of a copy: the real one may be locked by another git.
+    let tree = Index::copy(root)?.git(&["write-tree"]);
+    let tree = tree.context("There are conflicts to solve first. Then run git add for them")?;
+    Ok(tree.trim().to_owned())
+}
+
+/// What is staged, as a tree that files can be put back to.
+pub fn index_tree(dir: &Path) -> Result<String> {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.index_tree", (dir,));
+    }
+    staged_tree(&need_root(dir)?)
+}
+
+/// What is staged, or what is not. `tree` is that of the files or of the index.
+pub fn look_staging(dir: &Path, staged: bool, max: usize, spaces: bool) -> Result<Look> {
+    if let Some(host) = host::of(dir) {
+        let look: Look = host.call("git.look_staging", (dir, staged, max, spaces))?;
+        return Ok(Look {
+            root: host.join(look.root),
+            ..look
+        });
+    }
+    let root = need_root(dir)?;
+    let tree = staged_tree(&root)?;
+    let (index, base) = match staged {
+        true => (Index::of(&root, &tree)?, None),
+        false => (everything(&root)?, Some(tree.as_str())),
+    };
+    seen(&index, base, max, spaces)
+}
+
+/// Files with something staged, and whether that is all that changed in them.
+pub fn staged(dir: &Path) -> Result<Vec<(String, bool)>> {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.staged", (dir,));
+    }
+    let root = need_root(dir)?;
+    let names = |args: &[&str]| -> Result<BTreeSet<String>> {
+        let args = [&["diff", "--name-only", "--no-renames", "-z"], args].concat();
+        let names = git(&root, &args)?;
+        let names = names.split('\0').filter(|n| !n.is_empty());
+        Ok(names.map(String::from).collect())
+    };
+    let base = head(&root).unwrap_or_else(|| EMPTY_TREE.into());
+    let staged = names(&["--cached", &base])?;
+    let more = match staged.is_empty() {
+        true => BTreeSet::new(),
+        false => names(&[])?,
+    };
+    let whole = |path: String| {
+        let whole = !more.contains(&path);
+        (path, whole)
+    };
+    Ok(staged.into_iter().map(whole).collect())
+}
+
+/// Puts files into the index as they are now, or takes their changes out of it.
+pub fn stage(dir: &Path, paths: &[String], on: bool) -> Result<()> {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.stage", (dir, paths, on));
+    }
+    let root = need_root(dir)?;
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let run = |args: &[&str], paths: &[&str]| {
+        let from = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+        let args = [&["--literal-pathspecs"], args, &from].concat();
+        let list = paths.join("\0");
+        output(&args, git_with(&root, &args, &[], list.as_bytes())?).map(drop)
+    };
+    let all: Vec<&str> = paths.iter().map(String::as_str).collect();
+    match (on, head(&root)) {
+        (true, _) => {
+            // Git refuses the whole list for a path that is nowhere.
+            let known = git(&root, &["ls-files", "-z"])?;
+            let known: BTreeSet<&str> = known.split('\0').collect();
+            let there = |path: &&str| {
+                known.contains(path) || std::fs::symlink_metadata(root.join(path)).is_ok()
+            };
+            let there: Vec<&str> = all.into_iter().filter(there).collect();
+            match there.is_empty() {
+                true => Ok(()),
+                false => run(&["add", "-A"], &there),
+            }
+        }
+        (false, Some(_)) => run(&["reset", "-q"], &all),
+        (false, None) => run(&["rm", "--cached", "-r", "-q", "--ignore-unmatch"], &all),
+    }
+}
+
+/// Puts one part of a change into the index, or takes it out.
+pub fn stage_part(dir: &Path, part: &Part, on: bool) -> Result<()> {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.stage_part", (dir, part, on));
+    }
+    let root = need_root(dir)?;
+    let patch = match (on, &part.take) {
+        (false, _) => &part.undo,
+        (true, Some(take)) => take,
+        (true, None) => bail!("A renamed file can only be staged as a whole"),
+    };
+    with_patch(patch, |file| {
+        let mut args = vec!["apply", "--cached", "--whitespace=nowarn"];
+        if !on {
+            args.push("-R");
+        }
+        args.push(file);
+        git(&root, &args).map(drop).map_err(|error| {
+            match patch.contains(char::REPLACEMENT_CHARACTER) {
+                true => anyhow::anyhow!("This file is not UTF-8, so it can only be staged as a whole"),
+                false => error.context("The file has changed since. Read the changes again"),
+            }
+        })
+    })
+}
+
+/// Commits what is staged and nothing else.
+pub fn commit_staged(dir: &Path, message: &str) -> Result<String> {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.commit_staged", (dir, message));
+    }
+    let root = need_root(dir)?;
+    staged_tree(&root)?;
+    if staged(&root)?.is_empty() {
+        bail!("Nothing is staged");
+    }
+    git(&root, &["commit", "-m", message])?;
+    git(&root, &["rev-parse", "--short", "HEAD"])
+}
+
 fn diff(index: &Index, base: Option<&str>, context: &str) -> Result<String> {
+    diff_as(index, base, &[context])
+}
+
+fn diff_as(index: &Index, base: Option<&str>, how: &[&str]) -> Result<String> {
     let base = match base {
         Some(base) => base.to_owned(),
         None => head(&index.root).unwrap_or_else(|| EMPTY_TREE.into()),
@@ -451,7 +632,9 @@ fn diff(index: &Index, base: Option<&str>, context: &str) -> Result<String> {
         &PLAIN[..],
         &["diff", "--cached"],
         &AS_PATCH,
-        &["-M", context, &base],
+        &["-M"],
+        how,
+        &[&base],
     ]
     .concat();
     let text = index.git(&args)?;
@@ -490,6 +673,24 @@ impl Index {
             root: root.into(),
             file: std::env::temp_dir().join(name),
         }
+    }
+
+    fn copy(root: &Path) -> Result<Self> {
+        let index = Self::new(root);
+        if let Ok(real) = git(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        ) {
+            // With its time, or git takes a file for unchanged that was written in the same second.
+            let time = std::fs::metadata(&real).and_then(|m| m.modified());
+            if std::fs::copy(real, &index.file).is_ok()
+                && let Ok(time) = time
+            {
+                let copy = std::fs::File::options().write(true).open(&index.file)?;
+                copy.set_modified(time)?;
+            }
+        }
+        Ok(index)
     }
 
     /// The files of a tree.
@@ -534,21 +735,8 @@ const MAX_FILE: u64 = 100_000_000;
 
 /// An index with all files as they are now, without the ignored ones.
 fn everything(root: &Path) -> Result<Index> {
-    let index = Index::new(root);
     // Starting from the real index keeps `git add` from re-hashing unchanged files.
-    if let Ok(real) = git(
-        root,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    ) {
-        // With its time, or git takes a file for unchanged that was written in the same second.
-        let time = std::fs::metadata(&real).and_then(|m| m.modified());
-        if std::fs::copy(real, &index.file).is_ok()
-            && let Ok(time) = time
-        {
-            let copy = std::fs::File::options().write(true).open(&index.file)?;
-            copy.set_modified(time)?;
-        }
-    }
+    let index = Index::copy(root)?;
     let new = ["ls-files", "-o", "--exclude-standard", "-z"];
     let size = |path: &&str| std::fs::symlink_metadata(root.join(path)).map_or(0, |m| m.len());
     let untracked = index.git(&new)?;
@@ -1002,6 +1190,11 @@ fn with_tree(
 }
 
 fn with_patch<T>(text: &str, run: impl FnOnce(&str) -> Result<T>) -> Result<T> {
+    // Bytes that are no UTF-8 were replaced when the diff was read, and would be in the file then.
+    ensure!(
+        !text.contains('\u{FFFD}'),
+        "this part has characters that are not UTF-8, so only the whole file can be taken"
+    );
     let file = std::env::temp_dir().join(format!("debil-patch-{}", uuid::Uuid::new_v4()));
     std::fs::write(&file, text)?;
     let result = run(&file.to_string_lossy());
@@ -1167,6 +1360,158 @@ pub fn bring(from: &Path, base: &str, into: &Path) -> Result<usize> {
     });
     let _ = std::fs::remove_file(&file);
     result.map(|_| count)
+}
+
+/// A copy of a folder as it is now, for an agent that works next to others.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Fork {
+    /// The whole checkout, and the place in it that stands for the folder.
+    pub root: PathBuf,
+    pub dir: PathBuf,
+    /// The commit it began with. It holds what was not committed then, too.
+    pub base: String,
+}
+
+/// What came of bringing a copy back.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Joined {
+    pub files: Vec<String>,
+    /// Those where both sides changed the same lines. Both versions are marked in them.
+    pub conflicts: Vec<String>,
+    pub problems: Vec<String>,
+}
+
+/// A commit that no branch knows of.
+fn loose_commit(root: &Path, tree: &str, parent: Option<&str>, about: &str) -> Result<String> {
+    let mut args = vec!["-c", "user.name=debil", "-c", "user.email=debil@localhost"];
+    args.extend(["commit-tree", "--no-gpg-sign", "-m", about, tree]);
+    args.extend(parent.into_iter().flat_map(|parent| ["-p", parent]));
+    Ok(git(root, &args)?.trim().to_owned())
+}
+
+/// Copies the project as it is now, with what is not committed but without what git ignores.
+pub fn fork(dir: &Path, place: &Path) -> Result<Fork> {
+    let root = need_root(dir)?;
+    let tree = everything(&root)?.git(&["write-tree"])?;
+    let base = loose_commit(&root, tree.trim(), head(&root).as_deref(), "Before a subagent began")?;
+    if let Some(parent) = place.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let path = place.to_string_lossy();
+    git(&root, &["worktree", "add", "--detach", &path, &base])?;
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let (dir, root) = (real(dir), real(&root));
+    Ok(Fork {
+        root: place.to_owned(),
+        dir: place.join(dir.strip_prefix(root).unwrap_or(Path::new(""))),
+        base,
+    })
+}
+
+/// Whether anything was changed in a copy.
+pub fn is_changed(fork: &Fork) -> Result<bool> {
+    let tree = everything(&fork.root)?.git(&["write-tree"])?;
+    let base = git(&fork.root, &["rev-parse", &format!("{}^{{tree}}", fork.base)])?;
+    Ok(tree.trim() != base.trim())
+}
+
+/// Brings what was changed in a copy into the folder, together with what was changed there
+/// meanwhile. Nothing is committed.
+pub fn join(fork: &Fork, into: &Path) -> Result<Joined> {
+    let root = need_root(into)?;
+    if !is_changed(fork)? {
+        return Ok(Joined::default());
+    }
+    let theirs = everything(&fork.root)?.git(&["write-tree"])?;
+    let now = everything(&root)?;
+    let before = now.git(&["write-tree"])?.trim().to_owned();
+    let ours = loose_commit(&root, &before, Some(&fork.base), "The folder")?;
+    let theirs = loose_commit(&root, theirs.trim(), Some(&fork.base), "The subagent")?;
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        &ours,
+        &theirs,
+    ];
+    let merged = git_with(&root, &args, &[], b"")?;
+    // One means that there are conflicts.
+    let text = match merged.status.code() {
+        Some(1) => merged.stdout,
+        _ => output(&args, merged)?,
+    };
+    let text = String::from_utf8_lossy(&text).into_owned();
+    let mut names = text.split('\0').filter(|name| !name.is_empty());
+    let tree = names.next().context("git did not merge the changes")?;
+    let conflicts: BTreeSet<String> = names.map(String::from).collect();
+    let args = ["diff-tree", "-r", "--no-renames", "--name-only", "-z", &before, tree];
+    let files = git(&root, &args)?;
+    let files = files.split('\0').filter(|name| !name.is_empty());
+    let files: Vec<String> = files.map(String::from).collect();
+    let put = put(&now, tree, |path| files.iter().any(|file| file == path))?;
+    // Pictures and deleted files have no place for marks.
+    let marked = |path: &String| {
+        let blob = git_with(&root, &["cat-file", "blob", &format!("{tree}:{path}")], &[], b"");
+        blob.is_ok_and(|blob| blob.stdout.windows(8).any(|part| part == b"<<<<<<< "))
+    };
+    let (conflicts, lost): (Vec<_>, Vec<_>) = conflicts.into_iter().partition(marked);
+    let mut problems = put.problems;
+    problems.extend(lost.iter().map(|path| {
+        format!("{path} was changed on both sides and cannot be merged, so only one version is in the folder")
+    }));
+    Ok(Joined {
+        files,
+        conflicts,
+        problems,
+    })
+}
+
+/// Removes a copy, whatever is in it.
+pub fn drop_fork(dir: &Path, fork: &Fork) -> Result<()> {
+    let path = fork.root.to_string_lossy();
+    git(dir, &["worktree", "remove", "--force", &path]).map(drop)
+}
+
+/// Whether a branch has this commit.
+pub fn contains(dir: &Path, branch: &str, commit: &str) -> bool {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.contains", (dir, branch, commit)).unwrap_or(false);
+    }
+    let branch = format!("refs/heads/{branch}");
+    git(dir, &["merge-base", "--is-ancestor", "--end-of-options", commit, &branch]).is_ok()
+}
+
+/// Whether the branch was made here for a pull request of somebody else's copy.
+pub fn is_fetched(dir: &Path, branch: &str) -> bool {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.is_fetched", (dir, branch)).unwrap_or(false);
+    }
+    git(dir, &["config", "--get", &format!("branch.{branch}.debil-fetched")]).is_ok()
+}
+
+/// Puts what is in a copy on a branch before the copy goes away. `None` if there is nothing.
+/// Fails if a branch cannot hold all of it.
+pub fn rescue(copy: &Path, base: Option<&str>) -> Result<Option<String>> {
+    need_root(copy)?;
+    let all = everything(copy)?;
+    let listed = all.git(&["ls-files", "-s"])?;
+    let missing = |line: &str| line.contains(LARGE) || line.contains(UNREADABLE);
+    if listed.lines().any(missing) {
+        bail!("some files are too large for git or cannot be read");
+    }
+    let tree = all.git(&["write-tree"])?;
+    let head = git(copy, &["rev-parse", "HEAD"])?;
+    let base = format!("{}^{{tree}}", base.unwrap_or(head.trim()));
+    if tree.trim() == git(copy, &["rev-parse", &base])?.trim() {
+        return Ok(None);
+    }
+    let commit = loose_commit(copy, tree.trim(), Some(head.trim()), "Unfinished work of a subagent")?;
+    let name = format!("debil/saved-{}", &commit[..10]);
+    git(copy, &["branch", "--force", &name, &commit])?;
+    Ok(Some(name))
 }
 
 /// Where the work of a removed worktree is.
@@ -1367,18 +1712,77 @@ pub fn remotes(dir: &Path) -> Vec<String> {
     list
 }
 
+/// Where a remote is, as it is written in the settings of the repository or of the person.
+pub fn remote_url(dir: &Path, remote: &str) -> Option<String> {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.remote_url", (dir, remote)).ok()?;
+    }
+    git(dir, &["remote", "get-url", "--", remote]).ok()
+}
+
+/// Other people choose the names of their branches, and git would take `-f` for an option.
+fn no_option(names: &[&str]) -> Result<()> {
+    match names.iter().find(|name| name.starts_with('-')) {
+        Some(name) => bail!("“{name}” begins with a dash, so git would not take it for a name"),
+        None => Ok(()),
+    }
+}
+
+/// Switches to a branch of a remote. `from` is where its commits are, and `branch` how it is
+/// called here.
+pub fn switch_to_fetched(dir: &Path, remote: &str, from: &str, branch: &str) -> Result<()> {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.switch_to_fetched", (dir, remote, from, branch));
+    }
+    no_option(&[remote, from, branch])?;
+    let here = git(dir, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]);
+    if from == format!("refs/heads/{branch}") {
+        let known = format!("refs/remotes/{remote}/{branch}");
+        git(dir, &["fetch", remote, &format!("+{from}:{known}")])?;
+        if here.is_err() {
+            let from = format!("{remote}/{branch}");
+            return git(dir, &["switch", "-c", branch, "--track", &from]).map(drop);
+        }
+        git(dir, &["switch", branch])?;
+        return git(dir, &["merge", "--ff-only", &known]).map(drop);
+    }
+    // The branch of somebody else's copy of the repository.
+    git(dir, &["fetch", remote, from])?;
+    match here {
+        Err(_) => {
+            git(dir, &["switch", "-c", branch, "FETCH_HEAD"])?;
+            git(dir, &["config", &format!("branch.{branch}.debil-fetched"), "true"]).map(drop)
+        }
+        Ok(_) => {
+            let new = git(dir, &["rev-parse", "FETCH_HEAD"])?;
+            git(dir, &["switch", branch])?;
+            git(dir, &["merge", "--ff-only", &new]).map(drop)
+        }
+    }
+}
+
 /// The main branch of a remote, as far as git knows it.
 pub fn remote_head(dir: &Path, remote: &str) -> Option<String> {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.remote_head", (dir, remote)).ok()?;
+    }
     let name = format!("refs/remotes/{remote}/HEAD");
     let full = git(dir, &["symbolic-ref", "--short", "-q", &name]).ok()?;
     Some(full.strip_prefix(&format!("{remote}/"))?.to_owned())
 }
 
 pub fn new_branch(dir: &Path, name: &str) -> Result<()> {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.new_branch", (dir, name));
+    }
     git(dir, &["switch", "-c", name, "--"]).map(drop)
 }
 
 pub fn push(dir: &Path, remote: &str, branch: &str) -> Result<()> {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.push", (dir, remote, branch));
+    }
+    no_option(&[remote])?;
     let to = format!("refs/heads/{branch}");
     git(dir, &["push", "-u", remote, &format!("{to}:{to}")]).map(drop)
 }
@@ -1395,6 +1799,9 @@ pub fn push_on(dir: &Path) -> Result<()> {
 
 /// How many commits are here that another one does not have. Nothing if git does not know it.
 pub fn since(dir: &Path, commit: &str) -> Option<usize> {
+    if let Some(host) = host::of(dir) {
+        return host.call("git.since", (dir, commit)).ok()?;
+    }
     let count = git(dir, &["rev-list", "--count", &format!("{commit}..HEAD")]);
     count.ok()?.parse().ok()
 }
@@ -1465,6 +1872,63 @@ pub(crate) mod tests {
         let (files, back) = touched(p, &clean);
         assert_eq!(names(files), [("new.txt".to_owned(), 3)]);
         assert!(touched(p, &back).0.is_empty());
+    }
+
+    #[test]
+    fn files_parts_and_lines_are_staged_and_committed_alone() {
+        let dir = repo();
+        let p = dir.path();
+        let write = |name: &str, text: &str| std::fs::write(p.join(name), text).unwrap();
+        let index = |name: &str| git(p, &["show", &format!(":{name}")]).unwrap();
+        // Also before the first commit.
+        write("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+        write("gone.txt", "x\n");
+        stage(p, &["a.txt".into(), "nowhere".into()], true).unwrap();
+        assert_eq!(staged(p).unwrap(), [("a.txt".to_owned(), true)]);
+        stage(p, &["a.txt".into()], false).unwrap();
+        assert_eq!(staged(p).unwrap(), []);
+        assert!(commit_staged(p, "nothing").is_err());
+        commit_all(p, "first").unwrap();
+
+        write("a.txt", "one\n2\n3\n4\n5\n6\n7\neight\nnew\n9\n");
+        write("new.txt", "a\nb\nc\n");
+        std::fs::remove_file(p.join("gone.txt")).unwrap();
+        let text = |on: bool, name: &str| {
+            let text = look_staging(p, on, 1 << 20, true).unwrap().text;
+            let files = crate::diff::split_files(&text).into_iter();
+            files.filter(|(n, _)| n == name).map(|(_, t)| t).collect::<String>()
+        };
+        // A part: only the second change.
+        let parts = crate::diff::parts(&text(false, "a.txt"));
+        stage_part(p, &parts[1], true).unwrap();
+        assert_eq!(index("a.txt"), "1\n2\n3\n4\n5\n6\n7\neight\nnew\n9");
+        assert_eq!(staged(p).unwrap(), [("a.txt".to_owned(), false)]);
+        assert_eq!(crate::diff::stats(&text(false, "a.txt")), (1, 1));
+        // A line of it goes back out.
+        let one = crate::diff::pick(&text(true, "a.txt"), |gone, line| !gone && line == 9);
+        stage_part(p, &one.unwrap(), false).unwrap();
+        assert_eq!(index("a.txt"), "1\n2\n3\n4\n5\n6\n7\neight\n9");
+        // Lines of a file that is new.
+        let lines = |line: usize| line != 2;
+        let some = crate::diff::pick(&text(false, "new.txt"), |_, line| lines(line)).unwrap();
+        stage_part(p, &some, true).unwrap();
+        assert_eq!(index("new.txt"), "a\nc");
+        let c = crate::diff::pick(&text(true, "new.txt"), |_, line| line == 2).unwrap();
+        stage_part(p, &c, false).unwrap();
+        assert_eq!(index("new.txt"), "a");
+        assert_eq!(crate::diff::pick(&text(false, "gone.txt"), |_, _| true), None);
+        stage(p, &["gone.txt".into()], true).unwrap();
+        // The same again does not fit any more.
+        assert!(stage_part(p, &some, true).is_err());
+
+        commit_staged(p, "some").unwrap();
+        assert_eq!(staged(p).unwrap(), []);
+        let head = |name: &str| git(p, &["show", &format!("HEAD:{name}")]);
+        assert_eq!(head("new.txt").unwrap(), "a");
+        assert!(head("gone.txt").is_err());
+        // The files were not touched.
+        assert_eq!(std::fs::read_to_string(p.join("new.txt")).unwrap(), "a\nb\nc\n");
+        assert_eq!(crate::diff::stats(&text(false, "a.txt")), (2, 1));
     }
 
     #[test]
@@ -1868,7 +2332,7 @@ pub(crate) mod tests {
         write(p, "gen", "made\n");
         git(p, &["add", "-f", "gen"]).unwrap();
         write(p, "a.txt", "two\n");
-        let shown = look(p, None, 1_000_000).unwrap();
+        let shown = look(p, None, 1_000_000, true).unwrap();
         assert!(shown.text.contains("+two") && shown.text.contains("+made"));
         write(p, "a.txt", "three\n");
         let paths = ["a.txt".to_owned(), "gen".to_owned()];
@@ -1879,6 +2343,25 @@ pub(crate) mod tests {
             left.contains("-two\n+three") && !left.contains("gen"),
             "{left}"
         );
+    }
+
+    #[test]
+    fn a_conflict_without_marks_is_a_problem() {
+        let dir = repo();
+        let p = dir.path();
+        std::fs::write(p.join("text"), "1\n").unwrap();
+        std::fs::write(p.join("picture"), b"\0\x01").unwrap();
+        commit_all(p, "first").unwrap();
+        let place = tempfile::tempdir().unwrap();
+        let fork = fork(p, &place.path().join("copy")).unwrap();
+        for (dir, n) in [(p, 2), (fork.dir.as_path(), 3)] {
+            std::fs::write(dir.join("text"), format!("{n}\n")).unwrap();
+            std::fs::write(dir.join("picture"), [0, n]).unwrap();
+        }
+        let joined = join(&fork, p).unwrap();
+        assert_eq!(joined.conflicts, ["text"]);
+        assert!(joined.problems.len() == 1 && joined.problems[0].starts_with("picture "), "{:?}", joined.problems);
+        assert_eq!(std::fs::read(p.join("picture")).unwrap(), [0, 2]);
     }
 
     #[test]
@@ -1984,7 +2467,7 @@ pub(crate) mod tests {
             "0\n1\n3\n4\n5\n6\n7\neight",
             "0\n1\n3\nfour\n4b\n5\n6\n7\n8",
         ];
-        let full = look(p, None, usize::MAX).unwrap();
+        let full = look(p, None, usize::MAX, true).unwrap();
         for text in [changes(p, None).unwrap(), full.text.clone()] {
             let files = split_files(&text);
             let of = |n: usize| parts(&files[n].1);
@@ -2083,5 +2566,21 @@ pub(crate) mod tests {
         remove_worktree(p, &tree.path).unwrap();
         assert!(git(p, &["show", "debil/y:later.txt"]).is_ok());
         assert!(!tree.path.exists());
+    }
+
+    #[test]
+    fn generated_files_and_white_space_are_told_apart() {
+        let dir = repo();
+        let p = dir.path();
+        std::fs::write(p.join(".gitattributes"), "*.pb.rs linguist-generated=true\n").unwrap();
+        std::fs::write(p.join("a.rs"), "fn a() {\n1\n}\n").unwrap();
+        commit_all(p, "first").unwrap();
+        std::fs::write(p.join("a.rs"), "fn a() {\n    1\n}\n").unwrap();
+        std::fs::write(p.join("b c.pb.rs"), "x\n").unwrap();
+        let all = look(p, None, usize::MAX, true).unwrap();
+        assert_eq!(all.generated, ["b c.pb.rs"]);
+        assert!(all.text.contains("+    1"));
+        let less = look(p, None, usize::MAX, false).unwrap();
+        assert!(!less.text.contains("a.rs") && less.text.contains("+x"), "{}", less.text);
     }
 }

@@ -6,7 +6,7 @@ use crate::editor::EditorView;
 use crate::model::Model;
 use crate::overview::Overview;
 use crate::progress::Progress;
-use crate::pull_view::PullView;
+use crate::pull_view::{PullEvent, PullView};
 use crate::session_view::{SessionView, ask};
 use crate::shell::Shell;
 use crate::terminal::{self, Terminal, ToChat};
@@ -227,10 +227,22 @@ impl Pane {
                 changes.update(cx, |changes, cx| changes.refresh(cx));
             }
             Kind::Pull => {
-                let view = self
-                    .pull
-                    .get_or_insert_with(|| cx.new(|cx| PullView::new(id, model, window, cx)));
-                view.update(cx, |view, cx| view.look(window, cx));
+                if self.pull.is_none() {
+                    let view = cx.new(|cx| PullView::new(id, model, session, window, cx));
+                    cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+                        PullEvent::ShowChanges => {
+                            this.open(Kind::Changes, window, cx);
+                            if let Some(changes) = &this.changes {
+                                changes.update(cx, |changes, cx| changes.show_pull(window, cx));
+                            }
+                        }
+                    })
+                    .detach();
+                    self.pull = Some(view);
+                }
+                if let Some(view) = &self.pull {
+                    view.update(cx, |view, cx| view.look(window, cx));
+                }
             }
             Kind::Progress => {
                 self.progress
@@ -253,8 +265,17 @@ impl Pane {
     }
 
     fn browser(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<BrowserView> {
+        if let Some(browser) = &self.browser {
+            return browser.clone();
+        }
         let (id, model, session) = (self.id.clone(), self.model.clone(), self.session.clone());
-        let new = || cx.new(|cx| BrowserView::new(id, model, session, window, cx));
+        let folder = model.read(cx).session(&id).map(|s| s.meta.cwd.clone());
+        let new = || {
+            let to_chat = Rc::new(move |prompt, window: &mut Window, cx: &mut App| {
+                let _ = session.update(cx, |view, cx| view.insert(prompt, window, cx));
+            });
+            cx.new(|cx| BrowserView::new(id, model, folder.as_deref(), to_chat, window, cx))
+        };
         self.browser.get_or_insert_with(new).clone()
     }
 

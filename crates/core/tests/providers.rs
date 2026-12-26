@@ -11,6 +11,7 @@ use debil_core::sandbox;
 use debil_core::store::{Team, Tuning};
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -213,6 +214,34 @@ fn main() {
             openai_adapts_to_what_a_model_takes,
         ),
         (
+            "openai_subagents_work_at_the_same_time",
+            openai_subagents_work_at_the_same_time,
+        ),
+        (
+            "openai_subagents_that_clash_are_settled",
+            openai_subagents_that_clash_are_settled,
+        ),
+        (
+            "openai_subagents_take_turns_without_git",
+            openai_subagents_take_turns_without_git,
+        ),
+        (
+            "openai_a_subagent_reports_from_the_background",
+            openai_a_subagent_reports_from_the_background,
+        ),
+        (
+            "openai_questions_of_two_subagents_are_answered_in_any_order",
+            openai_questions_of_two_subagents_are_answered_in_any_order,
+        ),
+        (
+            "openai_subagents_below_a_subagent",
+            openai_subagents_below_a_subagent,
+        ),
+        (
+            "openai_a_stop_reaches_all_subagents",
+            openai_a_stop_reaches_all_subagents,
+        ),
+        (
             "openai_one_subagent_is_stopped",
             openai_one_subagent_is_stopped,
         ),
@@ -292,6 +321,7 @@ fn start(agent: Agent, change: impl FnOnce(&mut SessionSpec)) -> Run {
         tuning: Default::default(),
         memory_file: dir.path().join("memory.md"),
         browser: None,
+        debugger: None,
         computer: None,
         logins: debil_core::oauth::Logins::new().0,
         bridge: None,
@@ -2157,10 +2187,387 @@ fn openai_one_subagent_is_stopped() {
     assert_eq!(run.end(), TurnEnd::Completed);
     assert!(run.text().ends_with("Went on"));
     let all: Vec<Value> = bodies.try_iter().collect();
-    assert_eq!(ends(&all[5]).1, "One, two.", "a report in two parts");
+    let told = ends(&all[5]).1;
+    assert!(told.ends_with("\n\nOne, two."), "a report in two parts: {told}");
     assert!(!all[1]["tools"].to_string().contains("update_plan"));
     assert!(ends(&all[2]).1.contains("The user stopped this subagent"));
     assert!(run.seen.contains(&Event::Tasks { tasks: vec![] }));
+}
+
+/// One answer after the other for each conversation, known by its first message. All at the
+/// same time. The first answers wait until so many conversations have begun.
+fn crowd(
+    together: usize,
+    scripts: &[(&str, Vec<String>)],
+) -> (Agent, std::sync::mpsc::Receiver<(String, Value)>) {
+    use std::sync::{Condvar, Mutex};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let scripts = scripts.iter().map(|(name, answers)| {
+        let mut answers = answers.clone();
+        answers.reverse();
+        (name.to_string(), answers)
+    });
+    let scripts: std::collections::HashMap<_, _> = scripts.collect();
+    let scripts = Arc::new(Mutex::new(scripts));
+    let begun = Arc::new((Mutex::new(0), Condvar::new()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (scripts, begun, tx) = (scripts.clone(), begun.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let name = body["messages"][1]["content"].as_str().unwrap().to_owned();
+                let first = body["messages"].as_array().unwrap().len() == 2;
+                let answer = scripts.lock().unwrap().get_mut(&name).and_then(Vec::pop);
+                let _ = tx.send((name.clone(), body));
+                if first && name != "go" {
+                    let (count, all) = &*begun;
+                    let mut count = count.lock().unwrap();
+                    *count += 1;
+                    all.notify_all();
+                    let limit = Duration::from_secs(10);
+                    let wait = all.wait_timeout_while(count, limit, |count| *count < together);
+                    assert!(!wait.unwrap().1.timed_out(), "they do not work together");
+                }
+                let answer = answer.unwrap_or_else(|| {
+                    failure("400 Bad Request", json!({ "error": format!("nothing for {name}") }))
+                });
+                let _ = stream.write_all(answer.as_bytes());
+            });
+        }
+    });
+    let agent = Agent {
+        name: "Mock".into(),
+        backend: Backend::OpenAi,
+        base_url: format!("http://{address}/v1"),
+        ..Agent::default()
+    };
+    (agent, rx)
+}
+
+fn calls(list: &[(&str, Value)]) -> String {
+    let calls = list.iter().enumerate().map(|(n, (name, arguments))| {
+        json!({ "index": n, "id": format!("call{n}"), "function": { "name": name, "arguments": arguments.to_string() } })
+    });
+    sse(&[
+        json!({ "choices": [{ "delta": { "tool_calls": calls.collect::<Vec<_>>() } }] }),
+        json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
+    ])
+}
+
+fn hire(profile: &str, task: &str) -> (&'static str, Value) {
+    let args = json!({ "profile": profile, "title": task.to_uppercase(), "task": task });
+    ("run_subagent", args)
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let mut command = std::process::Command::new("git");
+    let output = command.current_dir(dir).args(args).output().unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// A repository with one committed file, and one that is not committed yet.
+fn make_repo(run: &Run) -> std::path::PathBuf {
+    let work = run.dir.path().join("work");
+    git(&work, &["init", "-q", "-b", "main"]);
+    std::fs::write(work.join("lines.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
+    git(&work, &["add", "."]);
+    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    git(&work, &[&who[..], &["commit", "-qm", "first"]].concat());
+    std::fs::write(work.join("new.txt"), "not committed\n").unwrap();
+    work
+}
+
+/// The last thing a conversation was told.
+fn heard(all: &[(String, Value)], name: &str) -> String {
+    let body = all.iter().rev().find(|(n, _)| n == name).unwrap();
+    ends(&body.1).1
+}
+
+fn openai_subagents_work_at_the_same_time() {
+    let edit = |path: &str, old: &str, new: &str| {
+        let args = json!({ "path": path, "old_string": old, "new_string": new });
+        ("edit_file", args)
+    };
+    let (agent, bodies) = crowd(
+        3,
+        &[
+            (
+                "go",
+                vec![
+                    calls(&[
+                        hire("general", "top"),
+                        hire("general", "bottom"),
+                        hire("explore", "look"),
+                    ]),
+                    say("All three are done"),
+                ],
+            ),
+            (
+                "top",
+                vec![calls(&[edit("lines.txt", "1\n2\n", "one\n2\n")]), say("top it is")],
+            ),
+            (
+                "bottom",
+                vec![
+                    calls(&[edit("lines.txt", "8\n9\n", "8\nnine\n")]),
+                    calls(&[("read_file", json!({ "path": "new.txt" }))]),
+                    say("bottom it is"),
+                ],
+            ),
+            ("look", vec![say("seen")]),
+        ],
+    );
+    let mut run = start(agent, |_| {});
+    let work = make_repo(&run);
+    run.prompt("go");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    let text = std::fs::read_to_string(work.join("lines.txt")).unwrap();
+    assert_eq!(text, "one\n2\n3\n4\n5\n6\n7\n8\nnine\n");
+    assert_eq!(git(&work, &["worktree", "list"]).lines().count(), 1);
+    assert_eq!(git(&work, &["log", "--oneline", "--all"]).lines().count(), 1);
+    let all: Vec<_> = bodies.try_iter().collect();
+    assert!(heard(&all, "bottom").contains("not committed"), "its copy has it");
+    let last = &all.iter().rfind(|(name, _)| name == "go").unwrap().1;
+    let told = last["messages"].to_string();
+    for word in ["top it is", "bottom it is", "seen", "agent-3", "in your folder now: lines.txt"] {
+        assert!(told.contains(word), "{word}: {told}");
+    }
+    let most = run.seen.iter().filter_map(|event| match event {
+        Event::Tasks { tasks } => Some(tasks.len()),
+        _ => None,
+    });
+    assert_eq!(most.max(), Some(3));
+}
+
+fn openai_subagents_that_clash_are_settled() {
+    let write = |text: &str| {
+        let args = json!({ "path": "lines.txt", "content": text });
+        ("write_file", args)
+    };
+    let (agent, bodies) = crowd(
+        2,
+        &[
+            (
+                "go",
+                vec![calls(&[hire("general", "red"), hire("general", "blue")]), say("Hm")],
+            ),
+            ("red", vec![calls(&[write("red\n")]), say("red it is")]),
+            ("blue", vec![calls(&[write("blue\n")]), say("blue it is")]),
+        ],
+    );
+    let mut run = start(agent, |_| {});
+    let work = make_repo(&run);
+    run.prompt("go");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    let text = std::fs::read_to_string(work.join("lines.txt")).unwrap();
+    assert!(
+        text.contains("<<<<<<<") && text.contains("red\n") && text.contains("blue\n"),
+        "{text}"
+    );
+    let all: Vec<_> = bodies.try_iter().collect();
+    let last = &all.iter().rfind(|(name, _)| name == "go").unwrap().1;
+    assert!(last["messages"].to_string().contains("conflict markers in lines.txt"));
+    let told = |event: &Event| matches!(event, Event::Item(item) if matches!(&item.body,
+        Body::Notice { text, .. } if text.contains("changed the same lines") && text.contains("lines.txt")));
+    assert!(run.seen.iter().any(told));
+}
+
+fn openai_subagents_take_turns_without_git() {
+    let write = |text: &str| {
+        let args = json!({ "path": "same.txt", "content": text });
+        ("write_file", args)
+    };
+    let (agent, bodies) = crowd(
+        1,
+        &[
+            (
+                "go",
+                vec![calls(&[hire("general", "red"), hire("general", "blue")]), say("Fine")],
+            ),
+            ("red", vec![calls(&[write("red\n")]), say("red it is")]),
+            (
+                "blue",
+                vec![
+                    calls(&[("read_file", json!({ "path": "same.txt" }))]),
+                    say("I saw it"),
+                ],
+            ),
+        ],
+    );
+    let mut run = start(agent, |_| {});
+    run.prompt("go");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    let all: Vec<_> = bodies.try_iter().collect();
+    assert!(heard(&all, "blue").contains("red"), "it came after the other one");
+}
+
+fn openai_a_subagent_reports_from_the_background() {
+    let mut behind = hire("general", "check");
+    behind.1["background"] = true.into();
+    let again = json!({ "profile": "general", "title": "", "task": "once more", "resume": "agent-1" });
+    let (agent, bodies) = crowd(
+        1,
+        &[
+            (
+                "go",
+                vec![
+                    calls(&[behind]),
+                    say("I wait"),
+                    say("It says fine"),
+                    calls(&[("run_subagent", again), ("read_subagent", json!({ "name": "agent-7" }))]),
+                    say("Twice fine"),
+                ],
+            ),
+            (
+                "check",
+                vec![
+                    calls(&[("bash", json!({ "command": "echo from >made.txt; cat made.txt" }))]),
+                    say("fine"),
+                    say("still fine"),
+                ],
+            ),
+        ],
+    );
+    let mut run = start(agent, |_| {});
+    let work = make_repo(&run);
+    run.prompt("go");
+    // The question may come before or after the end of the turn.
+    let (mut request, mut ended) = (None, false);
+    while request.is_none() || !ended {
+        match run.next() {
+            Event::Request(asked) => request = Some(asked),
+            Event::TurnEnded { end } => {
+                assert_eq!(end, TurnEnd::Completed);
+                ended = true;
+            }
+            _ => {}
+        }
+    }
+    let request = request.unwrap();
+    assert!(request.reason.contains("general (“CHECK”)"), "{request:?}");
+    assert!(!work.join("made.txt").exists());
+    run.allow(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed, "it goes on by itself");
+    assert!(run.text().ends_with("It says fine"));
+    assert_eq!(std::fs::read_to_string(work.join("made.txt")).unwrap(), "from\n");
+    let all: Vec<_> = bodies.try_iter().collect();
+    let report = heard(&all, "go");
+    assert!(report.starts_with("[Report of a subagent] agent-1 (CHECK (general)) has finished"));
+    run.prompt("again");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    let all: Vec<_> = bodies.try_iter().collect();
+    let (_, old) = all.iter().find(|(name, _)| name == "check").unwrap();
+    assert!(old["messages"].to_string().contains("from\\n"), "it knows what it did");
+    assert!(heard(&all, "check").contains("once more"));
+    assert!(heard(&all, "go").contains("there is no subagent agent-7"));
+}
+
+fn openai_questions_of_two_subagents_are_answered_in_any_order() {
+    let ask = |command: &str| calls(&[("bash", json!({ "command": command }))]);
+    let (agent, bodies) = crowd(
+        2,
+        &[
+            (
+                "go",
+                vec![calls(&[hire("general", "one"), hire("general", "two")]), say("Done")],
+            ),
+            ("one", vec![ask("touch 1"), say("one is done")]),
+            ("two", vec![ask("touch 2"), say("two is done")]),
+        ],
+    );
+    let mut run = start(agent, |_| {});
+    let work = make_repo(&run);
+    run.prompt("go");
+    let (first, second) = (run.request(), run.request());
+    assert_ne!(first.id, second.id);
+    run.allow(&second.id);
+    std::thread::sleep(Duration::from_millis(100));
+    run.deny(&first.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+    let made = [work.join("1").exists(), work.join("2").exists()];
+    assert_eq!(made.iter().filter(|made| **made).count(), 1, "{made:?}");
+    let all: Vec<_> = bodies.try_iter().collect();
+    let refused = [heard(&all, "one"), heard(&all, "two")];
+    assert_eq!(refused.iter().filter(|t| t.contains("declined")).count(), 1);
+}
+
+fn openai_subagents_below_a_subagent() {
+    let (agent, bodies) = crowd(
+        1,
+        &[
+            ("go", vec![calls(&[hire("chief", "plan")]), say("Good")]),
+            ("plan", vec![calls(&[hire("general", "dig")]), say("plan is ready")]),
+            ("dig", vec![calls(&[hire("general", "deeper")]), say("dug")]),
+        ],
+    );
+    let mut run = start(agent, |_| {});
+    write(
+        run.dir.path(),
+        ".debil/agents/chief.md",
+        "---\ndescription: Leads\nmax-nesting: 2\n---\nYou lead.",
+    );
+    run.prompt("go");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    let all: Vec<_> = bodies.try_iter().collect();
+    assert!(heard(&all, "dig").contains("may not use run_subagent"), "that is too deep");
+    assert!(heard(&all, "plan").contains("dug"));
+    assert!(heard(&all, "go").contains("plan is ready"));
+}
+
+fn openai_a_stop_reaches_all_subagents() {
+    let sleep = || calls(&[("bash", json!({ "command": "echo half >half.txt; sleep 30" }))]);
+    let (agent, bodies) = crowd(
+        2,
+        &[
+            (
+                "go",
+                vec![
+                    calls(&[hire("general", "one"), hire("general", "two")]),
+                    say("I know"),
+                ],
+            ),
+            ("one", vec![sleep()]),
+            ("two", vec![sleep()]),
+        ],
+    );
+    let mut run = start(agent, |spec| spec.mode = Mode::Bypass);
+    let work = make_repo(&run);
+    run.prompt("go");
+    let running = |e: &Event| matches!(e, Event::Item(i) if matches!(&i.body, Body::Tool(t) if t.title.contains("half.txt")));
+    let mut count = 0;
+    while count < 2 {
+        count += usize::from(running(&run.next()));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    run.send(Command::Interrupt);
+    assert_eq!(run.end(), TurnEnd::Interrupted);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(!work.join("half.txt").exists(), "half of the work stays outside");
+    run.prompt("why?");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    let all: Vec<_> = bodies.try_iter().collect();
+    let told = heard(&all, "go");
+    assert!(told.contains("agent-1") && told.contains("agent-2"), "{told}");
+    assert!(told.contains("Its changes are not in your folder"), "{told}");
 }
 
 fn openai_adaptive_needs_two_models() {
@@ -2211,8 +2618,9 @@ fn openai_computer_is_taken_back() {
     // The rule allows it, but the person took the mouse.
     let request = run.request();
     assert_eq!(request.title, debil_core::computer::AGAIN);
-    run.allow(&request.id);
     computer.resume("s");
+    assert!(computer.is_stopped("s"));
+    run.allow(&request.id);
     assert_eq!(run.end(), TurnEnd::Completed);
     let all: Vec<Value> = bodies.try_iter().collect();
     assert!(ends(&all[4]).1.contains("forbids"), "{}", ends(&all[4]).1);

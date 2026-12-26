@@ -283,7 +283,7 @@ impl Model {
                         this.message(Level::Info, text, cx);
                         continue;
                     }
-                    this.take_worktree(tree, Some("Not kept in the arena"), cx);
+                    this.take_worktree(tree, Some("Not kept in the arena"), false, cx);
                 }
             });
         })

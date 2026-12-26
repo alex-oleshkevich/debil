@@ -764,7 +764,27 @@ impl HoverProvider for Helper {
         let wrong = wrong.unwrap_or_default();
         let params = json!({ "position": at });
         let answer = self.ask(text, "hoverProvider", "textDocument/hover", params, cx);
+        // While the program stands still, what is there now is of more interest than the type.
+        let line = text.slice_line(at.line as usize).to_string();
+        let column = offset - text.line_start_offset(at.line as usize);
+        let value = self.model.read_with(cx, |model, _| {
+            let folder = model.debugger.paused(&self.path)?;
+            let name = crate::debugger::expression_at(&line, column)?.to_owned();
+            let hub = model.debugger.clone();
+            Some(model.runtime.run(move || async move {
+                let found = hub.evaluate(&folder, &name, false).await.ok()?;
+                let short: String = found.value.chars().take(2000).collect();
+                Some(format!("```\n{name} = {}\n```", short.replace("```", "'''")))
+            }))
+        });
+        let value = value.ok().flatten();
         cx.spawn(async move |_| {
+            let mut wrong = wrong;
+            if let Some(value) = value
+                && let Ok(Some(value)) = value.await
+            {
+                wrong.insert(0, value);
+            }
             let about = match answer {
                 Some(answer) => parsed(answer.await.unwrap_or_default()),
                 None => None,
@@ -984,6 +1004,7 @@ impl EditorView {
         let text = self.open[index].editor.read(cx).value().to_string();
         self.model
             .update(cx, |model, cx| model.language_open(&root, &path, text, cx));
+        self.read_lenses(&path, Duration::from_millis(300), cx);
         self.show_problems(&path, cx);
     }
 
@@ -1009,6 +1030,10 @@ impl EditorView {
                 }
             }
             ModelEvent::LanguageStarted(root) => {
+                let mine = self.open.iter().filter(|f| f.helped && f.path.starts_with(root));
+                for path in mine.map(|f| f.path.clone()).collect::<Vec<_>>() {
+                    self.read_lenses(&path, Duration::from_millis(300), cx);
+                }
                 for file in self.open.iter().filter(|f| f.helped) {
                     if file.path.starts_with(root) {
                         let text = file.editor.read(cx).value().to_string();
@@ -1393,6 +1418,14 @@ impl EditorView {
                             let text = "The language server is starting. Click to start it again.";
                             (format!("{}: starting", kind.name), text.into(), again)
                         }
+                        (State::Missing, _) if let Some((program, _)) = kind.own => (
+                            format!("No server for {}", kind.name),
+                            format!(
+                                "Click to download {program}, or install {} yourself and open the file again.",
+                                kind.wanted()
+                            ),
+                            Some(Next::Fetch(program)),
+                        ),
                         (State::Missing, _) => (
                             format!("No server for {}", kind.name),
                             format!("Install {}, then click to look again.", kind.wanted()),
@@ -1458,6 +1491,7 @@ impl EditorView {
                 button.on_click(cx.listener(move |this, _, window, cx| {
                     match &action {
                         Next::Trust(folder) => this.trust(folder.clone(), window, cx),
+                        Next::Fetch(program) => this.fetch_server(program, &path, window, cx),
                         Next::Restart => this
                             .model
                             .update(cx, |model, cx| model.restart_language(&path, cx)),
@@ -1470,6 +1504,20 @@ impl EditorView {
             .children(problems)
             .child(server);
         Some(all.into_any_element())
+    }
+
+    fn fetch_server(
+        &mut self,
+        program: &'static str,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (model, path) = (self.model.clone(), path.to_owned());
+        let dir = self.root.clone().unwrap_or_else(|| path.clone());
+        crate::fetching::offer(program, dir, model.clone(), window, cx, move |_, cx| {
+            model.update(cx, |model, cx| model.restart_language(&path, cx))
+        });
     }
 
     fn trust(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1521,6 +1569,8 @@ pub(crate) struct Applied {
 
 enum Next {
     Trust(PathBuf),
+    /// One of the programs debil can fetch.
+    Fetch(&'static str),
     Restart,
 }
 

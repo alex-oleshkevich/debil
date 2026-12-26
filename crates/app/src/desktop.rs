@@ -1,16 +1,30 @@
 //! Mouse, keyboard and screen of this computer, for agents the person lets use them.
 
+#[cfg(target_os = "linux")]
+mod portal;
+#[cfg(target_os = "linux")]
+mod tree;
+#[cfg(not(target_os = "linux"))]
+#[path = "desktop/no_portal.rs"]
+mod portal;
+#[cfg(not(target_os = "linux"))]
+#[path = "desktop/no_tree.rs"]
+mod tree;
+
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use debil_core::computer::Desktop;
+use portal::Portal;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard as _, Mouse as _};
 use serde_json::Value;
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+use tree::Tree;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use xcap::image::{DynamicImage, ImageFormat, imageops::FilterType};
 use xcap::{Monitor, Window};
@@ -20,7 +34,8 @@ const SIDE: u32 = 1280;
 /// How long a program gets to show what an action did.
 const SETTLE: Duration = Duration::from_millis(600);
 const NO_INPUT: &str = "This desktop does not let other programs use mouse and keyboard. That works on X11, and on \
-    Wayland with compositors like Sway, Hyprland and labwc, but not with GNOME or KDE yet.";
+    Wayland with compositors like Sway, Hyprland and labwc, and with the portal of GNOME and KDE. Use read, and \
+    click or type with an element, which need neither.";
 
 /// How long Escape is listened for after an action.
 const LISTEN: Duration = Duration::from_secs(60);
@@ -55,6 +70,10 @@ const PROTECTED: &[&str] = &[
     "taskmgr",
     "regedit",
     "registry editor",
+    // Asks for passwords itself.
+    "gnome-shell",
+    // Asks whether agents may use the computer.
+    "xdg-desktop-portal",
 ];
 
 /// Where the pointer and the keys go now.
@@ -70,7 +89,7 @@ pub type Question = std::sync::mpsc::Sender<Ours>;
 
 #[derive(Default)]
 struct State {
-    input: Option<Enigo>,
+    input: Option<Input>,
     /// Where the last action left the pointer.
     left: Option<(i32, i32)>,
     /// It left the pointer on the window of debil.
@@ -132,9 +151,118 @@ impl Person {
     }
 }
 
+/// Whatever this desktop lets move the mouse.
+enum Input {
+    Direct(Box<Enigo>),
+    Portal(Box<Portal>),
+}
+
+impl Input {
+    fn location(&self) -> Option<(i32, i32)> {
+        match self {
+            Input::Direct(input) => input.location().ok(),
+            Input::Portal(portal) => portal.location(),
+        }
+    }
+
+    fn go(&mut self, x: i32, y: i32) -> Result<()> {
+        match self {
+            Input::Direct(input) => input.move_mouse(x, y, Coordinate::Abs).map_err(failed),
+            Input::Portal(portal) => portal.go(x, y),
+        }
+    }
+
+    fn button(&mut self, button: Button, way: Direction) -> Result<()> {
+        let portal = match self {
+            Input::Direct(input) => return input.button(button, way).map_err(failed),
+            Input::Portal(portal) => portal,
+        };
+        let number = match button {
+            Button::Right => 1,
+            Button::Middle => 2,
+            _ => 0,
+        };
+        if way != Direction::Release {
+            portal.button(number, true)?;
+        }
+        if way != Direction::Press {
+            portal.button(number, false)?;
+        }
+        Ok(())
+    }
+
+    fn scroll(&mut self, down: i32) -> Result<()> {
+        match self {
+            Input::Direct(input) => input.scroll(down, Axis::Vertical).map_err(failed),
+            Input::Portal(portal) => portal.scroll(down),
+        }
+    }
+
+    fn text(&mut self, text: &str) -> Result<()> {
+        match self {
+            Input::Direct(input) => input.text(text).map_err(failed),
+            Input::Portal(portal) => portal.text(text),
+        }
+    }
+
+    fn key(&mut self, key: Key, way: Direction) -> Result<()> {
+        let portal = match self {
+            Input::Direct(input) => return input.key(key, way).map_err(failed),
+            Input::Portal(portal) => portal,
+        };
+        let symbol = symbol(key);
+        if way != Direction::Release {
+            portal.key(symbol, true)?;
+        }
+        if way != Direction::Press {
+            portal.key(symbol, false)?;
+        }
+        Ok(())
+    }
+}
+
+/// The number X11 has for a key.
+fn symbol(key: Key) -> u32 {
+    match key {
+        Key::Unicode(letter) => portal::symbol(letter),
+        Key::Control => 0xffe3,
+        Key::Shift => 0xffe1,
+        Key::Alt => 0xffe9,
+        Key::Meta => 0xffeb,
+        Key::Return => 0xff0d,
+        Key::Tab => 0xff09,
+        Key::Escape => 0xff1b,
+        Key::Backspace => 0xff08,
+        Key::Delete => 0xffff,
+        Key::Space => 0x20,
+        Key::LeftArrow => 0xff51,
+        Key::UpArrow => 0xff52,
+        Key::RightArrow => 0xff53,
+        Key::DownArrow => 0xff54,
+        Key::Home => 0xff50,
+        Key::End => 0xff57,
+        Key::PageUp => 0xff55,
+        Key::PageDown => 0xff56,
+        Key::F1 => 0xffbe,
+        Key::F2 => 0xffbf,
+        Key::F3 => 0xffc0,
+        Key::F4 => 0xffc1,
+        Key::F5 => 0xffc2,
+        Key::F6 => 0xffc3,
+        Key::F7 => 0xffc4,
+        Key::F8 => 0xffc5,
+        Key::F9 => 0xffc6,
+        Key::F10 => 0xffc7,
+        Key::F11 => 0xffc8,
+        Key::F12 => 0xffc9,
+        // `key_named` gives no others.
+        _ => 0,
+    }
+}
+
 /// The hands of the agent during one action.
 struct Hands<'a> {
-    input: &'a mut Enigo,
+    input: &'a mut Input,
     stop: &'a AtomicBool,
     person: &'a Person,
     /// Where the pointer was left.
@@ -143,12 +271,12 @@ struct Hands<'a> {
 
 impl Hands<'_> {
     fn mark(&mut self) {
-        self.at = self.input.location().ok().filter(|_| !is_wayland());
+        self.at = self.input.location().filter(|_| !is_wayland());
     }
 
     /// Ends the action if somebody wants that.
     fn check(&mut self) -> Result<()> {
-        let now = self.input.location().ok();
+        let now = self.input.location().filter(|_| !is_wayland());
         if self.at.zip(now).is_some_and(|(at, now)| is_far(at, now)) {
             self.person.interfered.store(true, Relaxed);
         }
@@ -222,11 +350,19 @@ pub struct Screen {
     typing_in: Mutex<Option<u32>>,
     person: Arc<Person>,
     ask: UnboundedSender<Question>,
+    /// What other programs tell about their windows, once somebody has asked.
+    tree: Mutex<Option<Tree>>,
+    /// The only program that agents may use. All if it is empty.
+    only: Mutex<String>,
+    /// Where the yes to the question of the desktop is kept.
+    token: PathBuf,
 }
 
 /// The part of the desktop one screen shows, and how large its picture was.
 struct View {
     monitor: Monitor,
+    /// Counted from 0.
+    number: usize,
     picture: (u32, u32),
 }
 
@@ -234,7 +370,10 @@ fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty())
 }
 
-fn connect() -> Result<Enigo> {
+fn connect(token: &std::path::Path) -> Result<Input> {
+    if is_wayland() && portal::is_needed() {
+        return Ok(Input::Portal(Box::new(Portal::connect(token)?)));
+    }
     // It would send everything to both, and the second time through XWayland.
     let nowhere = || Some("debil-nowhere".to_owned());
     let wayland = is_wayland();
@@ -243,7 +382,10 @@ fn connect() -> Result<Enigo> {
         wayland_display: if wayland { None } else { nowhere() },
         ..enigo::Settings::default()
     };
-    Enigo::new(&settings).map_err(|error| anyhow!("{NO_INPUT} ({error})"))
+    match Enigo::new(&settings) {
+        Ok(input) => Ok(Input::Direct(Box::new(input))),
+        Err(error) => Err(anyhow!("{NO_INPUT} ({error})")),
+    }
 }
 
 fn failed(error: enigo::InputError) -> anyhow::Error {
@@ -253,15 +395,117 @@ fn failed(error: enigo::InputError) -> anyhow::Error {
 
 impl Screen {
     /// The receiver has to be answered by whoever knows the window.
-    pub fn new() -> (Self, UnboundedReceiver<Question>) {
+    pub fn new(token: PathBuf) -> (Self, UnboundedReceiver<Question>) {
         let (ask, questions) = unbounded_channel();
         let screen = Self {
             state: Mutex::default(),
             typing_in: Mutex::default(),
             person: Arc::default(),
             ask,
+            tree: Mutex::default(),
+            only: Mutex::default(),
+            token,
         };
         (screen, questions)
+    }
+
+    /// Lets agents use only one program, or all if the name is empty.
+    pub fn limit(&self, program: &str) {
+        *self.only.lock().unwrap_or_else(|e| e.into_inner()) = program.trim().to_owned();
+        // What was read of the others is of no use any more.
+        *self.tree.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn only(&self) -> Option<String> {
+        let only = self.only.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Some(only).filter(|only| !only.is_empty())
+    }
+
+    /// Does something with what other programs tell about their windows.
+    fn with_tree<T>(&self, work: impl FnOnce(&mut Tree) -> Result<T>) -> Result<T> {
+        let mut tree = self.tree.lock().unwrap_or_else(|e| e.into_inner());
+        let tree = match &mut *tree {
+            Some(tree) => tree,
+            none => none.insert(Tree::connect()?),
+        };
+        work(tree)
+    }
+
+    /// Names of the programs that tell what is in their windows. May block.
+    pub fn programs(&self) -> Result<Vec<String>> {
+        let mut names = self.with_tree(|tree| tree.names())?;
+        names.retain(|name| !is_protected(name));
+        Ok(names)
+    }
+
+    fn read(&self, program: Option<&str>) -> Result<String> {
+        let only = self.only();
+        let exact = only.is_some();
+        self.with_tree(|tree| tree.read(only.as_deref().or(program), exact, is_protected))
+    }
+
+    /// Uses an element that was read. None if the field has the keyboard now, but the text has
+    /// to be typed.
+    fn use_element(
+        &self,
+        action: &str,
+        number: u64,
+        args: &Value,
+        stop: &AtomicBool,
+    ) -> Result<Option<String>> {
+        let program = self.with_tree(|tree| {
+            match action {
+                "click" => tree.press(number, stop)?,
+                "scroll" => tree.reveal(number, stop)?,
+                "type" => {
+                    let text = args["text"].as_str().context("type needs a text")?;
+                    if !tree.write(number, text, stop)? {
+                        return Ok(None);
+                    }
+                }
+                other => bail!("{other} works with x and y, not with an element."),
+            }
+            Ok(tree.program_of(number).map(String::from))
+        })?;
+        let Some(program) = program else {
+            return Ok(None);
+        };
+        sleep(SETTLE);
+        // Something else may be there now, such as a dialog, or the program has ended.
+        let now = self.read(Some(&program));
+        Ok(Some(match now {
+            Ok(now) => format!("Done. Now there is:\n{now}"),
+            Err(error) => format!("Done. {error:#}"),
+        }))
+    }
+
+    /// What is left of the actions when only one program may be used.
+    fn act_in(
+        &self,
+        only: &str,
+        action: &str,
+        args: &Value,
+        stop: &AtomicBool,
+    ) -> Result<(String, Option<String>)> {
+        let element = args["element"].as_u64();
+        match action {
+            "list" => Ok((format!("You may only use {only}. Start with read."), None)),
+            "screenshot" => Ok((
+                format!("This is the window of {only}. Use its elements, x and y do not work."),
+                Some(window_of(only)?),
+            )),
+            "wait" | "read" => Ok((self.read(None)?, None)),
+            "click" | "type" | "scroll" if let Some(number) = element => {
+                match self.use_element(action, number, args, stop)? {
+                    Some(text) => Ok((text, None)),
+                    None => bail!("{only} does not let others write into this field."),
+                }
+            }
+            _ => bail!(
+                "You may only use {only}, and only through what read lists: click, type and \
+                 scroll with an `element`. Mouse and keyboard would reach other programs too."
+            ),
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -278,8 +522,7 @@ impl Screen {
 
     fn go(&self, hands: &mut Hands, at: (i32, i32)) -> Result<()> {
         hands.check()?;
-        let moved = hands.input.move_mouse(at.0, at.1, Coordinate::Abs);
-        moved.map_err(failed)?;
+        hands.input.go(at.0, at.1)?;
         hands.mark();
         // The programs hear about it a little later.
         sleep(Duration::from_millis(80));
@@ -322,8 +565,7 @@ impl Screen {
                 self.go_outside(hands, at)?;
                 for _ in 0..args["count"].as_u64().unwrap_or(1).clamp(1, 3) {
                     hands.check()?;
-                    let click = hands.input.button(button, Direction::Click);
-                    click.map_err(failed)?;
+                    hands.input.button(button, Direction::Click)?;
                     sleep(Duration::from_millis(40));
                 }
             }
@@ -332,21 +574,20 @@ impl Screen {
                 // Nothing may be dropped on what it may not click either.
                 self.go_outside(hands, to)?;
                 self.go_outside(hands, from)?;
-                let down = hands.input.button(button, Direction::Press);
-                down.map_err(failed)?;
+                hands.input.button(button, Direction::Press)?;
                 let moved = (1..=10).try_for_each(|step| {
                     let part = |a: i32, b: i32| a + (b - a) * step / 10;
                     let at = (part(from.0, to.0), part(from.1, to.1));
                     sleep(Duration::from_millis(15));
                     hands.check()?;
-                    let moved = hands.input.move_mouse(at.0, at.1, Coordinate::Abs);
+                    let moved = hands.input.go(at.0, at.1);
                     hands.mark();
-                    moved.map_err(failed)
+                    moved
                 });
                 sleep(Duration::from_millis(80));
                 // Whatever happened, the button must not stay down.
                 let up = hands.input.button(button, Direction::Release);
-                moved.and(up.map_err(failed))?;
+                moved.and(up)?;
             }
             "scroll" => {
                 if args["x"].is_null() {
@@ -356,11 +597,16 @@ impl Screen {
                     self.go_outside(hands, at)?;
                 }
                 let down = args["down"].as_i64().unwrap_or(5).clamp(-50, 50) as i32;
-                let scrolled = hands.input.scroll(down, Axis::Vertical);
-                scrolled.map_err(failed)?;
+                hands.input.scroll(down)?;
             }
             "type" => {
                 let text = text("text").context("type needs a text")?;
+                let portal = matches!(hands.input, Input::Portal(_));
+                ensure!(
+                    !portal || text.is_ascii(),
+                    "This desktop drops letters that the keyboard layout may not have, so nothing was \
+                     typed. Find the field with read and use type with its `element`."
+                );
                 self.need_other_window()?;
                 hands.mark();
                 // In pieces, so that it ends when somebody wants that.
@@ -368,7 +614,10 @@ impl Screen {
                 for piece in letters.chunks(12) {
                     hands.check()?;
                     let piece = String::from_iter(piece);
-                    hands.input.text(&piece).map_err(failed)?;
+                    hands.input.text(&piece)?;
+                }
+                if portal {
+                    return Ok("Done. Letters are missing if the keyboard layout of the user has no Latin ones.".into());
                 }
             }
             "press" => {
@@ -378,7 +627,7 @@ impl Screen {
                 self.person.own.store(key == Key::Escape, Relaxed);
                 let input = &mut *hands.input;
                 let mut down = Vec::new();
-                let mut result = Ok(());
+                let mut result: Result<()> = Ok(());
                 for key in held {
                     result = result.and_then(|()| input.key(key, Direction::Press));
                     down.push(key);
@@ -392,7 +641,7 @@ impl Screen {
                     sleep(Duration::from_millis(100));
                     self.person.own.store(false, Relaxed);
                 }
-                result.map_err(failed)?;
+                result?;
             }
             other => bail!("there is no action called {other:?}"),
         }
@@ -437,25 +686,35 @@ impl Desktop for Screen {
     fn act(&self, args: &Value, stop: &AtomicBool) -> Result<(String, Option<String>)> {
         self.person.listen();
         let action = args["action"].as_str().unwrap_or_default();
+        if let Some(only) = self.only() {
+            if action == "wait" {
+                pause(args, stop);
+            }
+            return self.act_in(&only, action, args, stop);
+        }
         if action == "list" {
             return Ok((list()?, None));
+        }
+        if action == "read" {
+            return Ok((self.read(args["program"].as_str())?, None));
+        }
+        if let Some(number) = args["element"].as_u64()
+            && let Some(text) = self.use_element(action, number, args, stop)?
+        {
+            return Ok((text, None));
         }
         let view = View::new(args["screen"].as_u64().unwrap_or(1) as usize)?;
         let done = match action {
             "screenshot" => String::new(),
             "wait" => {
-                let seconds = args["seconds"].as_f64().unwrap_or(2.);
-                let end = Instant::now() + Duration::from_secs_f64(seconds.clamp(0., 10.));
-                while Instant::now() < end && !stop.load(Relaxed) {
-                    sleep(Duration::from_millis(50));
-                }
+                pause(args, stop);
                 "Waited. ".into()
             }
             _ => {
                 let mut state = self.state();
                 let mut input = match state.input.take() {
                     Some(input) => input,
-                    None => connect()?,
+                    None => connect(&self.token)?,
                 };
                 let mut hands = Hands {
                     input: &mut input,
@@ -466,9 +725,13 @@ impl Desktop for Screen {
                 let done = self.do_it(&mut hands, &view, args);
                 match is_wayland() {
                     true => state.on_us = self.ours().is_ok_and(|ours| ours.hovered),
-                    false => state.left = input.location().ok(),
+                    false => state.left = input.location(),
                 }
-                state.input = Some(input);
+                state.input = match (&done, input) {
+                    // What failed there may be over for good, and the next step asks again.
+                    (Err(_), Input::Portal(portal)) if portal.is_over => None,
+                    (_, input) => Some(input),
+                };
                 drop(state);
                 let done = done?;
                 sleep(SETTLE);
@@ -485,6 +748,13 @@ impl Desktop for Screen {
     }
 
     fn typed_command(&self, args: &Value) -> Option<String> {
+        if let Some(number) = args["element"].as_u64() {
+            let text = args["text"].as_str()?.trim();
+            let program = self.with_tree(|tree| Ok(tree.program_of(number).map(String::from)));
+            let program = program.ok().flatten()?.to_lowercase();
+            let terminal = TERMINALS.iter().any(|name| program.contains(name));
+            return (terminal && !text.is_empty()).then(|| text.to_owned());
+        }
         // Also for a key, so that it is known where that goes.
         let window = self.typing_in();
         let text = args["text"].as_str()?.trim();
@@ -501,13 +771,21 @@ impl Desktop for Screen {
             return interfered | (now && !std::mem::replace(&mut state.on_us, now));
         }
         let State { input, left, .. } = &mut *state;
-        let now = input.as_ref().and_then(|input| input.location().ok());
+        let now = input.as_ref().and_then(|input| input.location());
         let moved = match (*left, now) {
             (Some(left), Some(now)) => is_far(left, now),
             _ => false,
         };
         *left = now;
         interfered || moved
+    }
+
+    fn limit(&self) -> Option<String> {
+        self.only()
+    }
+
+    fn let_go(&self) {
+        self.state().input = None;
     }
 
     fn how_to_stop(&self) -> &'static str {
@@ -525,48 +803,97 @@ impl View {
         let monitor = monitors.into_iter().nth(number.saturating_sub(1));
         let monitor = monitor.with_context(|| format!("there are only {count} screens"))?;
         let picture = shrunk(monitor.width()?, monitor.height()?);
-        Ok(Self { monitor, picture })
+        Ok(Self {
+            monitor,
+            number: number.saturating_sub(1),
+            picture,
+        })
     }
 
     fn capture(&self) -> Result<String> {
-        let image = self
-            .monitor
-            .capture_image()
-            .context("the screen cannot be seen")?;
-        let (width, height) = self.picture;
-        let image = DynamicImage::ImageRgba8(image);
-        let image = image.resize_exact(width, height, FilterType::Triangle);
-        let mut png = Cursor::new(Vec::new());
-        image.into_rgb8().write_to(&mut png, ImageFormat::Png)?;
-        let data = STANDARD.encode(png.into_inner());
-        Ok(format!("data:image/png;base64,{data}"))
+        let image = self.monitor.capture_image();
+        encoded(image.context("the screen cannot be seen")?, self.picture)
     }
 
     /// From a place in the picture to one the mouse understands.
-    fn place(&self, x: f64, y: f64, input: &Enigo) -> Result<(i32, i32)> {
+    fn place(&self, x: f64, y: f64, input: &Input) -> Result<(i32, i32)> {
         let (width, height) = self.picture;
         ensure!(
             (0. ..=f64::from(width)).contains(&x) && (0. ..=f64::from(height)).contains(&y),
             "{x}, {y} is outside the picture, which is {width} × {height}"
         );
         let monitor = &self.monitor;
+        let input = match input {
+            Input::Direct(input) => input,
+            Input::Portal(portal) => {
+                let corner = (monitor.x()?, monitor.y()?);
+                let part = (x / f64::from(width), y / f64::from(height));
+                return portal.spot(corner, self.number, Monitor::all()?.len(), part);
+            }
+        };
         let x = f64::from(monitor.x()?) + x / f64::from(width) * f64::from(monitor.width()?);
         let y = f64::from(monitor.y()?) + y / f64::from(height) * f64::from(monitor.height()?);
         if !is_wayland() {
             return Ok((x.round() as i32, y.round() as i32));
         }
         // Here a place is a part of all screens together, given in the size of the first one.
-        let (mut right, mut bottom) = (1., 1.);
+        let (mut across, mut down) = (Vec::new(), Vec::new());
         for monitor in Monitor::all()? {
-            right = f64::max(right, f64::from(monitor.x()?) + f64::from(monitor.width()?));
-            bottom = f64::max(
-                bottom,
-                f64::from(monitor.y()?) + f64::from(monitor.height()?),
-            );
+            let (x, y) = (f64::from(monitor.x()?), f64::from(monitor.y()?));
+            across.extend([x, x + f64::from(monitor.width()?)]);
+            down.extend([y, y + f64::from(monitor.height()?)]);
         }
         let first = input.main_display().map_err(failed)?;
-        let part = |at: f64, all: f64, first: i32| (at / all * f64::from(first)).round() as i32;
-        Ok((part(x, right, first.0), part(y, bottom, first.1)))
+        Ok((along(x, &across, first.0), along(y, &down, first.1)))
+    }
+}
+
+/// Where `at` is between the first and the last of `edges`, as a part of `size`. A screen left of
+/// the first one begins below zero.
+fn along(at: f64, edges: &[f64], size: i32) -> i32 {
+    let start = edges.iter().copied().fold(f64::MAX, f64::min);
+    let end = edges.iter().copied().fold(f64::MIN, f64::max);
+    ((at - start) / (end - start).max(1.) * f64::from(size)).round() as i32
+}
+
+fn encoded(image: xcap::image::RgbaImage, (width, height): (u32, u32)) -> Result<String> {
+    let image = DynamicImage::ImageRgba8(image);
+    let image = image.resize_exact(width, height, FilterType::Triangle);
+    let mut png = Cursor::new(Vec::new());
+    image.into_rgb8().write_to(&mut png, ImageFormat::Png)?;
+    let data = STANDARD.encode(png.into_inner());
+    Ok(format!("data:image/png;base64,{data}"))
+}
+
+fn is_protected(program: &str) -> bool {
+    let program = program.to_lowercase();
+    PROTECTED.iter().any(|it| program.contains(it))
+}
+
+/// A picture of one program, and of nothing that is beside it.
+fn window_of(program: &str) -> Result<String> {
+    ensure!(!is_protected(program), "{program} is only for the user.");
+    ensure!(
+        !is_wayland(),
+        "Here a picture would show the whole screen, so there is none. Use read."
+    );
+    let mut windows = Window::all()?.into_iter();
+    let fits = |w: &Window| {
+        tree::is_exactly(&w.app_name().unwrap_or_default(), program)
+            && !w.is_minimized().unwrap_or(false)
+    };
+    let window = windows.find(fits);
+    let window = window.with_context(|| format!("{program} has no window that can be seen."))?;
+    let image = window.capture_image()?;
+    let size = shrunk(image.width(), image.height());
+    encoded(image, size)
+}
+
+fn pause(args: &Value, stop: &AtomicBool) {
+    let seconds = args["seconds"].as_f64().unwrap_or(2.);
+    let end = Instant::now() + Duration::from_secs_f64(seconds.clamp(0., 10.));
+    while Instant::now() < end && !stop.load(Relaxed) {
+        sleep(Duration::from_millis(50));
     }
 }
 

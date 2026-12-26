@@ -13,6 +13,7 @@ use debil_core::config::Backend;
 use debil_core::customize::{self, Trigger};
 use debil_core::event::Prompt;
 use debil_core::event::*;
+use debil_core::price;
 use debil_core::provider::{self, acp::allows_everything};
 use debil_core::session::{Session, When, workspace_name};
 use debil_core::store::{Team, Tuning};
@@ -1229,12 +1230,14 @@ impl Composer {
                     div()
                         .relative()
                         .child(
-                            img(path.clone())
+                            // A tall picture would otherwise grow over the text.
+                            div()
                                 .size(px(56.))
-                                .object_fit(ObjectFit::Contain)
+                                .overflow_hidden()
                                 .rounded(px(8.))
                                 .border_1()
-                                .border_color(p.line),
+                                .border_color(p.line)
+                                .child(img(path.clone()).size_full().object_fit(ObjectFit::Contain)),
                         )
                         .child(
                             div().absolute().top(px(-6.)).right(px(-6.)).child(
@@ -1559,7 +1562,15 @@ impl Composer {
             Some(Fetch::Loading) => Some("Loading models…".into()),
             _ => None,
         };
-        picker.update(cx, |picker, cx| picker.fill(models, note, window, cx));
+        let agent = model.agent(&self.agent_id(cx)).cloned();
+        let price = |m: &ModelInfo| {
+            let about = format!("{} {}", m.name, m.description);
+            Some((m.id.clone(), price::of(agent.as_ref()?, &m.id, &about)?))
+        };
+        let prices = models.iter().filter_map(price).collect();
+        picker.update(cx, |picker, cx| {
+            picker.fill(models, prices, note, window, cx)
+        });
     }
 
     fn ring(&self, usage: Usage, cx: &App) -> Option<AnyElement> {
@@ -1578,8 +1589,8 @@ impl Composer {
                 tokens(window)
             ),
         };
-        if let Some(cost) = usage.cost {
-            text.push_str(&format!(", {}", dollars(cost)));
+        if let Some(cost) = cost_or_blind(&usage) {
+            text.push_str(&format!(", {cost}"));
         }
         let text = SharedString::from(text);
         let p = palette(cx);
@@ -1742,13 +1753,16 @@ impl Render for Composer {
             .children(self.mode_button(&setup, cx))
             .children(self.options_button(&setup, cx))
             .children(place.filter(|_| !self.narrow).map(|(icon, name)| {
-                h_flex()
-                    .min_w_0()
+                let place = h_flex()
                     .px_2()
                     .gap(px(6.))
                     .text_color(p.soft)
                     .child(Icon::new(icon).small())
-                    .child(div().min_w_0().truncate().child(visible(&name)))
+                    .child(div().min_w_0().truncate().child(visible(&name)));
+                // It goes before the name of the model gets too short to read.
+                let mut place = div().min_w_0().overflow_hidden().child(place);
+                place.style().flex_shrink = Some(100.);
+                place
             }))
             .child(h_flex().flex_1().min_w_0().px_2().justify_end().when(
                 hearing.is_capturing(),

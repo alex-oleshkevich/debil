@@ -39,7 +39,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -51,8 +50,9 @@ const FINDINGS: &str = "findings";
 #[derive(Clone, Debug, PartialEq)]
 enum Block {
     Item(usize),
-    /// Neighbouring thoughts and tool calls, folded into "Worked for 12s".
-    Work(Range<usize>),
+    /// Neighbouring thoughts and tool calls, folded into "Worked for 12s". What a subagent does
+    /// follows its card, also if other things happened in between.
+    Work(Vec<usize>),
     Status,
 }
 
@@ -60,7 +60,7 @@ impl Block {
     /// The same row, although it may have grown.
     fn same(&self, other: &Block) -> bool {
         match (self, other) {
-            (Block::Work(a), Block::Work(b)) => a.start == b.start,
+            (Block::Work(a), Block::Work(b)) => a.first() == b.first(),
             (a, b) => a == b,
         }
     }
@@ -68,15 +68,25 @@ impl Block {
     fn holds(&self, index: usize) -> bool {
         match self {
             Block::Item(i) => *i == index,
-            Block::Work(range) => range.contains(&index),
+            Block::Work(steps) => steps.contains(&index),
             Block::Status => false,
         }
     }
 }
 
 fn blocks(items: &[Item]) -> Vec<Block> {
-    let mut list = Vec::new();
+    let cards: HashSet<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    let mut below: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut top = Vec::new();
     for (index, item) in items.iter().enumerate() {
+        match item.parent.as_deref().filter(|id| cards.contains(id)) {
+            Some(parent) => below.entry(parent).or_default().push(index),
+            None => top.push(index),
+        }
+    }
+    let mut list = Vec::new();
+    for index in top {
+        let item = &items[index];
         let alone = item.parent.is_none()
             && matches!(
                 item.body,
@@ -85,8 +95,18 @@ fn blocks(items: &[Item]) -> Vec<Block> {
         match (&item.body, list.last_mut()) {
             (Body::Assistant { text } | Body::Thought { text }, _) if text.trim().is_empty() => {}
             _ if alone => list.push(Block::Item(index)),
-            (_, Some(Block::Work(range))) => range.end = index + 1,
-            _ => list.push(Block::Work(index..index + 1)),
+            (_, Some(Block::Work(steps))) => steps.push(index),
+            _ => list.push(Block::Work(vec![index])),
+        }
+        if let Some(Block::Work(steps)) = list.last_mut().filter(|block| block.holds(index)) {
+            // Taken out, so that a card that says it is below itself ends nothing.
+            let mut open = below.remove(item.id.as_str()).unwrap_or_default();
+            open.reverse();
+            while let Some(index) = open.pop() {
+                steps.push(index);
+                let more = below.remove(items[index].id.as_str());
+                open.extend(more.into_iter().flatten().rev());
+            }
         }
     }
     list.push(Block::Status);
@@ -726,7 +746,10 @@ impl SessionView {
                 .child(self.message(item, cx))
                 .into_any_element(),
             Some(Block::Item(item)) => self.message(item, cx),
-            Some(Block::Work(range)) => self.work(range, cx),
+            Some(Block::Work(steps)) => {
+                let last = self.blocks.get(index + 1) == Some(&Block::Status);
+                self.work(&steps, last, cx)
+            }
             Some(Block::Status) => self.status_row(cx),
             None => div().into_any_element(),
         }
@@ -996,29 +1019,26 @@ impl SessionView {
         );
     }
 
-    fn work(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> AnyElement {
+    fn work(&mut self, steps: &[usize], last: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(session) = self.session(cx) else {
             return div().into_any_element();
         };
-        let items: Vec<Item> = session
-            .items
-            .get(range.clone())
-            .unwrap_or_default()
-            .to_vec();
+        let items = steps.iter().filter_map(|index| session.items.get(*index));
+        let items: Vec<Item> = items.cloned().collect();
         let Some(first) = items.first() else {
             return div().into_any_element();
         };
-        let live = session.is_running() && range.end == session.items.len();
+        let live = session.is_running() && last;
         let end = if live {
             debil_core::session::millis()
         } else {
             items.iter().map(|i| i.updated).max().unwrap_or_default()
         };
         // The time until the first step was work as well.
-        let asked = range.start.checked_sub(1).map(|at| &session.items[at]);
+        let asked = steps[0].checked_sub(1).map(|at| &session.items[at]);
         let asked = asked.filter(|i| matches!(i.body, Body::User(_)) && i.started > 0);
         let began = asked.map_or(first.started, |i| i.started.min(first.started));
-        let waited = session.waited(range.clone());
+        let waited = session.waited(steps.iter().copied(), live);
         let seconds = end.saturating_sub(began + waited) / 1000;
         let label = match (live, first.started) {
             (true, _) if !session.requests.is_empty() => {
@@ -1051,15 +1071,23 @@ impl SessionView {
         let open = live != self.toggled.contains(&key);
         let p = palette(cx);
         let rows: Vec<AnyElement> = if open {
-            items
-                .iter()
-                .filter(|item| {
-                    item.parent
-                        .as_ref()
-                        .is_none_or(|parent| self.toggled.contains(parent))
-                })
-                .map(|item| self.step(item, cx))
-                .collect()
+            // How deep each step is, for those whose cards are open all the way up.
+            let cards: HashSet<&str> = items.iter().map(|item| item.id.as_str()).collect();
+            let mut shown: HashMap<&str, usize> = HashMap::new();
+            let mut rows = Vec::new();
+            for item in &items {
+                let inside = item.parent.as_deref().filter(|id| cards.contains(id));
+                let depth = match inside {
+                    None => 0,
+                    Some(parent) => match shown.get(parent) {
+                        Some(depth) if self.toggled.contains(parent) => depth + 1,
+                        _ => continue,
+                    },
+                };
+                shown.insert(&item.id, depth);
+                rows.push(self.step(item, depth, cx));
+            }
+            rows
         } else {
             vec![]
         };
@@ -1103,7 +1131,8 @@ impl SessionView {
     }
 
     /// One line of work, which opens to show the details.
-    fn step(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+    fn step(&self, item: &Item, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+        let indent = px(16. * depth as f32);
         let p = palette(cx);
         let open = self.toggled.contains(&item.id);
         let id = item.id.clone();
@@ -1125,7 +1154,7 @@ impl SessionView {
                     // What a subagent says.
                     return div()
                         .py_1()
-                        .pl_4()
+                        .pl(indent.max(px(16.)))
                         .text_color(p.soft)
                         .child(markdown(SharedString::from(id), text.clone()))
                         .into_any_element();
@@ -1172,7 +1201,7 @@ impl SessionView {
         let thought = matches!(item.body, Body::Thought { .. });
         let key = id.clone();
         v_flex()
-            .when(item.parent.is_some(), |this| this.pl_4())
+            .pl(indent)
             .child(
                 h_flex()
                     .id(SharedString::from(format!("step-{id}")))
@@ -2170,6 +2199,34 @@ impl SessionView {
             .into_any_element()
     }
 
+    /// The session has cost as much as it may, and what can be done about that.
+    fn over_limit(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session = self.session(cx).filter(|s| s.is_over())?;
+        let limit = session.meta.limit?;
+        let cost = session.meta.usage.cost.unwrap_or(0.);
+        // A small limit would be reached again at once.
+        let step = limit.max(1.);
+        let higher = (cost / step).floor() * step + step;
+        let button = |name: &'static str, label: String, limit: Option<f64>| {
+            quiet(name, cx).xsmall().label(label).on_click(cx.listener(
+                move |this: &mut Self, _, _, cx| {
+                    let id = this.id.clone();
+                    this.model
+                        .update(cx, |model, cx| model.raise_limit(&id, limit, cx));
+                },
+            ))
+        };
+        let text = format!("Stopped at its limit: {} of ${limit}", dollars(cost));
+        Some(
+            tray_row("over-limit", cx)
+                .child(Icon::new(IconName::CirclePause).small())
+                .child(div().flex_1().min_w_0().truncate().child(text))
+                .child(button("raise-limit", format!("Go on up to ${higher}"), Some(higher)))
+                .child(button("no-limit", "No limit".into(), None))
+                .into_any_element(),
+        )
+    }
+
     fn queue(
         &self,
         queue: &[Prompt],
@@ -2419,6 +2476,18 @@ impl SessionView {
             .collect::<Vec<_>>()
             .join(" and ");
         let verb = if tasks.len() == 1 { "runs" } else { "run" };
+        let session = self.model.read(cx).session(&self.id);
+        let several = tasks.len() > 1 || session.is_some_and(|s| s.is_running());
+        let all = several.then(|| {
+            let (model, session) = (self.model.clone(), self.id.clone());
+            quiet("stop-all", cx)
+                .xsmall()
+                .label("Stop all")
+                .tooltip("Stop the agent and everything that runs beside it")
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |m, cx| m.with(&session, cx, |s, store| s.stop_all(store)));
+                })
+        });
         let rows = tasks.iter().enumerate().map(|(n, task)| {
             let (id, model) = (task.id.clone(), self.model.clone());
             let session = self.id.clone();
@@ -2443,6 +2512,22 @@ impl SessionView {
                             title
                         }),
                 )
+                .when(task.movable, |this| {
+                    let (id, model) = (task.id.clone(), self.model.clone());
+                    let session = self.id.clone();
+                    this.child(
+                        quiet(("move-task", n), cx)
+                            .xsmall()
+                            .label("To the background")
+                            .tooltip("The agent goes on and hears of the result later")
+                            .on_click(move |_, _, cx| {
+                                let id = id.clone();
+                                model.update(cx, |m, cx| {
+                                    m.with(&session, cx, |s, _| s.move_task(id))
+                                });
+                            }),
+                    )
+                })
                 .child(
                     quiet(("stop-task", n), cx)
                         .xsmall()
@@ -2464,10 +2549,12 @@ impl SessionView {
                 .text_size(crate::theme::scaled(13.))
                 .text_color(p.soft)
                 .child(
-                    div()
+                    h_flex()
                         .flex_none()
+                        .justify_between()
                         .text_color(p.text)
-                        .child(format!("{summary} {verb}")),
+                        .child(format!("{summary} {verb}"))
+                        .children(all),
                 )
                 .children(rows)
                 .into_any_element(),
@@ -3383,6 +3470,7 @@ impl Render for SessionView {
             tray.push(self.tasks(&plan, cx));
         }
         tray.extend(goal.map(|goal| self.goal(&goal, cx)));
+        tray.extend(self.over_limit(cx));
         if !queue.is_empty() {
             tray.push(self.queue(&queue, paused, running, cx));
         }
@@ -3642,12 +3730,37 @@ mod tests {
             blocks(&items),
             [
                 Block::Item(0),
-                Block::Work(1..6),
+                Block::Work(vec![1, 3, 4, 5]),
                 Block::Item(6),
                 Block::Status
             ]
         );
-        assert!(Block::Work(1..3).same(&Block::Work(1..6)));
+        assert!(Block::Work(vec![1]).same(&Block::Work(vec![1, 2])));
+    }
+
+    #[::core::prelude::v1::test]
+    fn what_a_subagent_does_stays_below_its_card() {
+        let tool = || Body::Tool(Tool::default());
+        let below = |id: &str, parent: &str| Item::new(id, Some(parent.into()), tool());
+        let items = [
+            item("a", tool()),
+            item("b", tool()),
+            below("b1", "b"),
+            below("a1", "a"),
+            item("answer", Body::Assistant { text: "I wait".into() }),
+            below("a1x", "a1"),
+            below("a2", "a"),
+            below("lost", "nowhere"),
+        ];
+        assert_eq!(
+            blocks(&items),
+            [
+                Block::Work(vec![0, 3, 5, 6, 1, 2]),
+                Block::Item(4),
+                Block::Work(vec![7]),
+                Block::Status
+            ]
+        );
     }
 
     #[::core::prelude::v1::test]

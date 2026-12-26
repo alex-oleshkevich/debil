@@ -75,45 +75,63 @@ pub fn split_files(diff: &str) -> Vec<(String, String)> {
     files
 }
 
-/// Rows of the new file, counted from 0.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Rows {
-    pub added: Vec<usize>,
-    /// The rows after lines that were removed without others in their place.
-    pub gone: Vec<usize>,
+/// One changed place of a file, as an editor shows it. Rows are counted from 0.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    /// The new lines, or where the ones that are gone have been.
+    pub rows: Range<usize>,
+    pub gone: Vec<String>,
+    /// `None` if it cannot be taken or put back on its own.
+    pub part: Option<Part>,
 }
 
 /// Where the diff of one file changed something.
-pub fn rows(diff: &str) -> Rows {
-    let mut rows = Rows::default();
-    let (mut row, mut added, mut gone) = (0, 0, 0);
-    let mut inside = false;
-    for line in diff.lines().chain(["@@"]) {
-        if (added, gone) != (0, 0) && !line.starts_with(['+', '-', '\\']) {
-            if added == 0 {
-                // Nothing follows at the end of the file.
-                let last = line.starts_with("@@");
-                rows.gone.push(if last { row.max(1) - 1 } else { row });
-            }
-            rows.added.extend(row - added..row);
-            (added, gone) = (0, 0);
-        }
+pub fn places(diff: &str) -> Vec<Place> {
+    let mut places: Vec<Place> = Vec::new();
+    let mut row = 0;
+    let (mut inside, mut open) = (false, false);
+    for line in diff.lines() {
         if let Some((_, range)) = line.split_once(" +").filter(|_| line.starts_with("@@")) {
             let range = range.split(' ').next().unwrap_or_default();
             let (start, count) = range.split_once(',').unwrap_or((range, "1"));
             // An empty side is numbered by the line before it.
             row = start.parse().unwrap_or(1) - usize::from(count != "0");
-            inside = true;
-        } else if inside {
-            match line.chars().next() {
-                Some('+') => (row, added) = (row + 1, added + 1),
-                Some('-') => gone += 1,
-                Some('\\') => {}
-                _ => row += 1,
+            (inside, open) = (true, false);
+            continue;
+        }
+        let sign = line.chars().next().unwrap_or(' ');
+        match sign {
+            _ if !inside => continue,
+            '\\' => continue,
+            '+' | '-' => {}
+            _ => {
+                (row, open) = (row + 1, false);
+                continue;
             }
         }
+        if !open {
+            open = true;
+            places.push(Place {
+                rows: row..row,
+                gone: vec![],
+                part: None,
+            });
+        }
+        let place = places.last_mut().expect("one is open");
+        if sign == '+' {
+            row += 1;
+            place.rows.end = row;
+        } else {
+            place.gone.push(line[1..].trim_end_matches('\r').to_owned());
+        }
     }
-    rows
+    let parts = parts(diff);
+    if parts.len() == places.len() {
+        for (place, part) in places.iter_mut().zip(parts) {
+            place.part = Some(part);
+        }
+    }
+    places
 }
 
 /// One run of added and removed lines, which can be taken or put back on its own.
@@ -261,6 +279,199 @@ pub fn parts(diff: &str) -> Vec<Part> {
     parts
 }
 
+/// The numbers of a line in the old and in the new file. A line that changed has only one.
+pub fn both_lines(diff: &str, old: bool, line: usize) -> (Option<usize>, Option<usize>) {
+    let alone = if old { (Some(line), None) } else { (None, Some(line)) };
+    let (mut at_old, mut at_new) = (0, 0);
+    for text in diff.lines().skip_while(|l| !l.starts_with("@@")) {
+        if text.starts_with("@@") {
+            let start = |sign: char| {
+                let number = text.split_once(sign).map_or("", |(_, rest)| rest);
+                let end = number.find(|c: char| !c.is_ascii_digit());
+                number[..end.unwrap_or(number.len())].parse().unwrap_or(1)
+            };
+            (at_old, at_new) = (start('-'), start('+'));
+            continue;
+        }
+        if text.starts_with('\\') {
+            continue;
+        }
+        let (removed, added) = (text.starts_with('-'), text.starts_with('+'));
+        let here = if old { at_old } else { at_new };
+        if here == line && !removed && !added {
+            return (Some(at_old), Some(at_new));
+        }
+        at_old += usize::from(!added);
+        at_new += usize::from(!removed);
+    }
+    alone
+}
+
+/// Whether a line of the old or the new file is in the diff.
+pub fn has_line(diff: &str, old: bool, line: usize) -> bool {
+    let hunks = diff.lines().filter(|l| l.starts_with("@@"));
+    let sign = if old { '-' } else { '+' };
+    hunks.filter_map(|l| l.split_once(sign)).any(|(_, rest)| {
+        let range = rest.split(' ').next().unwrap_or_default();
+        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+        let start: usize = start.parse().unwrap_or(0);
+        let count: usize = count.parse().unwrap_or(0);
+        (start..start + count).contains(&line)
+    })
+}
+
+/// The changed lines from one line of the view to another. A line is given by its number and
+/// whether it is one of the old file. With `alone` only lines of that file count.
+pub fn between(
+    diff: &str,
+    from: (bool, usize),
+    to: (bool, usize),
+    alone: bool,
+) -> std::collections::HashSet<(bool, usize)> {
+    let mut found = std::collections::HashSet::new();
+    let (mut old, mut new) = (0, 0);
+    // A selection may go up as well as down.
+    let (mut one, mut other) = (false, false);
+    for text in diff.lines().skip_while(|l| !l.starts_with("@@")) {
+        if text.starts_with("@@") {
+            let start = |sign: char| {
+                let number = text.split_once(sign).map_or("", |(_, rest)| rest);
+                let end = number.find(|c: char| !c.is_ascii_digit());
+                number[..end.unwrap_or(number.len())].parse().unwrap_or(1)
+            };
+            (old, new) = (start('-'), start('+'));
+            continue;
+        }
+        if text.starts_with('\\') {
+            continue;
+        }
+        let (removed, added) = (text.starts_with('-'), text.starts_with('+'));
+        let is = |place: (bool, usize)| match place.0 {
+            true => !added && place.1 == old,
+            false => !removed && place.1 == new,
+        };
+        one |= is(from);
+        other |= is(to);
+        if (one || other) && (removed || added) && (!alone || removed == from.0) {
+            found.insert((removed, if removed { old } else { new }));
+        }
+        if one && other {
+            return found;
+        }
+        old += usize::from(!added);
+        new += usize::from(!removed);
+    }
+    // One end is not in the diff, so nobody knows what was meant.
+    std::collections::HashSet::new()
+}
+
+/// Some changed lines of one file's diff as a part of their own. `None` if none of them changed,
+/// or if the file can only be taken as a whole. Lines are given as `lines_with` gives them.
+pub fn pick(diff: &str, wanted: impl Fn(bool, usize) -> bool) -> Option<Part> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in diff.split_inclusive('\n') {
+        match lines.last_mut() {
+            Some(last) if line.starts_with('\\') => last.push_str(line),
+            _ => lines.push(line.to_owned()),
+        }
+    }
+    let start = lines.iter().position(|l| l.starts_with("@@"))?;
+    let (header, body) = lines.split_at(start);
+    let has = |start: &str| header.iter().any(|l| l.starts_with(start));
+    if has("deleted file") || has("rename from") {
+        return None;
+    }
+    let (from, to) = (
+        header.iter().find(|l| l.starts_with("--- "))?,
+        header.iter().find(|l| l.starts_with("+++ "))?,
+    );
+    let same = to.replacen("+++ ", "--- ", 1).replacen("b/", "a/", 1);
+    // A new file has to be made first, but is there when lines are taken out of it.
+    let made = match has("new file") {
+        true => header.concat(),
+        false => format!("{from}{to}"),
+    };
+    let (mut take, mut undo) = (made, String::new());
+    let mut whole = true;
+    // How many lines the parts before have added, on the side that is made up.
+    let mut shift = [0_isize; 2];
+    let mut first = None;
+    let mut at = 0;
+    while at < body.len() {
+        let head = &body[at];
+        let number = |sign: char| -> usize {
+            let rest = head.split_once(sign).map_or("", |(_, rest)| rest);
+            let end = rest.find(|c: char| !c.is_ascii_digit());
+            rest[..end.unwrap_or(rest.len())].parse().unwrap_or(1)
+        };
+        let (mut old, mut new) = (number('-').max(1), number('+').max(1));
+        let (old_start, new_start) = (old, new);
+        let hunk = body[at + 1..].iter().take_while(|l| !l.starts_with("@@"));
+        let (mut forth, mut back) = (String::new(), String::new());
+        // Lines on the old and the new side of both patches.
+        let mut sizes = [0; 4];
+        let mut any = false;
+        let mut length = 0;
+        for line in hunk {
+            length += 1;
+            let (removed, added) = (line.starts_with('-'), line.starts_with('+'));
+            let place = if removed { old } else { new };
+            let chosen = (removed || added) && wanted(removed, place);
+            whole &= chosen || !(removed || added);
+            if chosen {
+                any = true;
+                first.get_or_insert((removed, place));
+            }
+            let context = format!(" {}", line.get(1..).unwrap_or("\n"));
+            let (kept, gone) = (line.clone(), String::new());
+            // What is not chosen has not happened in the one, and stays done in the other.
+            let (f, b) = match (chosen, removed, added) {
+                (true, ..) => (kept.clone(), kept),
+                (_, true, _) => (context, gone),
+                (_, _, true) => (gone, context),
+                _ => (context.clone(), context),
+            };
+            for (n, text) in [&f, &b].into_iter().enumerate() {
+                sizes[n * 2] += usize::from(text.starts_with([' ', '-']));
+                sizes[n * 2 + 1] += usize::from(text.starts_with([' ', '+']));
+            }
+            forth.push_str(&f);
+            back.push_str(&b);
+            old += usize::from(!added);
+            new += usize::from(!removed);
+        }
+        if any {
+            let range = |start: usize, count: usize| format!("{},{count}", start - usize::from(count == 0));
+            let moved = |start: usize, by: isize| start.saturating_add_signed(by).max(1);
+            take.push_str(&format!(
+                "@@ -{} +{} @@\n{forth}",
+                range(old_start, sizes[0]),
+                range(moved(old_start, shift[0]), sizes[1])
+            ));
+            undo.push_str(&format!(
+                "@@ -{} +{} @@\n{back}",
+                range(moved(new_start, -shift[1]), sizes[2]),
+                range(new_start, sizes[3])
+            ));
+            shift[0] += sizes[1] as isize - sizes[0] as isize;
+            shift[1] += sizes[3] as isize - sizes[2] as isize;
+        }
+        at += length + 1;
+    }
+    // Without any of its lines a new file is not there at all.
+    let undo = match whole && has("new file") {
+        true => header.concat() + &undo,
+        false => format!("{same}{to}{undo}"),
+    };
+    let (removed, line) = first?;
+    Some(Part {
+        line,
+        removed,
+        undo,
+        take: Some(take),
+    })
+}
+
 /// Lines that differ: those of the old text, and those of the new one in their place.
 pub fn changed_lines(old: &str, new: &str) -> Vec<(Range<usize>, Range<usize>)> {
     let diff = similar::TextDiff::from_lines(old, new);
@@ -319,6 +530,20 @@ mod tests {
     }
 
     #[test]
+    fn parts_of_two_hunks_and_a_whole_new_file() {
+        let text = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,3 @@\n a\n+b\n+c\n@@ -9 +11,2 @@\n x\n+y\n";
+        let part = pick(text, |_, _| true).unwrap();
+        assert!(part.take.unwrap().contains("@@ -9,1 +11,2 @@"));
+        assert!(part.undo.contains("@@ -9,1 +11,2 @@"));
+        let part = pick(text, |_, line| line != 2).unwrap();
+        assert!(part.take.unwrap().contains("@@ -9,1 +10,2 @@"));
+        assert!(part.undo.contains("@@ -10,1 +11,2 @@"));
+        let text = "diff --git a/f b/f\nnew file mode 100644\n--- /dev/null\n+++ b/f\n@@ -0,0 +1,2 @@\n+a\n+b\n";
+        assert!(pick(text, |_, _| true).unwrap().undo.contains("--- /dev/null"));
+        assert!(pick(text, |_, line| line == 1).unwrap().undo.contains("--- a/f"));
+    }
+
+    #[test]
     fn a_piece_stays_with_its_text() {
         let text = "one two three";
         let at = |after: &str| moved(&(4..7), text, after).map(|r| after[r].to_owned());
@@ -330,21 +555,24 @@ mod tests {
     }
 
     #[test]
-    fn changed_rows_are_those_of_the_new_file() {
+    fn changed_places_are_those_of_the_new_file() {
         let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\n";
         let of = |new: &str| {
-            let Rows { added, gone } = rows(&file_diff("a", Some(old), Some(new)));
-            (added, gone)
+            let found = places(&file_diff("a", Some(old), Some(new)));
+            assert!(found.iter().all(|place| place.part.is_some()));
+            let short = |place: Place| (place.rows, place.gone.concat());
+            found.into_iter().map(short).collect::<Vec<_>>()
         };
         assert_eq!(
             of("a\nB\nB2\nd\ne\nf\ng\nh\ni\nj\nk\nl\n"),
-            (vec![1, 2, 11], vec![])
+            [(1..3, "bc".into()), (11..12, "".into())]
         );
-        assert_eq!(of("a\nd\ne\nf\ng\nh\ni\nj\nk\n"), (vec![], vec![1]));
-        assert_eq!(of("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"), (vec![], vec![9]));
-        let new = rows(&file_diff("a", None, Some("one\ntwo")));
-        assert_eq!((new.added, new.gone), (vec![0, 1], vec![]));
-        assert_eq!(rows(&file_diff("a", Some("one\n"), Some(""))).gone, [0]);
+        assert_eq!(of("a\nd\ne\nf\ng\nh\ni\nj\nk\n"), [(1..1, "bc".into())]);
+        assert_eq!(of("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"), [(10..10, "k".into())]);
+        let new = places(&file_diff("a", None, Some("one\ntwo")));
+        assert_eq!((new[0].rows.clone(), &new[0].part), (0..2, &None));
+        let empty = places(&file_diff("a", Some("one\n"), Some("")));
+        assert_eq!((empty[0].rows.clone(), empty[0].gone.concat()), (0..0, "one".into()));
     }
 
     #[test]
@@ -358,5 +586,14 @@ mod tests {
         assert_eq!(stats(&changed), (1, 1));
         assert!(file_diff("a.txt", Some("one\n"), None).contains("+++ /dev/null"));
         assert_eq!(file_diff("a.txt", Some("x"), Some("x")), "");
+    }
+
+    #[test]
+    fn a_selection_can_go_up() {
+        let diff = "@@ -1,3 +1,4 @@\n a\n-b\n+B\n+C\n c\n";
+        let down = between(diff, (true, 2), (false, 3), false);
+        assert_eq!(down, [(true, 2), (false, 2), (false, 3)].into());
+        assert_eq!(between(diff, (false, 3), (true, 2), false), down);
+        assert!(between(diff, (false, 3), (false, 40), false).is_empty());
     }
 }

@@ -48,10 +48,29 @@ pub struct Ask {
 /// Answers what a server asks.
 #[derive(Default)]
 struct Person {
-    /// Only there during a tool call. Nothing is asked outside of one.
-    asks: Mutex<Option<UnboundedSender<Ask>>>,
+    /// One for each tool call that is on. Nothing is asked outside of one.
+    asks: Mutex<Vec<UnboundedSender<Ask>>>,
     /// Questions that wait for an answer.
     open: AtomicUsize,
+}
+
+/// A call whose questions reach the person. It may be dropped halfway.
+struct Asking<'a>(&'a Person, &'a UnboundedSender<Ask>);
+
+impl<'a> Asking<'a> {
+    fn new(person: &'a Person, asks: &'a UnboundedSender<Ask>) -> Self {
+        person.asks.lock().expect("not poisoned").push(asks.clone());
+        Self(person, asks)
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let mut all = self.0.asks.lock().expect("not poisoned");
+        if let Some(own) = all.iter().position(|other| other.same_channel(self.1)) {
+            all.remove(own);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -63,7 +82,8 @@ impl ClientHandler for Handler {
         request: ElicitRequestParams,
         _: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, ErrorData> {
-        let asks = self.0.asks.lock().expect("not poisoned").clone();
+        // Servers do not say which call a question belongs to.
+        let asks = self.0.asks.lock().expect("not poisoned").iter().rfind(|asks| !asks.is_closed()).cloned();
         let Some(asks) = asks else {
             return Ok(ElicitResult::new(ElicitationAction::Decline));
         };
@@ -334,11 +354,14 @@ impl Client {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let said = said.lock().expect("not poisoned");
                 let said = crate::process::strip_ansi(&String::from_utf8_lossy(&said));
-                let text = format!("{error}\n{}", said.trim()).trim_end().to_owned();
                 if matches!(error, ClientInitializeError::JsonRpcError(_)) {
-                    bail!(Refused(text));
+                    bail!(Refused(format!("{error}\n{}", said.trim()).trim_end().to_owned()));
                 }
-                bail!(text);
+                // Its own words say more than that the pipe is broken.
+                match said.trim() {
+                    "" => bail!("{error}"),
+                    said => bail!("{said}"),
+                }
             }
         };
         Self::ready(server, service, person, guard, said).await
@@ -468,13 +491,15 @@ impl Client {
         self.service.is_closed() || self.service.peer().is_transport_closed()
     }
 
-    pub async fn stop(self) {
-        let _ = self.service.cancel().await;
+    pub async fn stop(self: Arc<Self>) {
+        if let Some(client) = Arc::into_inner(self) {
+            let _ = client.service.cancel().await;
+        }
     }
 
     /// Calls a tool.
     pub async fn tool(
-        &mut self,
+        &self,
         name: &str,
         arguments: Value,
         asks: &UnboundedSender<Ask>,
@@ -483,10 +508,10 @@ impl Client {
         if let Value::Object(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
-        *self.person.asks.lock().expect("not poisoned") = Some(asks.clone());
+        let asking = Asking::new(&self.person, asks);
         let work = self.service.call_tool(params);
         let result = patient(work, &self.person.open).await;
-        *self.person.asks.lock().expect("not poisoned") = None;
+        drop(asking);
         let result = result??;
         let mut pictures = Vec::new();
         let mut text: Vec<String> = result
@@ -724,7 +749,7 @@ mod tests {
             path: "/".into(),
             scope: Scope::User,
         };
-        let mut client = Client::connect(&server, Path::new("/"), &Logins::new().0)
+        let client = Client::connect(&server, Path::new("/"), &Logins::new().0)
             .await
             .unwrap();
         assert_eq!(client.tools[0]["name"], "add");
@@ -739,7 +764,7 @@ mod tests {
         );
         let answer = answer.unwrap();
         assert_eq!((answer.text.as_str(), answer.good), ("accept", true));
-        client.stop().await;
+        Arc::new(client).stop().await;
     }
 
     #[cfg(unix)]
@@ -768,7 +793,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(client.tools[0]["name"], "add");
-        client.stop().await;
+        Arc::new(client).stop().await;
     }
 
     /// Reads one request and gives back its first line and its body.
@@ -855,6 +880,6 @@ mod tests {
         assert_eq!(sent, json!({ "file": "a.rs", "why": "it is slow" }));
         let error = client.prompt(&prompt, "").await.unwrap_err().to_string();
         assert!(error.contains("file"), "{error}");
-        client.stop().await;
+        Arc::new(client).stop().await;
     }
 }

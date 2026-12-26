@@ -279,6 +279,10 @@ pub struct SessionMeta {
     pub open: Vec<crate::event::Request>,
     pub queue_paused: bool,
     pub usage: Usage,
+    /// Work stops once the session has cost this many dollars.
+    pub limit: Option<f64>,
+    /// The last turn was stopped for that.
+    pub limit_hit: bool,
     pub last_turn: Option<LastTurn>,
     /// Set while a turn runs, so a crash is noticed on the next start.
     /// What the agent has to know before its first message, for a session that begins beside another.
@@ -461,6 +465,8 @@ impl Default for SessionMeta {
             open: vec![],
             queue_paused: false,
             usage: Usage::default(),
+            limit: None,
+            limit_hit: false,
             last_turn: None,
             about: None,
             preview: None,
@@ -663,12 +669,57 @@ impl Store {
                 std::fs::copy(context, self.session_dir(to).join(name))?;
             }
         }
-        Ok(())
+        copy_agents(&self.session_dir(from), &self.session_dir(to))
     }
+}
 
-    pub fn delete_session(&self, id: &str) -> Result<()> {
-        Ok(std::fs::remove_dir_all(self.session_dir(id))?)
+/// What subagents know, but not the copies of the project they work in.
+pub fn copy_agents(from: &Path, to: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(from.join("agents")).into_iter().flatten() {
+        let path = entry?.path();
+        let Some(name) = path.file_name().filter(|_| path.is_file()) else {
+            continue;
+        };
+        let mut known: serde_json::Value = read_json(&path).unwrap_or_default();
+        known["fork"] = serde_json::Value::Null;
+        std::fs::create_dir_all(to.join("agents"))?;
+        write_json(&to.join("agents").join(name), &known)?;
     }
+    Ok(())
+}
+
+/// Work of subagents that is nowhere else is kept. Tells where.
+pub fn delete_session(dir: &Path) -> Result<Vec<String>> {
+    let entries = std::fs::read_dir(dir.join("agents")).into_iter().flatten().flatten();
+    let paths: Vec<PathBuf> = entries.map(|entry| entry.path()).collect();
+    let known: Vec<serde_json::Value> =
+        paths.iter().filter(|path| path.is_file()).filter_map(|path| read_json(path)).collect();
+    let mut saved = Vec::new();
+    for copy in paths.iter().filter(|path| path.is_dir()) {
+        let own = |known: &&serde_json::Value| known["fork"]["root"].as_str().map(Path::new) == Some(copy);
+        let base = known.iter().find(own).and_then(|known| known["fork"]["base"].as_str());
+        match crate::git::rescue(copy, base) {
+            Ok(branch) => saved.extend(branch.map(|name| format!("the branch {name}"))),
+            // No branch can hold it, so the folder itself stays.
+            Err(error) => {
+                log::warn!("{} is kept: {error:#}", copy.display());
+                let name = copy.file_name().unwrap_or_default();
+                let place = dir.join("../../kept").join(name);
+                let kept = std::fs::create_dir_all(place.parent().unwrap_or(dir))
+                    .and_then(|_| std::fs::rename(copy, &place));
+                kept.with_context(|| format!("the work of a subagent in {} could not be saved", copy.display()))?;
+                saved.push(place.canonicalize().unwrap_or(place).display().to_string());
+                continue;
+            }
+        }
+        // Only so that git does not list it any more.
+        let gone = crate::git::Fork { root: copy.clone(), ..Default::default() };
+        let _ = crate::git::drop_fork(copy, &gone);
+    }
+    if dir.exists() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(saved)
 }
 
 #[cfg(test)]
@@ -804,7 +855,40 @@ mod tests {
         std::fs::write(&path, "{").unwrap();
         let lost = store.unreadable(&store.sessions());
         assert_eq!(lost, [store.session_dir(&meta.id)]);
-        store.delete_session(&meta.id).unwrap();
+        assert!(delete_session(&store.session_dir(&meta.id)).unwrap().is_empty());
         assert!(store.sessions().is_empty());
+    }
+
+    #[test]
+    fn the_work_of_a_subagent_outlives_the_session() {
+        let project = crate::git::tests::repo();
+        let project = project.path();
+        std::fs::write(project.join("a"), "1").unwrap();
+        crate::git::commit_all(project, "first").unwrap();
+        let session = tempfile::tempdir().unwrap();
+        let session = session.path().join("sessions/s");
+        let agents = session.join("agents");
+        let fork = |name: &str| crate::git::fork(project, &agents.join(name)).unwrap();
+        let (idle, busy) = (fork("copy-idle"), fork("copy-busy"));
+        write_json(&agents.join("agent-1.json"), &serde_json::json!({ "fork": busy })).unwrap();
+        std::fs::write(busy.dir.join("new"), "work").unwrap();
+        assert!(idle.dir.exists());
+        let saved = delete_session(&session).unwrap();
+        assert!(!session.exists() && saved.len() == 1, "{saved:?}");
+        let show = std::process::Command::new("git")
+            .current_dir(project)
+            .args(["show", &format!("{}:new", saved[0].trim_start_matches("the branch "))])
+            .output()
+            .unwrap();
+        assert_eq!(show.stdout, b"work");
+
+        // The project was moved, so git cannot open the copy.
+        let copy = agents.join("copy-lost");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join(".git"), "gitdir: /nowhere").unwrap();
+        std::fs::write(copy.join("new"), "work").unwrap();
+        let saved = delete_session(&session).unwrap();
+        assert!(!session.exists() && saved.len() == 1, "{saved:?}");
+        assert_eq!(std::fs::read(Path::new(&saved[0]).join("new")).unwrap(), b"work");
     }
 }

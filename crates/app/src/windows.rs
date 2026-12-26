@@ -74,6 +74,7 @@ pub fn set_up(
     });
     cx.on_action(|_: &Quit, cx| cx.defer(quit));
     cx.on_system_notification_response(answer);
+    crate::stop_window::watch(model.clone(), cx);
     if let Some(mut looking) = model.update(cx, |model, _| model.looking.take()) {
         cx.spawn(async move |cx| {
             while let Some(question) = looking.recv().await {
