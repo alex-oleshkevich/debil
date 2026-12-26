@@ -1,0 +1,53 @@
+# Compared with the documentation of Devin Desktop
+
+Every page of docs.devin.ai about the desktop app, its local agent and the files they share with the command line was read sentence by sentence
+(December 2026). The first comparison found about 510 statements that held, 280 where debil did something else and 370 that were missing (pages overlap,
+so many are counted twice). Most of both were built since. This page says what is **still** different or missing. The reasons are in
+[left-out-of-the-clone.md](issues/left-out-of-the-clone.md), what was tried by hand in [LIVE-TEST.md](LIVE-TEST.md).
+
+"Cloud" stands for what needs their service or an account there. It is not built, and nothing in the app pretends to do it.
+
+| Page | State | Still different or missing |
+|---|---|---|
+| introducing, getting-started, install | built | No packages: it is built from source. macOS and Windows were never tried. Imports font, theme and simple shortcuts of VS Code, Cursor and Windsurf, not extensions |
+| agent-command-center | built | Cloud: agents of others, handing over. Sessions are not locked while an agent works; a message steers it or waits. One setting for sorting and grouping, a filter for each workspace |
+| controls | mostly cloud | Rules, skills and hooks for the whole computer are read from `/etc/devin`. Policies of an organization are cloud |
+| devin-local/overview | built | Subagents of the built-in agent do not work in the background. No list of domains for the network of the sandbox. Agents work in a folder that is not trusted, without its hooks and servers |
+| devin-local/modes | built | Plans lie in the data folder of the app instead of `~/.devin/plans`. An extra mode "Autonomous" is a level of the sandbox here |
+| devin-local/permissions | built | An Ask rule always asks, also inside of the project. `permissions.allow` in a file of the project does not count, since others may have written it. One mode that asks before each edit is a rule (`Ask Edit(**)`) |
+| devin-local/worktrees | built | Lie in the data folder of the app |
+| devin-local/customizations | built | See the rows on the command line below |
+| devin-local/computer-use | partly | By pictures and coordinates, not through the accessibility tree; whole screen, not one program; Linux only, under Wayland only where the compositor lets programs do it (not GNOME and KDE) |
+| fusion, adaptive | built | No recommended pair and no prices, as other servers do not tell them. Tried with scripted models only |
+| models | built | Claude, Codex, ACP agents and every OpenAI-compatible server instead of their list. No prices |
+| acp, acp-custom | built | No conversation for subagents of the agent, no list of its old sessions, no signing out |
+| browser | built | No Design Mode and no full developer tools; "Inspect" writes the element into the console. It is a tab beside the session, not in the editor. In a remote session `localhost` is this computer |
+| quick-review | built | No single parts to take or reject inside of the editor; they are in the Changes tab |
+| changes, git, pull requests | built | No staging of single files (choose them while committing). GitHub only. Diff and answers to comments open on GitHub |
+| ai-commit-message | built | From the files that are chosen, not from what is staged |
+| tab, autocomplete | built | The chat is no context for it. Needs a model that you name |
+| command | built | No buttons above functions; the same entries are behind Ctrl+. |
+| terminal | built | The agent runs commands without a terminal, so aliases of the shell are missing. "Explain" and "Fix", Ctrl+I and "Add to chat" are there |
+| context-awareness, fast-context, devin-ignore | built | No index for searching by meaning: a subagent with the fast model searches. `.devinignore`, `.codeiumignore`, `.windsurfignore` and the global one are read |
+| remote-indexing | cloud | |
+| codemaps | built | Sharing is cloud |
+| deepwiki | built | Made by your own agent, for the project and for a symbol. No explanation while the mouse rests on a name |
+| advanced (ssh, dev containers) | built | No WSL, no Windows servers. Dev containers: no `forwardPorts`, `customizations`, dotfiles. Not on a server |
+| csharp-cpp, recommended-extensions | partly | Language servers that are installed are used; none is downloaded. No extensions, no debugger, no `tasks.json`, no CMake |
+| previews, cascade | built | Old names of the browser and of the local agent. Dictation runs on this computer (Whisper) instead of a service |
+| chat, plugins for other editors | not wanted | They are about JetBrains, Eclipse, Visual Studio and VS Code |
+| enterprise-policies, guide-for-admins | cloud | |
+| troubleshooting | built | Report without secrets, logs of each server and connection. Proxy and certificates come from the environment |
+| releases, changelog | built | What was announced there and concerns the local app was compared too. Missing: spelling, `files.exclude`, videos inside of the app |
+| cli: rules, skills, hooks, MCP, plugins | built | `optionalPlugins`, `forbiddenPlugins` and plugins named by a project are missing. Servers start with the first message, not before. The list of servers of a session works for the built-in agent only |
+| cli: configuration | partly | From `config.json` come hooks, servers, permissions and `read_config_from`. Model, theme, keys, proxy and attribution are settings of the app |
+| cli: subagents | partly | One after the other, not nested, not resumed. A profile of your own, its tools and its model work |
+| cli: sandbox | partly | Linux only. The network is all or nothing. It does not grow with an answer |
+
+## Better than the original
+
+- Works with your own accounts and models, and with folders on a server of yours over ssh. Nothing goes to a service of ours.
+- A way back everywhere: rejected changes, files put back, removed worktrees and "Done" can be undone.
+- One key for each question; a question can also be answered in the list, in the tray and in the notification of the system.
+- Shows only the changes of the agent of this session, also when several work in one folder, and warns about it.
+- Native window: no browser engine for the interface, menus, tray, keys that can be changed.

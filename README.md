@@ -1,5 +1,234 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # debil
 
-Created in [T3 Code](https://t3.codes).
+A desktop command center for coding agents, written in Rust with [GPUI](https://www.gpui.rs). It runs several
+agents side by side, shows which ones wait for you, and lets you look at what they changed.
+
+It is an independent take on [Devin Desktop](https://devin.ai/desktop) and shares no code, name or artwork with it.
+What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [docs/GRILLING.md](docs/GRILLING.md).
+
+![A session with the agent's changes beside it](docs/screenshots/changes.png)
+
+## What it does
+
+**Sessions**
+
+- Many at once, in tabs or side by side, grouped by time, project, status or folder. Child sessions are listed below their parent.
+  A page with all of them has a list, a board, and filters by status, workspace, pull request and agent.
+- Each works in your folder or in a git worktree of its own, and survives a restart.
+- Messages for a working agent are queued, or join the current turn. `/goal` keeps an agent going until something holds.
+- A side chat asks questions without disturbing the main agent.
+- `@` adds files, rules, codemaps, MCP servers, other sessions and the terminal. `/` runs skills and commands. Selected text goes into the message with Ctrl+L.
+- One session can work in several folders. Arena gives one task to several agents and keeps the result you pick.
+- Dictate messages. Whisper runs on this computer; its model (190 or 574 MB) is downloaded from huggingface.co after you agree.
+
+**Control**
+
+- Modes Code, Smart, Ask, Plan and Bypass. Approvals once, for the session or always, and a command can be changed before it runs.
+- Rules per folder: `Exec(cargo test)`, `Edit(src/**)`, `Fetch(example.com)`, `Outside(git push)` for commands that leave the sandbox. Deny wins over Ask,
+  and Ask over Allow.
+  Worktrees follow the rules of the folder they came from.
+- On Linux, commands of the built-in agent can run in a sandbox that lets them write only in the folder, and keeps them off the network
+  if you want. It is off until you choose it in the settings of the agent.
+- The built-in agent asks before it reads files that look like keys or passwords, and `.devinignore` keeps it out of others. A switch in its
+  settings makes it ask about every file Git ignores.
+- Changes with comments on lines, reject per file or per part, commit with a written message, and a quick review by another model.
+- Reject and going back leave your own edits alone where they can, and can be undone. Checkpoints with names to go back to.
+  Files can go back to how they were before a message.
+- The pull request of a session: checks, comments and failures, sent to the agent on a click. GitHub only, through `gh`.
+
+**Other computers**
+
+- Work in a folder on a server over ssh, in a running Docker container or in a dev container. The window stays here; files, agents,
+  git and the terminal are there. "Folder on a server…" and "Folder in a container…" are in the File menu, in Ctrl+K and behind the folder
+  button of a new session. See [docs/REMOTE.md](docs/REMOTE.md).
+
+**Models**
+
+- Fusion: a strong model leads and hands routine work to a cheaper one. Adaptive: a model is picked for every message.
+- Effort and fast mode where a model has them, remembered for each model.
+
+**Beside the session**
+
+- A browser where you can point at an element to talk about it. Agents can use it too: open pages, click, type, read the console.
+- Computer use: an agent looks at the screen and uses the mouse and keyboard, after you allow it.
+- A terminal that turns a description into a command, files with pictures, Mermaid diagrams, PDF, tables and sound, progress.
+- An IDE view with search, inline edits (Ctrl+I) and Tab completion, also away from the cursor, which is off for files in `.gitignore`
+  or `.devinignore`. Language servers you have installed add errors, completions, go to definition, rename, format and quick fixes.
+- Wiki and codemaps written from the project, automations on a schedule, plugins, skills, hooks, MCP servers and subagents in the formats of
+  Devin and Claude Code. Rules and skills of Cursor, Windsurf, Codex and others are read as well, and so are the MCP servers of Claude Code,
+  Cursor, OpenCode and Zed and the hooks of Claude Code; `read_config_from` in `~/.config/devin/config.json` or in `.devin/config.json`
+  of a project turns that off. Hooks run for API agents only, as Claude Code and Codex have their own.
+
+More pictures: [new session](docs/screenshots/home.png), [IDE view](docs/screenshots/editor.png), [browser](docs/screenshots/browser.png).
+
+## Agents
+
+| Kind | How it is connected | What you need |
+|---|---|---|
+| Claude | The protocol of the Claude Agent SDK, spoken to the `claude` CLI | `claude`, signed in |
+| Codex | The protocol of the Codex SDK, spoken to `codex app-server` | `codex`, signed in |
+| ACP | Agent Client Protocol version 1 over standard input and output | Any ACP agent, from the public registry or your own list |
+| OpenAI-compatible API | `/chat/completions` with streaming and tool calls, and a built-in agent loop | A base URL, a model, and a key if the server wants one |
+
+The request behind this project said "openapi like apis". That was read as OpenAI-compatible APIs, such as
+OpenAI, OpenRouter, Ollama, llama.cpp, vLLM and LM Studio. If OpenAPI documents were meant, see
+[docs/issues/openapi-specs-as-tools.md](docs/issues/openapi-specs-as-tools.md).
+
+The app never downloads agent programs, and signing in is left to each agent: in its own program, or for ACP on its request. Registry agents that come as npm or Python
+packages are started with `npx` or `uvx`, which fetch them. API keys are read from the environment or kept in the
+system keyring.
+
+### Modes
+
+| Mode | Claude | Codex | OpenAI-compatible API |
+|---|---|---|---|
+| Code | Edits freely in the folder, asks before most commands | Edits freely in the folder, asks before commands it does not trust | Edits freely in the folder, asks before every command |
+| Smart | Claude's auto mode decides | A second model decides | A small model decides |
+| Ask | Reads only | Reads only | Reads only |
+| Plan | Reads, then proposes a plan | Reads, then proposes a plan | Reads, then proposes a plan |
+| Bypass | Never asks | Never asks, no sandbox | Asks only to leave the sandbox |
+
+ACP agents bring their own modes. Claude and the API agent check every action against your rules. Codex and ACP
+agents decide for themselves when to ask, so there a rule only covers what they ask about.
+
+## Build
+
+Rust 1.100 or newer. On Debian or Ubuntu:
+
+```sh
+sudo apt install build-essential cmake pkg-config clang libclang-dev libssl-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-res0-dev libfontconfig-dev libasound2-dev \
+  libpipewire-0.3-dev libspa-0.2-dev libvulkan1 mesa-vulkan-drivers
+cargo run --release -- ~/projects/some-repo
+```
+
+A Vulkan driver is needed. The software one from Mesa works, just slower. The finished program needs `libasound.so.2` and
+`libpipewire-0.3.so.0` to start. Set `GGML_NATIVE=OFF` when you build for other computers: without it, speech recognition uses
+everything the processor of this one can do and may crash on an older one.
+
+Remote servers need a second program, `debil-server`. How to build it is in [docs/REMOTE.md](docs/REMOTE.md#building-the-server).
+
+```sh
+cargo test                                  # unit tests and all four protocols against fake agents
+cargo clippy --all-targets -- -D warnings
+```
+
+## Keys
+
+All of them can be changed under Settings, Keyboard shortcuts. Use Cmd instead of Ctrl on macOS.
+
+| Key | Action |
+|---|---|
+| Ctrl+K, Ctrl+Shift+P | Search commands, sessions and messages |
+| Ctrl+N | New session |
+| Ctrl+T, Ctrl+W | New tab, close tab |
+| Ctrl+P | Open a file by name |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next, previous tab |
+| Ctrl+Shift+N | New window |
+| Alt+Left, Alt+Right, or Ctrl+[ and Ctrl+] | Back, forward |
+| Ctrl+1 to Ctrl+7 | Agents, Editor, Wiki and the rest of the bar on the left |
+| Alt+J | Next session that waits for you |
+| Ctrl+G | Switch between agents and IDE |
+| Ctrl+Shift+D | Changes |
+| Ctrl+J | Terminal |
+| Ctrl+Alt+B | Right side |
+| Ctrl+B | Sidebar |
+| Ctrl+L | Add the selected text to the message |
+| Ctrl+I | Describe code or a command |
+| Ctrl+Shift+L | Copy a link to the session |
+| Ctrl+. | Next mode |
+| Ctrl+/ | Models |
+| Alt+Enter, Alt+Shift+Enter, Alt+Backspace | Allow, always allow, reject |
+| Ctrl+Shift+Backspace | Stop the agent |
+| Ctrl+Shift+E | Mark as done |
+| Alt+Up, Alt+Down | Previous, next session |
+| Ctrl+Shift+F | Find in files |
+| Ctrl+, | Settings |
+
+In the editor:
+
+| Key | Action |
+|---|---|
+| Tab, Ctrl+Right | Take the suggestion, or its next word |
+| F12, Shift+F12 | Go to the definition, find uses |
+| F2 | Rename |
+| Alt+O, Alt+G | Go to a symbol, go to a line |
+| Ctrl+Alt+V | Paste, fitted to the file |
+| Shift+Alt+F | Format |
+| Ctrl+. | Quick fixes on a problem |
+| Ctrl+[, Ctrl+] | Indent less, more |
+| Alt+H, Alt+L | Previous, next file the agent changed |
+
+In the browser Ctrl+F searches the page, Ctrl+P prints it into a file, and Ctrl with +, − and 0 changes its size. A right click on the back button shows the history.
+
+In the terminal most of these go to the shell. Ctrl+I, and Ctrl+L with a selection, do not.
+
+## Starting it
+
+```sh
+debil ~/projects/app            # a new session in this folder
+debil me@server:/home/me/app    # on a server
+debil docker:NAME:/work/app     # in a running container
+debil debil://session/ID        # a session, from Ctrl+Shift+L
+```
+
+If a window is open, it is used. `debil --mcp` is for agents: the app starts it to hand them its browser and other tools.
+
+A remote MCP server that wants a sign-in gets a button for it. If the server does not let programs register by themselves, add
+`"oauth": { "clientId": "…", "callbackPort": 8123 }` to its entry; `clientSecret`, `scopes` and `resource` go there, too. The names Devin
+has for them, such as `oauthClientId`, work as well. In all entries `${NAME}`, `${NAME:-other}` and `${file:~/key}` stand for a variable and
+for what is in a file. Servers that you add for yourself in one project go to `.devin/mcp_config.local.json`, which is kept out of git.
+
+## Files
+
+| Path | Content |
+|---|---|
+| `~/.config/debil/settings.json` | Settings and agents, without keys |
+| `~/.config/debil/rules.json` | Permission rules |
+| `~/.config/debil/acp/registry.json` | Your own ACP agents, in the format of the public registry |
+| `~/.local/share/debil` | Sessions and worktrees |
+| `.git/debil-undo` in a project | Files that Reject or going back replaced, for 30 days |
+
+`DEBIL_CONFIG_DIR` and `DEBIL_DATA_DIR` move them. `RUST_LOG=debug` prints what agents write to their error output.
+
+## Code
+
+`crates/core` has no user interface: agents, sessions, rules, storage and git. `crates/app` is the window.
+A new kind of agent is one file in `crates/core/src/provider`, which turns its protocol into the events in
+`crates/core/src/event.rs`.
+
+## Known gaps
+
+What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs/LIVE-TEST.md). Open work is in
+[docs/issues](docs/issues).
+
+**Not proven**
+
+- Codex with a real model. The test account is out of quota until 27 December 2026, so Codex ran against a mock model server.
+- macOS and Windows. Nothing was compiled for them.
+- Remote servers far away or on a slow line, a laptop that sleeps, and arm64. A container on the same computer was used.
+- On Wayland: a click on a notification, dropping files, input methods.
+- Dictation with a real microphone and with the larger model.
+- Effort and fast mode with real accounts.
+- Pull requests with the real `gh`; a stand-in answered instead.
+- Computer use, edits away from the cursor, Fusion and Adaptive with real models. A scripted one was used.
+- [Computer use on GNOME and KDE](docs/issues/computer-use.md) with Wayland does not work yet.
+- An ACP agent that wants a sign-in first. The question appears, but no sign-in was finished.
+- Hosted OpenAI-compatible services. A local llama.cpp server was used.
+
+**By design, for now**
+
+- The sandbox is only for the built-in agent and only on Linux, and commands in it can still read your files. See
+  [its limits](docs/issues/sandbox-for-api-agent.md).
+- Rules do not bind Codex and ACP agents beyond what they ask about. An `Edit` rule also does not stop a shell command
+  from writing the same file.
+- Rules, skills and subagents of a project are told to API agents, Claude Code and Codex (which has no use for subagents). Agents over ACP only
+  know what they find themselves.
+- MCP sign-ins are renewed for the built-in agent. Others keep the token they were started with until the session is started again.
+- Some ACP agents start in a mode that approves actions by itself. The app only replaces modes that approve
+  everything, so look at the mode button.
+- Programs an agent started itself can survive if the app is killed hard.
+- Anthropic's terms for using a Claude subscription from other programs should be read before sharing this app. See
+  [docs/issues/claude-terms.md](docs/issues/claude-terms.md).
+
+What the original has and this does not is in [docs/issues/left-out-of-the-clone.md](docs/issues/left-out-of-the-clone.md).

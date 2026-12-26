@@ -1,0 +1,192 @@
+# Live test
+
+## Third version, 25 and 26 December 2026
+
+Every feature was gone through again, the normal way and the ways it can fail. Linux, X11 (Xvfb with a software renderer), debug builds,
+the real window with injected mouse and keyboard; where it matters, with a real pointer. Wayland (Weston) has its own row.
+**Most runs used scripted models and stand-ins** (a `/chat/completions` server, `codex app-server`, an ACP agent, `gh`), because only they
+can be made to fail on purpose. The window and the agents' protocols are tested by that, not how well a model works.
+
+**With a real model (Claude Haiku 5.5, signed in as usual):** an edit and a command with their questions, an answer with a diagram, plan mode with
+a changed plan and Implement, three sessions at once, Changes, a written commit message, commit, Quick review with findings, a subagent, questions,
+Stop during a command, the `claude` process killed and the session continued, a page opened and described in the browser of the app, effort "Low".
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Sessions | list, board, filters, search in titles and messages, folders by dragging, tabs, two beside each other, several windows, restart | no result, damaged files of the app, the same session opened twice, quitting while an agent works |
+| Message box | `@`, `/`, queue, joining a turn, `/goal`, `/btw`, `/compact`, `/plan` | empty answer, HTTP 401, 429 and 500 with retries, "Try again" |
+| Permissions | once, for the session, always; rules by form; commands changed by hand or by description; Smart; Bypass | Deny inside of `if`, redirections and `env`; broken `rules.json`; reviewer that does not answer; writing outside the folder |
+| Changes and git | single parts and files, Undo and Redo, checkpoints, commit | file changed meanwhile, refused by a hook, merge conflict, another agent at work there |
+| Pull request (stand-in for `gh`, real git) | open, draft, checks, comments, merge | refused form, refused push, failed checks, merge after somebody pushed |
+| Arena, worktrees | two models, one kept, the other on its branch | setup script that fails, worktree removed with changes in it |
+| Editor | Python, TypeScript, Rust; completion, rename, uses, quick fixes, formatting, Ctrl+I, Tab and the next edit, search in files | conflict on disk, taken names, a server that cannot read the project, a model that fails |
+| Files of other kinds | tables, PDF, pictures (also larger, copied to another program), sound, Markdown, Mermaid | damaged ones of each kind; a film opens in another program |
+| Browser | 20 actions of the agent and the menus of the person | missing page, refused port, `file://`, dialogs, another site, a browser that does not start |
+| Terminal | several, a command from a description, Ctrl+C | ended shell |
+| Codemaps, wiki, automations | made, followed, run on time | useless answer of the model, wrong time, run that waits for a yes |
+| Rules, skills, workflows, hooks, plugins, subagents | read from the project and from home | wrong matcher, hook that hangs or refuses, unreadable skill, folder that is not trusted |
+| MCP | tools, forms, sign-in with OAuth, several servers | server that does not start or comes later, missing variable, form declined |
+| ACP and Codex (stand-ins) | questions of each kind, plans, pictures, subagents | agent that dies, broken picture, sign-in cancelled |
+| Server over ssh (a container), dev container | sessions, edits, terminal, port, own part copied to it | changed host key, wrong password, no key, refused port, a cut copy, server part killed, git that does not trust the folder |
+| Computer use | click, type, keys in another program, each with its question | Escape stops it, windows of debil are refused, a click outside of the picture |
+| Voice | download, dictation through a virtual microphone | no microphone |
+| Settings, shortcuts, tray, notifications | every page; answers from the notification | wrong values, taken shortcuts |
+| Wayland (Weston) | own window buttons, moving, resizing, menus, `@`, terminal, editor, copy and paste | closing with an unsaved file |
+
+More than a hundred faults were found by this and by reading the code against the documentation, and mended. Those that hurt most:
+
+- Commands such as `rm` and `mv` ran without a question in Code mode with Claude.
+- After most dialogs, and after moving the window, the keyboard went nowhere or into the wrong field.
+- A session showed the changes of its neighbours in the same folder as its own.
+- Whoever allowed computer use took the keyboard away from the other program, so nothing could be typed there.
+- The turning circle drew the whole window 60 times a second.
+- A page action called "run" was shown as "Listed the open pages".
+- After GitHub refused a pull request, the form could not be sent again.
+
+**Not tried, still:** Codex with a real model (no quota until 27 December 2026); the real `gh`; a server far away or on a slow line, a laptop that
+sleeps, arm64; macOS and Windows; computer use on GNOME and KDE; a real microphone and the exact voice model; hosted OpenAI-compatible services;
+a finished sign-in of an ACP agent; Fusion, Adaptive, Tab and computer use with real models; fast mode with a real account; on Wayland a
+click on a notification, dropping files and input methods; the browser with its own sandbox.
+
+## The parts from TASKS.md, 25 December 2026
+
+Debug builds in the real window with injected input. X11 with Xvfb unless Wayland is named. **Most models were
+scripted** again, so this shows that the parts work and not how well a model uses them. Real Claude Haiku used the browser and an MCP server.
+
+| Part | Seen working | Not tried |
+|---|---|---|
+| Wayland (Sway) | window, menus, clipboard, pasted files, scaling, notifications appear, computer use, start with a folder | click on a notification, dropping files, input methods, voice with sound |
+| Keyring | a key saved in gnome-keyring and read again after the app was started again | sign-ins of MCP servers kept there |
+| Changes | reject one part of a file | |
+| Browser as a tool | Claude (real) and Codex (mock model) through `debil --mcp`, console, requests, right-click history | ACP agents, in tests only |
+| Several folders, pictures, copied session link | yes | several folders with a real Codex model |
+| MCP | sign-in with OAuth, questions from a server, `@mcp:` | a server of a real company |
+| Pull request | state, checks, comments to the agent, with a stand-in for `gh` | the real GitHub |
+| Arena | two agents, one kept | |
+| Sandbox | writing outside and the network are stopped, one command allowed outside | macOS, Windows |
+| Edits away from the cursor | suggested and taken | a real model |
+| Remote server, container, dev container | sessions, editing, terminal, language server, killed server | a far server, a laptop that sleeps, arm64 |
+| Language servers | Python, TypeScript 7, Rust | Go, C and C++ |
+| Mermaid, PDF | in answers and in files, also broken ones | |
+| Computer use | question first, screenshots, clicks and typing in another program, refused in the app's own window | GNOME, KDE, several screens, scale other than 1, real model |
+| Voice | download with progress and cancel, English word for word, Russian almost without mistakes, silence, no microphone | a real microphone, the exact model, speed on an idle computer |
+| Hooks and plugins | off without trust, on with it, context, blocking; install from git, update, switch, remove | |
+| Keys | always allow (Alt+Shift+Enter), Ctrl+Shift+P, `/plan` with a picture | |
+| Rules and skills of other tools | CLAUDE.md, Cursor rules and `.claude/skills` in the lists | |
+
+Speech took 5 to 13 seconds for 11 seconds of sound on a computer that was busy with other work.
+
+**Bugs found on the way, all fixed**
+
+- Thirteen reviews, one per feature, found over 100 problems. The worst three lost work: "Reject all" also removed changes from before the
+  session, rejecting a renamed file deleted it, and removing a worktree left the session comparing with the wrong state.
+- `/plan` with a text ended the app.
+- On a server without the package `ca-certificates` the built-in agent reached no model at all, not even over plain HTTP.
+- "Change more…" on an inline edit forgot the original code, so Reject could not bring it back.
+- Pasting copied files on Wayland put `file://…` into the message.
+- The popover of a problem stayed over the code.
+- Output of a SessionStart hook in plain text did not reach the agent.
+
+## Second version, 25 December 2026
+
+Linux, X11 (Xvfb with a software renderer), debug build, real window with injected mouse and keyboard input, compared with
+frames of the current Devin Desktop. **Most runs used a scripted model** behind a local `/chat/completions` server, so
+they prove the window and the agent loop and say nothing about how good answers are.
+
+**With a real model:** Claude Haiku 5.5 in a new worktree. It changed two files, followed a project rule, asked for two
+approvals and ran the tests. A child session of it answered as well.
+
+**With the scripted model, all passed at the end:**
+
+- queue, joining a turn, Stop, `/goal`, a side chat, a child session, duplicate and copy
+- adding selected text from an answer, the editor and the terminal to the message; `@terminal`; a plugin skill
+- Changes: comment on a line, written commit message, commit, reject a file, mark as seen; Quick Review
+- browser: pages, zoom, page sizes, find, pointing at an element, links from a conversation; clearing cookies in a
+  test with a real Chrome
+- terminal, and a command written from a description
+- IDE view: search, file finder, inline edit, Tab completion
+- wiki, codemaps, automations with "run now", plugin install, all settings pages, both themes
+- all sessions: mark as done, delete dialog; message search; grouping by status; tabs; split view
+
+**Not tried:** Codex with a real model, a finished sign-in of an ACP agent, macOS, Windows, hosted OpenAI-compatible services. `agy acp` (Antigravity) starts and asks for its sign-in, which only its owner can do.
+
+The browser tests ran Chrome without its own sandbox, because the test container has none. Only the test script did that;
+the app never turns it off.
+
+**Bugs found on the last round, all fixed**
+
+- "Find on page" left the focus in the message box, so the search text was sent to the agent.
+- File links in the wiki did nothing.
+- After a restart the model list of an older session stayed empty.
+- In the IDE view the right side of a session squeezed the conversation to a strip.
+- A command or commit message that ended in a backtick lost it.
+- A goal was not worked on while older messages were held back.
+- Inline edits and terminal commands went to the agent of the New session page and not to the one of the session.
+
+**Bugs found by a second review by another agent, then confirmed and fixed**
+
+- After a Quick Review with another model, a session on its default model stayed on the review model.
+- Once a paused queue was emptied by hand, later messages were never sent on their own.
+- The up and down keys overwrote an earlier message that had been brought back and changed.
+- `/goal` lost what `@terminal` and other mentions stand for.
+- A finished goal was not saved, so it came back after a restart.
+- The settings offered `Fetch(…)` rules, but they were refused.
+
+Repeating the test in the window found two more, fixed as well: a page opened from a link could stay blank, and the model
+list of Quick Review was empty until the model picker had been opened once.
+
+## First version, 24 December 2026
+
+Linux, X11 (Xvfb with a software renderer), release build. Everything went through the real window
+with injected mouse and keyboard input, against a small git repository. The numbered steps are those agreed in
+[GRILLING.md](GRILLING.md).
+
+The app was rebuilt many times on the way, because the test found bugs. At the end the steps were repeated on the last
+two builds, which differ only in when transcript rows are saved and in the label "Stopped". Two parts were seen only on
+earlier builds: allowing a command of Claude, and resuming the ACP session after a restart. `cargo test` and clippy
+pass on the final code.
+
+| # | Step | Agent used | Result |
+|---|---|---|---|
+| 1 | Streamed reply, one command allowed, one denied, file changed on disk | Claude, real Haiku | passed |
+| 2 | Restart, reopen, still remembers | Claude | passed |
+| 3 | Stop during a turn with a queued message, queue stays paused | Claude | passed |
+| 4 | Approve, deny, stop, resume after restart | Qwen Code from the ACP registry, local model | passed |
+| 5 | Tool loop that edits a file and runs a command | Built-in API agent, llama.cpp with Qwen3.5 4B | passed |
+| 6 | Command and file approval, bypass, real quota error | Real `codex` program with a mock model server; the real login for the quota error | passed |
+| 7 | Sessions in Running, Blocked and Ready at the same time | Claude and local model | passed |
+| 8 | Worktree session, changes, quick review, commit | Claude | passed |
+| 9 | A Deny rule stops an edit in Code mode | Claude | failed in a worktree at first, fixed, then passed |
+| 10 | `kill -9` of the app | Claude, Codex, Qwen Code | passed, no process was left and the history came back |
+| 11 | 5,000 items: scroll and type while streaming | Claude | passed, 170 MB, same load as a short session |
+
+Also tried: Plan mode with approval, Smart mode, duplicating a session, changing a command before it runs, two
+sessions side by side, saving in the editor, the terminal, both themes, and a Claude session with the user's own hooks
+and MCP servers.
+
+### Differences from the plan
+
+- Step 4 named `muse` and `omp`. Both start, list their models and show their errors, but neither reached a model: one
+  has a billing problem, the other uses the same key. Qwen Code took their place.
+- In step 6 the first command ended with exit code 1, because the test container does not allow the sandbox Codex uses.
+  In Bypass mode the command ran.
+
+### Bugs the test found, all fixed
+
+- Rules of a folder did not apply to its worktrees, and "always allow" was saved for the worktree only.
+- With ACP agents that offer lasting permissions first, "Always allow" was the highlighted button.
+- A command changed by a person was shown as the original one, and Claude was not told about the change.
+- After changing a command, keyboard shortcuts stopped working until the next click.
+- Codex reuses item numbers, so a new turn overwrote older replies.
+- An empty command from a small model asked for approval.
+- A command that was running when the app was killed was missing from the history.
+- Enter started a session without a model, and the only model of a local server was not always picked.
+- The worktree checkbox and Bypass mode carried over to the next session.
+- The editor pushed a second session out of the window.
+- Smaller things: line breaks lost in replies, errors told twice, edit approvals without the file name, refused ACP calls
+  shown as failed.
+
+### Not explained
+
+Once, text typed right after opening the New session page was lost. Eight repeats, among them the exact same clicks, all
+worked. See [issues/lost-typing.md](issues/lost-typing.md).

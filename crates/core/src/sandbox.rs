@@ -1,0 +1,398 @@
+//! Limits what commands of the API agent can do, through Landlock on Linux.
+//!
+//! Commands may read everything that no rule forbids, but write only in the folders of the
+//! session and in a temporary folder of their own. Services that listen on local sockets, such as Docker, are out
+//! of reach, since they would do things for the command that it may not do itself.
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    #[default]
+    Off,
+    /// Writes only in the folders of the session. Commands still ask first.
+    Files,
+    /// No network either, so commands do not have to ask if the kernel can block all of it.
+    Offline,
+}
+
+/// What the commands of one session may do.
+pub struct Sandbox {
+    pub level: Level,
+    /// What commands cannot read, outside the folders of the session.
+    pub hidden: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+    /// The repositories of these folders.
+    stores: Vec<PathBuf>,
+    /// Stands in for the shared temporary folder and is deleted with this value.
+    temp: PathBuf,
+}
+
+const DEVICES: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+    "/dev/ptmx",
+    "/dev/pts",
+];
+
+impl Sandbox {
+    pub fn new(level: Level, folders: &[PathBuf], more: &[PathBuf]) -> Result<Self> {
+        let temp = std::env::temp_dir().join(format!("debil-commands-{}", uuid::Uuid::new_v4()));
+        let mut write = folders.to_vec();
+        // A worktree keeps its commits in the repository it was made from.
+        let stores = folders.iter().filter_map(|dir| crate::git::store(dir));
+        let stores: Vec<PathBuf> = stores.collect();
+        write.extend_from_slice(&stores);
+        write.extend_from_slice(more);
+        write.push(temp.clone());
+        let sandbox = Self {
+            level,
+            hidden: vec![],
+            write,
+            folders: folders.to_vec(),
+            stores,
+            temp,
+        };
+        std::fs::create_dir(&sandbox.temp)?;
+        Ok(sandbox)
+    }
+
+    /// Whether commands can send nothing away, so that nobody has to be asked. Older kernels
+    /// let name lookups and local services through.
+    pub fn is_tight(&self) -> bool {
+        self.level == Level::Offline && blocks_all()
+    }
+
+    /// The files from which git and agents take commands that they run later.
+    fn control(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = Vec::new();
+        for store in &self.stores {
+            files.extend([store.join("config"), store.join("config.worktree")]);
+            files.extend(entries(&store.join("hooks")));
+        }
+        for folder in &self.folders {
+            files.push(folder.join(".mcp.json"));
+            for name in crate::safety::AGENTS {
+                let found = entries(&folder.join(name)).into_iter();
+                files.extend(found.filter(|path| crate::safety::is_control(path)));
+            }
+        }
+        let read = |path: PathBuf| Some((path.clone(), std::fs::read(path).ok()?));
+        files.into_iter().filter_map(read).collect()
+    }
+
+    pub fn watch(&self) -> Watch {
+        Watch(self.control())
+    }
+
+    /// Which of these files are different now, with a diff of them.
+    pub fn changed(&self, before: &Watch) -> (Vec<PathBuf>, String) {
+        let now = self.control();
+        let (mut paths, mut diffs) = (Vec::new(), String::new());
+        let mut names: Vec<&PathBuf> = before.0.keys().chain(now.keys()).collect();
+        names.sort();
+        names.dedup();
+        for path in names {
+            let (old, new) = (before.0.get(path), now.get(path));
+            let config = path.file_name().is_some_and(|name| {
+                name.to_string_lossy().starts_with("config")
+                    && self.stores.iter().any(|s| path.parent() == Some(s))
+            });
+            // Git itself notes branches there all the time.
+            let programs =
+                |text: Option<&Vec<u8>>| crate::git::programs_in(text.map_or(&[], Vec::as_slice));
+            if old == new || config && programs(old) == programs(new) {
+                continue;
+            }
+            let text = |t: Option<&Vec<u8>>| t.map(|t| String::from_utf8_lossy(t).into_owned());
+            let shown = path.display().to_string();
+            let (old, new) = (text(old), text(new));
+            diffs += &crate::diff::file_diff(&shown, old.as_deref(), new.as_deref());
+            paths.push(path.clone());
+        }
+        (paths, diffs)
+    }
+
+    /// For the model, so it knows why something fails.
+    pub fn about(&self) -> String {
+        format!(
+            " Commands run in a sandbox: they can write only in the working folders and in $TMPDIR (not \
+             in /tmp){}. If a command cannot work that way, run it again with outside_sandbox set to \
+             true, and the user is asked.",
+            match self.level {
+                Level::Offline => ", and have no network, not even to localhost",
+                _ => "",
+            }
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn apply(&self, command: &mut tokio::process::Command) -> Result<()> {
+        use landlock::{
+            ABI, Access as _, AccessFs, AccessNet, CompatLevel, Compatible as _, PathBeneath,
+            PathFd, Ruleset, RulesetAttr as _, RulesetCreatedAttr as _, Scope,
+        };
+        use std::os::fd::{AsRawFd as _, OwnedFd};
+        // Older kernels let files be cut to nothing or have no rules for connections. What came
+        // later is used where it exists.
+        let newest = ABI::V10;
+        let hides = !self.hidden.is_empty();
+        let mut rules = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessFs::from_write(ABI::V3))?;
+        if self.level == Level::Offline {
+            rules = rules.handle_access(AccessNet::ConnectTcp)?;
+        }
+        if hides {
+            rules = rules.handle_access(AccessFs::ReadFile)?;
+        }
+        rules = rules
+            .set_compatibility(CompatLevel::BestEffort)
+            .handle_access(AccessFs::from_write(newest))?
+            .scope(Scope::from_all(newest))?;
+        if self.level == Level::Offline {
+            rules = rules.handle_access(AccessNet::ConnectSendUdp)?;
+        }
+        let mut rules = rules.create()?;
+        let devices = DEVICES.iter().map(Path::new);
+        for path in self.write.iter().map(PathBuf::as_path).chain(devices) {
+            let Ok(place) = PathFd::new(path) else {
+                continue;
+            };
+            let access = if path.is_dir() {
+                AccessFs::from_write(newest)
+            } else {
+                AccessFs::from_file(newest) & AccessFs::from_write(newest)
+            };
+            rules = rules.add_rule(PathBeneath::new(place, access))?;
+        }
+        if hides {
+            let own = self.write.iter().cloned();
+            for path in around(&self.hidden).into_iter().chain(own) {
+                if let Ok(place) = PathFd::new(&path) {
+                    rules = rules.add_rule(PathBeneath::new(place, AccessFs::ReadFile))?;
+                }
+            }
+        }
+        let Some(rules): Option<OwnedFd> = rules.into() else {
+            bail!("the kernel did not take the rules of the sandbox");
+        };
+        command.env("TMPDIR", &self.temp);
+        // Only plain system calls are safe between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                let fd = rules.as_raw_fd();
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::syscall(libc::SYS_landlock_restrict_self, fd, 0) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn apply(&self, _: &mut tokio::process::Command) -> Result<()> {
+        bail!("the sandbox only works on Linux")
+    }
+}
+
+/// Files from which programs take commands, as they were before something ran.
+pub struct Watch(BTreeMap<PathBuf, Vec<u8>>);
+
+impl Watch {
+    pub fn restore(&self, paths: &[PathBuf]) -> Result<()> {
+        for path in paths {
+            // Never through a link that was put there.
+            if path.symlink_metadata().is_ok() {
+                std::fs::remove_file(path)?;
+            }
+            if let Some(old) = self.0.get(path) {
+                std::fs::write(path, old)?;
+                #[cfg(unix)]
+                if path.parent().is_some_and(|dir| dir.ends_with("hooks")) {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn entries(dir: &Path) -> Vec<PathBuf> {
+    let list = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    list.map(|entry| entry.path()).collect()
+}
+
+/// Everything but these places, in as few pieces as possible. What appears later beside one of
+/// them is missing, which is the safe side.
+fn around(hidden: &[PathBuf]) -> Vec<PathBuf> {
+    let (mut open, mut left) = (Vec::new(), vec![PathBuf::from("/")]);
+    while let Some(path) = left.pop() {
+        if hidden.iter().any(|h| path.starts_with(h)) {
+            continue;
+        }
+        match hidden.iter().any(|h| h.starts_with(&path)) {
+            // A link would open what it leads to. That has a path of its own.
+            true => left.extend(entries(&path).into_iter().filter(|p| !p.is_symlink())),
+            false => open.push(path),
+        }
+    }
+    open
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.temp);
+    }
+}
+
+/// How much the kernel can do; 0 or less if nothing.
+#[cfg(target_os = "linux")]
+fn version() -> i64 {
+    const VERSION: libc::c_uint = 1;
+    let none = std::ptr::null::<u8>();
+    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, none, 0usize, VERSION) }
+}
+
+/// Whether the kernel can cut commands off from everything: connections, name lookups and the
+/// services on local sockets.
+pub fn blocks_all() -> bool {
+    #[cfg(target_os = "linux")]
+    return version() >= 10;
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Why a level cannot be used on this computer, if so.
+pub fn problem(level: Level) -> Option<&'static str> {
+    if level == Level::Off {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match version() {
+            ..=0 => Some("This kernel has no Landlock, which the sandbox needs."),
+            1..=2 => Some("The sandbox needs Linux 6.2 or newer."),
+            3 if level == Level::Offline => Some("Blocking the network needs Linux 6.7 or newer."),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    Some("The sandbox only works on Linux.")
+}
+
+/// Whether a failed command looks as if the sandbox stopped it.
+pub fn looks_blocked(output: &str) -> bool {
+    const SIGNS: &[&str] = &[
+        "Permission denied",
+        "Operation not permitted",
+        "Read-only file system",
+        "Could not resolve host",
+        "Could not connect to",
+        "Failed to connect",
+        "Temporary failure in name resolution",
+        "Network is unreachable",
+        "EACCES",
+        "EPERM",
+        "error sending request",
+    ];
+    SIGNS.iter().any(|sign| output.contains(sign))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn commands_stay_in_their_folders_and_off_the_network() {
+        if let Some(problem) = problem(Level::Offline) {
+            eprintln!("skipped: {problem}");
+            return;
+        }
+        let (work, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(other.path().join("a.txt"), "old").unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = other.path().join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let out = other.path().display().to_string();
+        let run = async |level, line: &str| {
+            let sandbox = Sandbox::new(level, &[work.path().into()], &[]).unwrap();
+            crate::process::run_shell(
+                line,
+                work.path(),
+                &[],
+                Some(&sandbox),
+                std::time::Duration::from_secs(20),
+                10_000,
+            )
+            .await
+            .unwrap()
+        };
+        for level in [Level::Files, Level::Offline] {
+            let good = run(
+                level,
+                &format!(
+                    "set -e; echo hi >b.txt; mkdir -p d; mv b.txt d/; cat {out}/a.txt >/dev/null; \
+                     echo x >$TMPDIR/t; (echo pipe | cat)"
+                ),
+            )
+            .await;
+            assert_eq!((good.code, good.text.trim()), (Some(0), "pipe"));
+            for bad in [
+                format!("echo new >{out}/a.txt"),
+                format!(": >{out}/a.txt"),
+                format!("truncate -s0 {out}/a.txt"),
+                format!("rm {out}/a.txt"),
+                format!("mv {out}/a.txt ."),
+                format!("ln -s {out} link && echo new >link/a.txt"),
+                format!("bash -c 'touch {out}/new'"),
+                format!("kill {}", std::process::id()),
+            ] {
+                let result = run(level, &bad).await;
+                assert_ne!(result.code, Some(0), "{bad}: {}", result.text);
+                assert!(looks_blocked(&result.text), "{bad}: {}", result.text);
+                let _ = std::fs::remove_file(work.path().join("link"));
+            }
+        }
+        let (repo, trees) = (crate::git::tests::repo(), tempfile::tempdir().unwrap());
+        std::fs::write(repo.path().join("a"), "1").unwrap();
+        crate::git::commit_all(repo.path(), "first").unwrap();
+        let tree = crate::git::create_worktree(repo.path(), trees.path(), "x").unwrap();
+        let fence = Sandbox::new(Level::Offline, std::slice::from_ref(&tree.path), &[]).unwrap();
+        let line = "echo 2 >a && git commit -qam second && ! touch ../../out";
+        let time = std::time::Duration::from_secs(20);
+        let done = crate::process::run_shell(line, &tree.path, &[], Some(&fence), time, 9999).await;
+        let done = done.unwrap();
+        assert_eq!(done.code, Some(0), "{}", done.text);
+        // Only newer kernels can do this, and it takes a program that can talk to a socket.
+        let talk = format!(
+            "python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{}\")'",
+            socket.display()
+        );
+        let can = std::process::Command::new("sh")
+            .args(["-c", &talk])
+            .status();
+        if version() >= 9 && can.is_ok_and(|s| s.success()) {
+            assert_ne!(run(Level::Files, &talk).await.code, Some(0));
+        }
+        let port = server.local_addr().unwrap().port();
+        let connect = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+        assert_eq!(run(Level::Files, &connect).await.code, Some(0));
+        assert_ne!(run(Level::Offline, &connect).await.code, Some(0));
+        assert_eq!(std::fs::read(other.path().join("a.txt")).unwrap(), b"old");
+        assert!(!other.path().join("new").exists());
+    }
+}

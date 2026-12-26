@@ -1,0 +1,306 @@
+//! Keyboard shortcuts, and what a person changed about them.
+
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::*;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+/// What the parts the window is made of bind by themselves.
+struct Kit(Vec<KeyBinding>);
+
+impl Global for Kit {}
+
+pub enum Keys {
+    /// Those of an action, by its name. They can be changed.
+    Of(&'static str),
+    /// Part of how text is written.
+    Fixed(&'static str),
+}
+use Keys::{Fixed, Of};
+
+/// What the settings list. Shown with Cmd in place of Ctrl on macOS.
+pub const LIST: [(&str, &[(&str, Keys)]); 5] = [
+    (
+        "General",
+        &[
+            ("Search sessions and commands", Of("debil::OpenPalette")),
+            ("New session", Of("debil::NewSessionAction")),
+            ("Open file by name", Of("debil::OpenFile")),
+            ("Find in files", Of("debil::FindInFiles")),
+            ("Settings", Of("debil::OpenSettings")),
+            ("Toggle sidebar", Of("debil::ToggleSidebar")),
+            ("Switch between agents and IDE", Of("debil::ToggleSurface")),
+            ("New tab", Of("debil::NewTab")),
+            ("Close tab", Of("debil::CloseTab")),
+            ("Next tab", Of("debil::NextTab")),
+            ("Previous tab", Of("debil::PreviousTab")),
+            ("Back", Of("debil::GoBack")),
+            ("Forward", Of("debil::GoForward")),
+            ("New window", Of("debil::NewWindow")),
+            ("Agents, Editor, Wiki and the rest", Fixed("Ctrl+1 to 7")),
+            ("Quit", Of("debil::Quit")),
+        ],
+    ),
+    (
+        "Sessions",
+        &[
+            ("Next one that waits for you", Of("debil::NextWaiting")),
+            ("Session below", Of("debil::NextSession")),
+            ("Session above", Of("debil::PreviousSession")),
+            ("Mark as done", Of("debil::MarkDone")),
+            ("Copy a link to it", Of("debil::CopyLink")),
+            ("Changes", Of("debil::ToggleChanges")),
+            ("Right panel", Of("debil::TogglePane")),
+            ("Terminal", Of("debil::ToggleTerminal")),
+            ("Allow a request", Of("debil::AllowRequest")),
+            ("Always allow it", Of("debil::AllowAlways")),
+            ("Reject a request", Of("debil::RejectRequest")),
+            ("Stop the agent", Of("debil::StopTurn")),
+        ],
+    ),
+    (
+        "Message box",
+        &[
+            ("Send", Fixed("Enter")),
+            ("Queue while the agent works", Fixed("Ctrl+Enter")),
+            ("New line", Fixed("Shift+Enter")),
+            ("Next mode", Of("debil::CycleMode")),
+            ("Choose model", Of("debil::OpenModels")),
+            ("Earlier messages", Fixed("↑")),
+        ],
+    ),
+    (
+        "Browser",
+        &[
+            ("Load the page again", Fixed("F5")),
+            ("Page before", Fixed("Alt+←")),
+            ("Page after", Fixed("Alt+→")),
+            ("Find on the page", Fixed("Ctrl+F")),
+            ("Print the page", Fixed("Ctrl+P")),
+        ],
+    ),
+    (
+        "Editor",
+        &[
+            ("Save", Of("debil::SaveFile")),
+            ("Change with AI", Of("debil::InlineCommand")),
+            ("Add selection to the message", Of("debil::AddToChat")),
+            ("Go to the definition", Of("input::GoToDefinition")),
+            ("Find uses", Of("debil::FindUses")),
+            ("Go to a symbol in the file", Of("debil::GoToSymbol")),
+            ("Go to a line", Of("debil::GoToLine")),
+            ("Rename a symbol", Of("debil::RenameSymbol")),
+            ("Format the file", Of("debil::FormatFile")),
+            ("Accept a suggestion, go to the next edit", Fixed("Tab")),
+            ("Paste, fitted to the file", Fixed("Ctrl+Alt+V")),
+            ("Explain a name", Fixed("Ctrl+Shift+Click")),
+            ("Explain, refactor, fix", Fixed("Ctrl+.")),
+            ("Accept the new code", Fixed("Ctrl+Enter")),
+            ("Reject the new code", Fixed("Ctrl+Shift+Backspace")),
+        ],
+    ),
+];
+
+/// What VS Code and its relatives call the same thing.
+const ELSEWHERE: [(&str, &str); 17] = [
+    ("workbench.action.quickOpen", "debil::OpenFile"),
+    ("workbench.action.showCommands", "debil::OpenPalette"),
+    ("workbench.action.findInFiles", "debil::FindInFiles"),
+    ("workbench.action.openSettings", "debil::OpenSettings"),
+    (
+        "workbench.action.toggleSidebarVisibility",
+        "debil::ToggleSidebar",
+    ),
+    (
+        "workbench.action.terminal.toggleTerminal",
+        "debil::ToggleTerminal",
+    ),
+    ("workbench.action.closeActiveEditor", "debil::CloseTab"),
+    ("workbench.action.navigateBack", "debil::GoBack"),
+    ("workbench.action.navigateForward", "debil::GoForward"),
+    ("workbench.action.quit", "debil::Quit"),
+    ("workbench.action.files.save", "debil::SaveFile"),
+    ("editor.action.formatDocument", "debil::FormatFile"),
+    ("editor.action.goToReferences", "debil::FindUses"),
+    ("editor.action.rename", "debil::RenameSymbol"),
+    ("workbench.action.gotoSymbol", "debil::GoToSymbol"),
+    ("workbench.action.gotoLine", "debil::GoToLine"),
+    ("editor.action.revealDefinition", "input::GoToDefinition"),
+];
+
+pub fn from_elsewhere(command: &str) -> Option<&'static str> {
+    let found = ELSEWHERE.iter().find(|(theirs, _)| *theirs == command);
+    found.map(|(_, ours)| *ours)
+}
+
+/// Binds all keys, with those a person changed. Can be called again after another change.
+pub fn bind(changed: &BTreeMap<String, String>, cx: &mut App) {
+    if !cx.has_global::<Kit>() {
+        let kit = cx.key_bindings().borrow().bindings().cloned().collect();
+        cx.set_global(Kit(kit));
+    }
+    let kit = cx.global::<Kit>().0.clone();
+    let own = replaced(crate::own_keys(), changed, |keys, action, terminal| {
+        let context = KeyBindingContextPredicate::parse("Terminal").ok();
+        let context = context.filter(|_| terminal).map(Into::into);
+        KeyBinding::load(keys, action, context, false, None, cx)
+            .inspect_err(|error| log::warn!("a changed shortcut: {error}"))
+            .ok()
+    });
+    cx.clear_key_bindings();
+    cx.bind_keys(kit);
+    cx.bind_keys(own);
+}
+
+/// `load` makes a binding, either for everywhere or for the terminal.
+fn replaced(
+    mut own: Vec<KeyBinding>,
+    changed: &BTreeMap<String, String>,
+    load: impl Fn(&str, Box<dyn Action>, bool) -> Option<KeyBinding>,
+) -> Vec<KeyBinding> {
+    for (name, keys) in changed {
+        let Some(old) = own.iter().find(|b| is_of(b, name)).cloned() else {
+            continue;
+        };
+        let Some(new) = load(keys, old.action().boxed_clone(), false) else {
+            continue;
+        };
+        own.retain(|b| !is_of(b, name));
+        own.push(new);
+        // What the program in the terminal had before the app, it has again.
+        let shell = own
+            .iter()
+            .any(|b| is_no_action(b.action()) && b.keystrokes() == old.keystrokes());
+        if shell {
+            own.extend(load(keys, NoAction.boxed_clone(), true));
+        }
+    }
+    own
+}
+
+/// Whether it is the key of this action that works everywhere.
+fn is_of(binding: &KeyBinding, name: &str) -> bool {
+    binding.predicate().is_none() && binding.action().name() == name
+}
+
+/// The key of an action as people read it.
+pub fn shown(name: &str, cx: &App) -> String {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let first = keymap.bindings().find(|b| is_of(b, name));
+    let key = first.and_then(|b| b.keystrokes().first());
+    key.map_or(String::new(), |key| Kbd::format(key.inner()))
+}
+
+/// The key that an action has when nobody changed it.
+pub fn first(name: &str) -> Option<Keystroke> {
+    let own = crate::own_keys();
+    let first = own.iter().find(|b| is_of(b, name))?;
+    Some(first.keystrokes().first()?.inner().clone())
+}
+
+/// Why a key cannot be the one of an action, if so.
+pub fn problem(name: &str, key: &Keystroke, cx: &App) -> Option<String> {
+    let m = key.modifiers;
+    let function = key
+        .key
+        .strip_prefix('f')
+        .is_some_and(|n| n.parse::<u8>().is_ok());
+    if !(m.control || m.alt || m.platform || function) {
+        return Some(
+            "Use Ctrl, Alt or a function key with it, or you could not type any more.".into(),
+        );
+    }
+    let keymap = cx.key_bindings();
+    let hits = keymap
+        .borrow()
+        .all_bindings_for_input(std::slice::from_ref(key));
+    let shown = Kbd::format(key);
+    for hit in hits {
+        if is_no_action(hit.action()) || hit.action().name() == name {
+            continue;
+        }
+        if hit.predicate().is_none() {
+            let other = label(hit.action().name());
+            return Some(format!("{shown} is already used for “{other}”."));
+        }
+        let text = |place: Rc<KeyBindingContextPredicate>| place.to_string() == "Input";
+        if hit.predicate().is_some_and(text) {
+            return Some(format!("{shown} is needed to write text."));
+        }
+    }
+    None
+}
+
+pub fn label(name: &str) -> &str {
+    let mut all = LIST.iter().flat_map(|(_, keys)| keys.iter());
+    let found = all.find(|(_, keys)| matches!(keys, Of(action) if *action == name));
+    found.map_or(name, |(label, _)| label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(keys: &str, action: Box<dyn Action>, terminal: bool) -> Option<KeyBinding> {
+        let keys: &'static str = keys.to_owned().leak();
+        Keystroke::parse(keys).ok()?;
+        Some(match (terminal, action.name()) {
+            (true, _) => KeyBinding::new(keys, NoAction, Some("Terminal")),
+            (_, "debil::OpenPalette") => KeyBinding::new(keys, crate::OpenPalette, None),
+            _ => KeyBinding::new(keys, crate::ToggleTerminal, None),
+        })
+    }
+
+    fn keys_of(own: &[KeyBinding], name: &str) -> Vec<String> {
+        let own = own.iter().filter(|b| is_of(b, name));
+        own.map(|b| b.keystrokes()[0].unparse(OperatingSystem::Linux))
+            .collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn every_listed_action_has_a_key() {
+        for (_, name) in ELSEWHERE {
+            assert_ne!(label(name), name, "{name} is not listed");
+        }
+        let own = crate::own_keys();
+        for (label, keys) in LIST.iter().flat_map(|(_, keys)| keys.iter()) {
+            if let Of(name) = keys {
+                assert!(own.iter().any(|b| is_of(b, name)), "{label}: {name}");
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_changed_key_takes_the_place_of_the_old_ones() {
+        let changed = |name: &str, keys: &str| BTreeMap::from([(name.into(), keys.into())]);
+        let palette = "debil::OpenPalette";
+        let free = |own: &[KeyBinding], key: &str| {
+            let key = Keystroke::parse(key.to_owned().leak()).unwrap();
+            own.iter().any(|b| {
+                is_no_action(b.action()) && b.match_keystrokes(std::slice::from_ref(&key)).is_some()
+            })
+        };
+        assert_eq!(keys_of(&crate::own_keys(), palette).len(), 2);
+
+        let own = replaced(crate::own_keys(), &changed(palette, "ctrl-y"), load);
+        assert_eq!(keys_of(&own, palette), ["ctrl-y"]);
+        assert!(
+            cfg!(target_os = "macos") || free(&own, "ctrl-y"),
+            "the shell keeps it"
+        );
+
+        // The terminal key works in the terminal, so another one has to as well.
+        let own = replaced(
+            crate::own_keys(),
+            &changed("debil::ToggleTerminal", "ctrl-y"),
+            load,
+        );
+        assert!(!free(&own, "ctrl-y"));
+
+        let own = replaced(crate::own_keys(), &changed(palette, "nonsense-key-"), load);
+        assert_eq!(keys_of(&own, palette).len(), 2);
+        let own = replaced(crate::own_keys(), &changed("debil::Gone", "ctrl-y"), load);
+        assert_eq!(own.len(), crate::own_keys().len());
+    }
+}
