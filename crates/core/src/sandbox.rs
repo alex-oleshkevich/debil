@@ -4,7 +4,7 @@
 //! session and in a temporary folder of their own. Services that listen on local sockets, such as Docker, are out
 //! of reach, since they would do things for the command that it may not do itself.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,9 @@ pub struct Sandbox {
     folders: Vec<PathBuf>,
     /// The repositories of these folders.
     stores: Vec<PathBuf>,
+    /// What belongs to the checkout alone. For a worktree that is a place in the repository.
+    /// Found before a command runs, since commands can write what leads there.
+    own: Vec<PathBuf>,
     /// Stands in for the shared temporary folder and is deleted with this value.
     temp: Arc<Temp>,
 }
@@ -82,6 +85,7 @@ impl Sandbox {
             write,
             folders: folders.to_vec(),
             stores,
+            own: folders.iter().filter_map(|dir| own_dir(dir)).collect(),
             temp,
         }
     }
@@ -93,48 +97,67 @@ impl Sandbox {
     }
 
     /// The files from which git and agents take commands that they run later.
-    fn control(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn control(&self) -> BTreeMap<PathBuf, Kept> {
         let mut files = Vec::new();
-        for store in &self.stores {
-            files.extend([store.join("config"), store.join("config.worktree")]);
-            files.extend(entries(&store.join("hooks")));
+        for git in self.repositories() {
+            files.extend(["config", "config.worktree", "commondir"].map(|name| git.join(name)));
+            let hooks = entries(&git.join("hooks")).into_iter();
+            files.extend(hooks.filter(|path| path.extension().is_none_or(|e| e != "sample")));
         }
         for folder in &self.folders {
             files.extend([folder.join(".mcp.json"), folder.join(".git")]);
-            files.extend(common_dir(folder));
             for name in crate::safety::AGENTS {
                 let found = entries(&folder.join(name)).into_iter();
                 files.extend(found.filter(|path| crate::safety::is_control(path)));
             }
         }
-        let read = |path: PathBuf| Some((path.clone(), std::fs::read(path).ok()?));
+        let read = |path: PathBuf| {
+            let kept = match std::fs::read_link(&path) {
+                Ok(target) => Kept::Link(target, std::fs::read(&path).ok()),
+                Err(_) => Kept::File(std::fs::read(&path).ok()?),
+            };
+            Some((path, kept))
+        };
         files.into_iter().filter_map(read).collect()
     }
 
+    fn repositories(&self) -> Vec<PathBuf> {
+        let mut all = [&self.stores[..], &self.own].concat();
+        // A command may have made one, or put another in its place.
+        let new = self.folders.iter().map(|dir| dir.join(".git"));
+        all.extend(new.filter(|git| git.symlink_metadata().is_ok_and(|data| data.is_dir())));
+        all
+    }
+
     pub fn watch(&self) -> Watch {
-        Watch(self.control())
+        let real = |path: &PathBuf| path.canonicalize().ok();
+        Watch {
+            files: self.control(),
+            within: self.write.iter().filter_map(real).collect(),
+        }
     }
 
     /// Which of these files are different now, with a diff of them.
     pub fn changed(&self, before: &Watch) -> (Vec<PathBuf>, String) {
         let now = self.control();
+        let repositories = self.repositories();
         let (mut paths, mut diffs) = (Vec::new(), String::new());
-        let mut names: Vec<&PathBuf> = before.0.keys().chain(now.keys()).collect();
+        let mut names: Vec<&PathBuf> = before.files.keys().chain(now.keys()).collect();
         names.sort();
         names.dedup();
         for path in names {
-            let (old, new) = (before.0.get(path), now.get(path));
+            let (old, new) = (before.files.get(path), now.get(path));
             let config = path.file_name().is_some_and(|name| {
                 name.to_string_lossy().starts_with("config")
-                    && self.stores.iter().any(|s| path.parent() == Some(s))
+                    && repositories.iter().any(|s| path.parent() == Some(s))
             });
             // Git itself notes branches there all the time.
             let programs =
-                |text: Option<&Vec<u8>>| crate::git::programs_in(text.map_or(&[], Vec::as_slice));
+                |kept: Option<&Kept>| crate::git::programs_in(kept.map_or(&[], Kept::bytes));
             if old == new || config && programs(old) == programs(new) {
                 continue;
             }
-            let text = |t: Option<&Vec<u8>>| t.map(|t| String::from_utf8_lossy(t).into_owned());
+            let text = |kept: Option<&Kept>| kept.map(Kept::text);
             let shown = path.display().to_string();
             let (old, new) = (text(old), text(new));
             diffs += &crate::diff::file_diff(&shown, old.as_deref(), new.as_deref());
@@ -230,38 +253,78 @@ impl Sandbox {
 }
 
 /// Files from which programs take commands, as they were before something ran.
-pub struct Watch(BTreeMap<PathBuf, Vec<u8>>);
+pub struct Watch {
+    files: BTreeMap<PathBuf, Kept>,
+    /// Where commands may write. Nothing else is touched to put a file back.
+    within: Vec<PathBuf>,
+}
+
+#[derive(PartialEq)]
+enum Kept {
+    File(Vec<u8>),
+    /// With what it led to, if that was a file.
+    Link(PathBuf, Option<Vec<u8>>),
+}
+
+impl Kept {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Kept::File(bytes) => bytes,
+            Kept::Link(_, bytes) => bytes.as_deref().unwrap_or_default(),
+        }
+    }
+
+    fn text(&self) -> String {
+        let text = String::from_utf8_lossy(self.bytes());
+        match self {
+            Kept::File(_) => text.into_owned(),
+            Kept::Link(target, _) => format!("(a link to {})\n{text}", target.display()),
+        }
+    }
+}
 
 impl Watch {
+    /// Puts back all it can. Fails if something is left.
     pub fn restore(&self, paths: &[PathBuf]) -> Result<()> {
-        for path in paths {
-            // Never through a link that was put there.
-            match path.symlink_metadata() {
-                Ok(data) if data.is_dir() => std::fs::remove_dir_all(path)?,
-                Ok(_) => std::fs::remove_file(path)?,
-                Err(_) => {}
-            }
-            if let Some(old) = self.0.get(path) {
-                std::fs::write(path, old)?;
-                #[cfg(unix)]
-                if path.parent().is_some_and(|dir| dir.ends_with("hooks")) {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
-                }
-            }
+        let results: Vec<_> = paths.iter().map(|path| self.put_back(path)).collect();
+        results.into_iter().collect()
+    }
+
+    fn put_back(&self, path: &Path) -> Result<()> {
+        // A folder on the way may be a link by now.
+        let above = path.ancestors().skip(1).find_map(|dir| dir.canonicalize().ok());
+        let inside = above.is_some_and(|dir| self.within.iter().any(|root| dir.starts_with(root)));
+        ensure!(inside, "{} leads out of the folders now", path.display());
+        match path.symlink_metadata() {
+            Ok(data) if data.is_dir() => std::fs::remove_dir_all(path)?,
+            Ok(_) => std::fs::remove_file(path)?,
+            Err(_) => {}
+        }
+        let Some(old) = self.files.get(path) else { return Ok(()) };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        #[cfg(unix)]
+        if let Kept::Link(target, _) = old {
+            return Ok(std::os::unix::fs::symlink(target, path)?);
+        }
+        std::fs::write(path, old.bytes())?;
+        #[cfg(unix)]
+        if path.parent().is_some_and(|dir| dir.ends_with("hooks")) {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
         }
         Ok(())
     }
 }
 
-/// The file that says which repository a folder belongs to. Commands may write there.
-fn common_dir(folder: &Path) -> Option<PathBuf> {
+/// The git folder of a checkout itself. A worktree names it in a file.
+fn own_dir(folder: &Path) -> Option<PathBuf> {
     let git = folder.ancestors().map(|dir| dir.join(".git")).find(|git| git.exists())?;
-    let own = match std::fs::read_to_string(&git) {
-        Ok(text) => git.parent()?.join(text.strip_prefix("gitdir:")?.trim()),
-        Err(_) => git,
-    };
-    Some(own.join("commondir"))
+    match std::fs::read_to_string(&git) {
+        Ok(text) => Some(git.parent()?.join(text.strip_prefix("gitdir:")?.trim())),
+        Err(_) => Some(git),
+    }
 }
 
 fn entries(dir: &Path) -> Vec<PathBuf> {
@@ -413,6 +476,8 @@ mod tests {
             format!("echo 'gitdir: {out}' >.git"),
             "rm .git; mkdir -p .git/objects".into(),
             format!("echo {out} >{}/commondir", own.display()),
+            format!("printf '[core]\\nfsmonitor = x\\n' >{}/config.worktree", own.display()),
+            format!("rm .git; ln -s {out} .git"),
         ] {
             let done = crate::process::run_shell(&line, &tree.path, &[], Some(&fence), time, 9999);
             assert_eq!(done.await.unwrap().code, Some(0), "{line}");
@@ -421,6 +486,31 @@ mod tests {
             before.restore(&paths).unwrap();
             assert_eq!(std::fs::read(&link).unwrap(), old, "{line}");
             assert_eq!(std::fs::read(own.join("commondir")).unwrap(), common, "{line}");
+        }
+        assert!(!own.join("config.worktree").exists());
+
+        std::fs::write(other.path().join("commondir"), "mine").unwrap();
+        std::fs::create_dir(other.path().join("hooks")).unwrap();
+        std::fs::write(other.path().join("hooks/x"), "mine").unwrap();
+        let plain = tempfile::tempdir().unwrap();
+        let fence = Sandbox::new(Level::Files, &[plain.path().into()], &[]).unwrap();
+        for (line, seen) in [
+            ("git init -q".to_owned(), false),
+            (format!("echo {out} >.git/commondir"), true),
+            ("printf '[core]\\nfsmonitor = x\\n' >>.git/config".into(), true),
+            (format!("rm -rf .git; echo 'gitdir: {out}' >.git"), true),
+            (format!("rm -rf .git; ln -s {out} .git"), true),
+            (format!("rm -rf .git; mkdir .git; ln -s {out}/hooks .git/hooks"), true),
+        ] {
+            let before = fence.watch();
+            let done = crate::process::run_shell(&line, plain.path(), &[], Some(&fence), time, 9999);
+            assert_eq!(done.await.unwrap().code, Some(0), "{line}");
+            let (paths, _) = fence.changed(&before);
+            assert_eq!(!paths.is_empty(), seen, "{line}: {paths:?}");
+            let _ = before.restore(&paths);
+            for file in ["commondir", "hooks/x"] {
+                assert_eq!(std::fs::read(other.path().join(file)).unwrap(), b"mine", "{line}");
+            }
         }
         // Only newer kernels can do this, and it takes a program that can talk to a socket.
         let talk = format!(
