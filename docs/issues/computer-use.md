@@ -1,15 +1,14 @@
-# Computer use on GNOME and KDE, and without pictures
+# Computer use: what is open
 
-Computer use works on X11, and on Wayland with compositors that let programs send input (tried with Sway).
+It works on X11, on Wayland with compositors that let programs send input (tried with Sway), and on GNOME through the portal for remote
+control (tried with GNOME 48 in a container without a graphics card). GNOME asks once. In its question the switch “Allow Remote Interaction” is off at
+first; without it the app says so and asks again the next time.
 
-**GNOME and KDE on Wayland** do not allow that. They want the RemoteDesktop portal, which shows a question of the desktop itself.
-`enigo` has a branch for it, but in version 0.6.1 it panics when there is no D-Bus, so it is switched off. The way there: ask
-through `ashpd`, keep the token, and send input with the portal's own calls. Until then the agent gets an error that says so.
+- **KDE** uses the same portal, but was not tried. Others report that it asks again each time.
+- **One program at a time** works through the accessibility tree only. Coordinates cannot be bound to a window on Wayland, so the mouse and
+  pictures are switched off in that mode.
+- **The Stop button.** On X11, and on Wayland where the compositor has layers, it is a small window above the others. GNOME has no such place:
+  there it is in the window of debil, and GNOME shows its own sign at the top.
+- Programs that say nothing to screen readers can only be used by pictures.
 
-**The accessibility tree.** The original reads names and places of buttons first and takes a picture only when that is not enough. Here there are
-only pictures, which cost more and miss small targets. On Linux that would be AT-SPI through the `atspi` crate.
-
-**One program at a time.** The original can be allowed to use a single program. Here it is the whole screen, except debil's own window and
-the dialogs that ask for a password.
-
-Not tried: several screens, a scale other than 1, macOS, Windows, a real model.
+Not tried: several screens and a scale other than 1 on a real desktop, macOS, Windows, a real model.

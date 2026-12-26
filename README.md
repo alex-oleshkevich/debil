@@ -34,7 +34,8 @@ What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [doc
 - Changes with comments on lines, reject per file or per part, commit with a written message, and a quick review by another model.
 - Reject and going back leave your own edits alone where they can, and can be undone. Checkpoints with names to go back to.
   Files can go back to how they were before a message.
-- The pull request of a session: checks, comments and failures, sent to the agent on a click. GitHub only, through `gh`.
+- The pull request of a session: checks, comments and failures, sent to the agent on a click. GitHub through `gh`, GitLab, Gitea and
+  Forgejo with a token. Its diff and discussions are shown here, with answers and reviews. Files, parts and lines can be staged.
 
 **Other computers**
 
@@ -45,15 +46,19 @@ What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [doc
 **Models**
 
 - Fusion: a strong model leads and hands routine work to a cheaper one. Adaptive: a model is picked for every message.
+- What an answer, a session and its subagents cost, and a limit for it. Prices come from [models.dev](https://models.dev).
 - Effort and fast mode where a model has them, remembered for each model.
 
 **Beside the session**
 
 - A browser where you can point at an element to talk about it. Agents can use it too: open pages, click, type, read the console.
-- Computer use: an agent looks at the screen and uses the mouse and keyboard, after you allow it.
+  Design Mode changes text, colours and spacing on the page and hands the changes to an agent. The developer tools are those of Chrome.
+- Computer use: an agent looks at the screen and uses the mouse and keyboard, after you allow it. It reads
+  buttons and fields by name where programs tell them, and can be kept to one program.
 - A terminal that turns a description into a command, files with pictures, Mermaid diagrams, PDF, tables and sound, progress.
 - An IDE view with search, inline edits (Ctrl+I) and Tab completion, also away from the cursor, which is off for files in `.gitignore`
-  or `.debilignore`. Language servers you have installed add errors, completions, go to definition, rename, format and quick fixes.
+  or `.debilignore`. Language servers add errors, completions, go to definition, rename, format and quick fixes; a missing one is
+  downloaded after you agree. A debugger for Python, Rust, C, C++ and JavaScript. What an agent changed can be accepted or rejected there.
 - Wiki and codemaps written from the project, automations on a schedule, plugins, skills, hooks, MCP servers and subagents in formats of
   its own and of Claude Code. Rules and skills of Cursor, Windsurf, Codex and others are read as well, and so are the MCP servers of Claude Code,
   Cursor, OpenCode and Zed and the hooks of Claude Code; `read_config_from` in `~/.config/debil/config.json` or in `.debil/config.json`
@@ -158,6 +163,8 @@ In the editor:
 | Ctrl+. | Quick fixes on a problem |
 | Ctrl+[, Ctrl+] | Indent less, more |
 | Alt+H, Alt+L | Previous, next file the agent changed |
+| F5, Shift+F5, F9 | Debug or go on, stop, breakpoint |
+| F10, F11, Shift+F11 | Next line, into the call, out of it |
 
 In the browser Ctrl+F searches the page, Ctrl+P prints it into a file, and Ctrl with +, − and 0 changes its size. A right click on the back button shows the history.
 
@@ -212,7 +219,8 @@ What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs
 - Effort and fast mode with real accounts.
 - Pull requests with the real `gh`; a stand-in answered instead.
 - Computer use, edits away from the cursor, Fusion and Adaptive with real models. A scripted one was used.
-- [Computer use on GNOME and KDE](docs/issues/computer-use.md) with Wayland does not work yet.
+- [Computer use on KDE](docs/issues/computer-use.md). GNOME 48 was tried in a container.
+- GitLab with a real server. A stand-in answered; Gitea and Forgejo were real.
 - An ACP agent that wants a sign-in first. The question appears, but no sign-in was finished.
 - Hosted OpenAI-compatible services. A local llama.cpp server was used.
 

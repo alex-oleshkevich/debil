@@ -12,28 +12,28 @@ so many are counted twice). Most of both were built since. This page says what i
 | introducing, getting-started, install | built | No packages: it is built from source. macOS and Windows were never tried. Imports font, theme and simple shortcuts of VS Code, Cursor and Windsurf, not extensions |
 | agent-command-center | built | Cloud: agents of others, handing over. Sessions are not locked while an agent works; a message steers it or waits. One setting for sorting and grouping, a filter for each workspace |
 | controls | mostly cloud | Rules, skills and hooks for the whole computer are read from `/etc/debil`. Policies of an organization are cloud |
-| local agent/overview | built | Subagents of the built-in agent do not work in the background. No list of domains for the network of the sandbox. Agents work in a folder that is not trusted, without its hooks and servers |
+| local agent/overview | built | No list of domains for the network of the sandbox. Agents work in a folder that is not trusted, without its hooks and servers |
 | local agent/modes | built | Plans lie in the data folder of the app instead of `~/.debil/plans`. An extra mode "Autonomous" is a level of the sandbox here |
 | local agent/permissions | built | An Ask rule always asks, also inside of the project. `permissions.allow` in a file of the project does not count, since others may have written it. One mode that asks before each edit is a rule (`Ask Edit(**)`) |
 | local agent/worktrees | built | Lie in the data folder of the app |
 | local agent/customizations | built | See the rows on the command line below |
-| local agent/computer-use | partly | By pictures and coordinates, not through the accessibility tree; whole screen, not one program; Linux only, under Wayland only where the compositor lets programs do it (not GNOME and KDE) |
-| fusion, adaptive | built | No recommended pair and no prices, as other servers do not tell them. Tried with scripted models only |
-| models | built | Claude, Codex, ACP agents and every OpenAI-compatible server instead of their list. No prices |
+| local agent/computer-use | built (Linux) | Through the accessibility tree first, by pictures and coordinates where that is not enough, for one program or for all. GNOME and KDE ask once through their portal. One program can only be kept to through the tree, so there is no mouse in that mode. KDE, macOS and Windows were not tried |
+| fusion, adaptive | built | No recommended pair. Tried with scripted models only |
+| models | built | Claude, Codex, ACP agents and every OpenAI-compatible server instead of their list. Prices come from models.dev and are marked “≈”; a model that is not there says “no price known” |
 | acp, acp-custom | built | No conversation for subagents of the agent, no list of its old sessions, no signing out |
-| browser | built | No Design Mode and no full developer tools; "Inspect" writes the element into the console. It is a tab beside the session, not in the editor. In a remote session `localhost` is this computer |
-| quick-review | built | No single parts to take or reject inside of the editor; they are in the Changes tab |
-| changes, git, pull requests | built | No staging of single files (choose them while committing). GitHub only. Diff and answers to comments open on GitHub |
-| ai-commit-message | built | From the files that are chosen, not from what is staged |
-| tab, autocomplete | built | The chat is no context for it. Needs a model that you name |
-| command | built | No buttons above functions; the same entries are behind Ctrl+. |
+| browser | built | Design Mode changes text, colours, sizes and spacing, but does not move elements. A page of a remote session reaches `localhost` there, except WebSockets when the port had to be changed |
+| quick-review | built | Nothing that was found |
+| changes, git, pull requests | built | GitHub through `gh`, GitLab and Gitea or Forgejo with a token. Forgejo cannot resolve discussions from outside. More than 100 discussions on GitHub are not shown, and the app says so |
+| ai-commit-message | built | From what is staged, or from everything if nothing is |
+| tab, autocomplete | built | Needs a model that you name |
+| command | built | Buttons above functions for Explain, Refactor and Describe, and for running or debugging a test |
 | terminal | built | The agent runs commands without a terminal, so aliases of the shell are missing. "Explain" and "Fix", Ctrl+I and "Add to chat" are there |
 | context-awareness, fast-context, ignored files | built | No index for searching by meaning: a subagent with the fast model searches. `.debilignore`, `.codeiumignore`, `.windsurfignore` and the global one are read |
 | remote-indexing | cloud | |
 | codemaps | built | Sharing is cloud |
-| deepwiki | built | Made by your own agent, for the project and for a symbol. No explanation while the mouse rests on a name |
+| deepwiki | built | Made by your own agent, for the project and for a symbol |
 | advanced (ssh, dev containers) | built | No WSL, no Windows servers. Dev containers: no `forwardPorts`, `customizations`, dotfiles. Not on a server |
-| csharp-cpp, recommended-extensions | partly | Language servers that are installed are used; none is downloaded. No extensions, no debugger, no `tasks.json`, no CMake |
+| csharp-cpp, recommended-extensions | partly | Language servers and debuggers (Python, Rust, C, C++, JavaScript) are downloaded after a yes. No extensions, no `tasks.json`, no `launch.json`, no CMake: they were not wanted |
 | previews, cascade | built | Old names of the browser and of the local agent. Dictation runs on this computer (Whisper) instead of a service |
 | chat, plugins for other editors | not wanted | They are about JetBrains, Eclipse, Visual Studio and VS Code |
 | enterprise-policies, guide-for-admins | cloud | |
@@ -41,7 +41,7 @@ so many are counted twice). Most of both were built since. This page says what i
 | releases, changelog | built | What was announced there and concerns the local app was compared too. Missing: spelling, `files.exclude`, videos inside of the app |
 | cli: rules, skills, hooks, MCP, plugins | built | `optionalPlugins`, `forbiddenPlugins` and plugins named by a project are missing. Servers start with the first message, not before. The list of servers of a session works for the built-in agent only |
 | cli: configuration | partly | From `config.json` come hooks, servers, permissions and `read_config_from`. Model, theme, keys, proxy and attribution are settings of the app |
-| cli: subagents | partly | One after the other, not nested, not resumed. A profile of your own, its tools and its model work |
+| cli: subagents | built | In the background, at the same time, nested and resumed; those that change files work in copies that are merged. A profile of your own, its tools and its model work |
 | cli: sandbox | partly | Linux only. The network is all or nothing. It does not grow with an answer |
 
 ## Better than the original
