@@ -155,18 +155,39 @@ fn parse(value: &Value, threads: &Value) -> Result<Pull> {
         commit: text("headRefOid"),
         unpushed: 0,
         unread: None,
-        review: match text("reviewDecision").as_str() {
-            "APPROVED" => "Approved",
-            "CHANGES_REQUESTED" => "Changes requested",
-            "REVIEW_REQUIRED" => "Review required",
-            _ => "",
-        }
-        .into(),
+        review: decision(&text("reviewDecision")).into(),
         conflicts: text("mergeable") == "CONFLICTING",
         checks,
         remarks,
         service: Kind::GitHub,
     })
+}
+
+fn briefs(answer: &str) -> Result<Vec<Brief>> {
+    let all: Vec<Value> = serde_json::from_str(answer).context("the answer of gh could not be read")?;
+    let brief = |value: &Value| {
+        let text = |key: &str| value[key].as_str().unwrap_or_default().to_owned();
+        Brief {
+            number: value["number"].as_u64().unwrap_or_default(),
+            title: text("title"),
+            author: author(value),
+            head: text("headRefName"),
+            url: text("url"),
+            draft: value["isDraft"] == true,
+            review: decision(&text("reviewDecision")).into(),
+            day: day(&value["updatedAt"]),
+        }
+    };
+    Ok(all.iter().map(brief).collect())
+}
+
+fn decision(word: &str) -> &'static str {
+    match word {
+        "APPROVED" => "Approved",
+        "CHANGES_REQUESTED" => "Changes requested",
+        "REVIEW_REQUIRED" => "Review required",
+        _ => "",
+    }
 }
 
 /// Whether `gh` is signed in there, for companies with their own GitHub.
@@ -201,6 +222,13 @@ impl Service for GitHub<'_> {
         };
         let pull = parse(&value, &threads)?;
         Ok(Some(Pull { unread, ..pull }))
+    }
+
+    fn open(&self) -> Result<Vec<Brief>> {
+        let fields = "number,title,author,headRefName,url,isDraft,reviewDecision,updatedAt";
+        let search = "sort:updated-desc";
+        let answer = gh(self.0, &["pr", "list", "--search", search, "--limit", "100", "--json", fields])?;
+        briefs(&answer)
     }
 
     fn log_of(&self, check: &Check) -> Result<String> {
@@ -411,6 +439,15 @@ fn log_of(dir: &Path, check: &Check) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_list_of_gh_is_read() {
+        let one = r#"[{"number":7,"title":"Add x","author":{"login":"ann"},"headRefName":"x","url":"https://h/7",
+            "isDraft":true,"reviewDecision":"REVIEW_REQUIRED","updatedAt":"2026-05-04T10:00:00Z"}]"#;
+        let found = briefs(one).unwrap().remove(0);
+        assert_eq!((found.number, &*found.author, &*found.day), (7, "ann", "2026-05-04"));
+        assert!(found.draft && found.review == "Review required");
+    }
 
     #[test]
     fn reads_what_gh_says() {

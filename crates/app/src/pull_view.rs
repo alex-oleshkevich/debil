@@ -9,13 +9,13 @@ use crate::ui::*;
 use debil_core::assist;
 use debil_core::event::{Level, Prompt};
 use debil_core::git;
-use debil_core::pull::{self, Check, Kind, Login, Outcome, Pull, Remark, Site, State};
+use debil_core::pull::{self, Brief, Check, Kind, Login, Outcome, Pull, Remark, Site, State};
 use debil_core::session::{When, slug, slug_with};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -63,6 +63,9 @@ pub struct PullView {
     /// There may be news to ask for when it is drawn.
     stale: bool,
     _read: Task<()>,
+    /// The others of the project, while they are looked at.
+    others: Option<Others>,
+    _others: Task<()>,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -259,6 +262,12 @@ struct SignIn {
     _entered: [Subscription; 2],
 }
 
+enum Others {
+    Loading,
+    Done(Vec<Brief>),
+    Failed(String),
+}
+
 pub enum PullEvent {
     /// The person wants to see the changes with the comments.
     ShowChanges,
@@ -342,6 +351,8 @@ impl PullView {
             drawn: false,
             stale: false,
             _read: Task::ready(()),
+            others: None,
+            _others: Task::ready(()),
             _poll: poll,
             _subscriptions: subscriptions,
         }
@@ -489,7 +500,12 @@ impl PullView {
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok(()) => this.another = false,
+                    Ok(()) => {
+                        this.another = false;
+                        this.others = None;
+                        let id = this.id.clone();
+                        this.model.update(cx, |model, cx| model.count(&id, cx));
+                    }
                     Err(error) => this.failed = Some(format!("{error:#}")),
                 }
                 // Part of it may be done: the branch is there, but nobody may open anything.
@@ -532,16 +548,133 @@ impl PullView {
             })
             .ask(window, cx, move |text, _, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    let Some(number) = pull_number(&text) else {
-                        return;
-                    };
-                    let Some(dir) = this.dir(cx) else { return };
-                    if let Some(text) = this.model.read(cx).busy(&this.id, &[dir]) {
-                        return this.message(Level::Warning, text, cx);
+                    if let Some(number) = pull_number(&text) {
+                        this.take(number, cx);
                     }
-                    this.act(move |dir| pull::change(&dir, number, "checkout"), cx);
                 });
             });
+    }
+
+    fn take(&mut self, number: u64, cx: &mut Context<Self>) {
+        let Some(dir) = self.dir(cx) else { return };
+        if let Some(text) = self.model.read(cx).busy(&self.id, &[dir]) {
+            return self.message(Level::Warning, text, cx);
+        }
+        self.act(move |dir| pull::change(&dir, number, "checkout"), cx);
+    }
+
+    fn list_others(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.dir(cx) else { return };
+        self.others = Some(Others::Loading);
+        let work = cx.background_spawn(async move { pull::open(&dir) });
+        self._others = cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.others = Some(match found {
+                    Ok(list) => Others::Done(list),
+                    Err(error) => Others::Failed(format!("{error:#}")),
+                });
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    fn other(&self, brief: &Brief, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let state = if brief.draft { State::Draft } else { State::Open };
+        let (icon, _, color) = state_look(state, false, cx);
+        let (number, url, name) = (brief.number, brief.url.clone(), brief.head.clone());
+        let now = self.branch.name.as_ref() == Some(&brief.head);
+        let review = match brief.review.as_str() {
+            "Approved" => Some(p.green),
+            "Changes requested" => Some(p.red),
+            "" => None,
+            _ => Some(p.orange),
+        };
+        let menu_url = url.clone();
+        let view = cx.weak_entity();
+        h_flex()
+            .id(("other-pull", number))
+            .role(Role::Button)
+            .aria_label(format!("{number} {}", visible(&brief.title)))
+            .w_full()
+            .min_h(px(44.))
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .items_start()
+            .border_b_1()
+            .border_color(p.line)
+            .hover(|style| style.bg(p.fill))
+            .when(self.busy, |this| this.opacity(0.6))
+            .child(div().flex_none().pt(px(2.)).child(Icon::new(icon).small().text_color(color)))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(visible(&brief.title)))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_size(crate::theme::scaled(12.))
+                            .text_color(p.faint)
+                            .child(div().min_w_0().truncate().child(format!(
+                                "{number}, {} on {}, {}",
+                                visible(&brief.author),
+                                brief.day,
+                                visible(&brief.head)
+                            )))
+                            .when(now, |this| this.child(div().flex_none().text_color(p.blue).child("Checked out")))
+                            .children(review.map(|color| {
+                                div().flex_none().text_color(color).child(brief.review.clone())
+                            })),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.busy {
+                    this.take(number, cx);
+                }
+            }))
+            .context_menu(move |menu, _, _| {
+                let (view, url, link, name) = (view.clone(), menu_url.clone(), menu_url.clone(), name.clone());
+                menu.item(PopupMenuItem::new("Check out and review").on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.take(number, cx));
+                }))
+                .item(
+                    PopupMenuItem::new("Open in the web browser")
+                        .disabled(!is_web_link(&url))
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+                .separator()
+                .item(PopupMenuItem::new("Copy the link").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()))
+                }))
+                .item(PopupMenuItem::new("Copy the branch").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
+                }))
+            })
+            .into_any_element()
+    }
+
+    fn all(&self, others: &Others, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let note = |text: String| {
+            div().p_4().text_color(p.soft).child(visible(&text)).into_any_element()
+        };
+        let list = match others {
+            Others::Loading => return note("Looking for the open pull requests…".into()),
+            Others::Failed(error) => return note(crate::model::sentence(error)),
+            Others::Done(list) if list.is_empty() => return note("No pull request is open.".into()),
+            Others::Done(list) => list,
+        };
+        v_flex()
+            .id("other-pulls")
+            .size_full()
+            .overflow_y_scroll()
+            .text_size(crate::theme::scaled(13.))
+            .children(list.iter().map(|brief| self.other(brief, cx)))
+            .into_any_element()
     }
 
     fn tell(&self, text: String, context: String, cx: &mut Context<Self>) {
@@ -1273,6 +1406,7 @@ impl Render for PullView {
             None => self.branch.name.clone().unwrap_or_default(),
         };
         let content = match found {
+            _ if self.others.is_some() => self.all(self.others.as_ref().expect("just checked"), cx),
             Some(Fetch::Done(Some(pull))) if pull.open() || !self.another => {
                 self.overview(&pull, cx)
             }
@@ -1306,14 +1440,30 @@ impl Render for PullView {
                     .border_color(p.line)
                     .text_size(crate::theme::scaled(13.))
                     .text_color(p.soft)
-                    .child(visible(&branch))
+                    .child(div().min_w_0().truncate().child(match self.others {
+                        Some(_) => "A click checks it out here for the review".into(),
+                        None => visible(&branch),
+                    }))
                     .child(div().flex_1())
+                    .child(
+                        quiet("other-pulls-button", cx)
+                            .icon(IconName::ListFilter)
+                            .label("All open")
+                            .selected(self.others.is_some())
+                            .on_click(cx.listener(|this, _, _, cx| match this.others.take() {
+                                Some(_) => cx.notify(),
+                                None => this.list_others(cx),
+                            })),
+                    )
                     .child(
                         quiet("pull-refresh", cx)
                             .icon(IconName::RefreshCw)
                             .loading(loading)
                             .tooltip("Look again")
                             .on_click(cx.listener(|this, _, window, cx| {
+                                if this.others.is_some() {
+                                    this.list_others(cx);
+                                }
                                 this.look(window, cx);
                             })),
                     ),

@@ -529,6 +529,7 @@ fn answer(name: &str, args: Value) -> Result<Value> {
         }),
 
         "pull.find" => tried(args, |(d,): One| pull::find(&d)),
+        "pull.open" => tried(args, |(d,): One| pull::open(&d)),
         "pull.log_of" => tried(args, |(d, check)| {
             let d: PathBuf = d;
             pull::log_of(&d, &check)
