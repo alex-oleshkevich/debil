@@ -55,6 +55,8 @@ What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [doc
   Design Mode changes text, colours and spacing on the page and hands the changes to an agent. The developer tools are those of Chrome.
 - Computer use: an agent looks at the screen and uses the mouse and keyboard, after you allow it. It reads
   buttons and fields by name where programs tell them, and can be kept to one program.
+- Terminal apps (TUI) on a screen that you and the agent share: it reads the text and the colours, presses keys, clicks, waits for a text and
+  changes the size. Pick a size such as 80 × 24, switch the background, compare two screens, add chosen cells to the message, or take over.
 - A terminal that turns a description into a command, files with pictures, Mermaid diagrams, PDF, tables and sound, progress.
 - An IDE view with search, inline edits (Ctrl+I) and Tab completion, also away from the cursor, which is off for files in `.gitignore`
   or `.devinignore`. Language servers add errors, completions, go to definition, rename, format and quick fixes; a missing one is
@@ -243,6 +245,9 @@ What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs
   from writing the same file.
 - Rules, skills and subagents of a project are told to API agents, Claude Code and Codex (which has no use for subagents). Agents over ACP only
   know what they find themselves.
+- An agent never types into a shell or a prompt that Debil knows, and typing into another terminal app has a permission of its own. What such
+  a program does with the keys, for example `:!command` in an editor, cannot be seen. Terminal apps run only in folders on this computer.
+  Only those that the built-in agent starts are in the sandbox.
 - MCP sign-ins are renewed for the built-in agent. Others keep the token they were started with until the session is started again.
 - Some ACP agents start in a mode that approves actions by itself. The app only replaces modes that approve
   everything, so look at the mode button.

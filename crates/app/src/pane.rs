@@ -11,6 +11,7 @@ use crate::session_view::{SessionView, ask};
 use crate::shell::Shell;
 use crate::terminal::{self, Terminal, ToChat};
 use crate::theme::{HEADER, palette};
+use crate::tui_view::TuiView;
 use crate::ui::*;
 use debil_core::event::{Level, Prompt};
 use debil_core::store;
@@ -30,6 +31,7 @@ pub enum Kind {
     Overview,
     Files,
     Browser,
+    TerminalApp,
     Changes,
     Pull,
     Progress,
@@ -38,10 +40,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 8] = [
+    const ALL: [Kind; 9] = [
         Kind::Overview,
         Kind::Files,
         Kind::Browser,
+        Kind::TerminalApp,
         Kind::Changes,
         Kind::Pull,
         Kind::Progress,
@@ -54,6 +57,7 @@ impl Kind {
             Kind::Overview => "Overview",
             Kind::Files => "Files",
             Kind::Browser => "Browser",
+            Kind::TerminalApp => "Terminal app",
             Kind::Changes => "Changes",
             Kind::Pull => "Pull request",
             Kind::Progress => "Progress",
@@ -67,6 +71,7 @@ impl Kind {
             Kind::Overview => "Tasks, changed files and use of this session",
             Kind::Files => "Browse and edit files in this workspace",
             Kind::Browser => "Browse any site in a tab on your machine",
+            Kind::TerminalApp => "Try a terminal program together with the agent",
             Kind::Changes => "See the agent's file edits",
             Kind::Pull => "Checks and comments of the branch",
             Kind::Progress => "Understand the agent's history and actions",
@@ -80,6 +85,7 @@ impl Kind {
             Kind::Overview => IconName::LayoutList,
             Kind::Files => IconName::Folder,
             Kind::Browser => IconName::Globe,
+            Kind::TerminalApp => IconName::AppWindow,
             Kind::Changes => IconName::Diff,
             Kind::Pull => IconName::GitPullRequest,
             Kind::Progress => IconName::TextSearch,
@@ -100,6 +106,16 @@ struct SavedPane {
     active: Option<Kind>,
 }
 
+/// Puts text into the message of a session, and the keyboard there.
+fn into_message(session: WeakEntity<SessionView>) -> ToChat {
+    Rc::new(move |text, window, cx| {
+        let _ = session.update(cx, |view, cx| {
+            view.insert(text, window, cx);
+            view.focus(window, cx);
+        });
+    })
+}
+
 pub struct Pane {
     id: String,
     model: Entity<Model>,
@@ -112,6 +128,7 @@ pub struct Pane {
     overview: Option<Entity<Overview>>,
     files: Option<Entity<EditorView>>,
     browser: Option<Entity<BrowserView>>,
+    app: Option<Entity<TuiView>>,
     changes: Option<Entity<Changes>>,
     pull: Option<Entity<PullView>>,
     progress: Option<Entity<Progress>>,
@@ -144,6 +161,7 @@ impl Pane {
             overview: None,
             files: None,
             browser: None,
+            app: None,
             changes: None,
             pull: None,
             progress: None,
@@ -220,6 +238,10 @@ impl Pane {
                 let view = self.browser(window, cx);
                 view.update(cx, |view, cx| view.focus(window, cx));
             }
+            Kind::TerminalApp => {
+                let view = self.app(window, cx);
+                view.update(cx, |view, cx| view.focus(window, cx));
+            }
             Kind::Changes => {
                 let changes = self.changes.get_or_insert_with(|| {
                     cx.new(|cx| Changes::new(id, model, session, window, cx))
@@ -259,6 +281,25 @@ impl Pane {
                     self.model.update(cx, |model, cx| model.mark_read(&id, cx));
                 }
             }
+        }
+        self.save(cx);
+        cx.notify();
+    }
+
+    fn app(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TuiView> {
+        let (id, model, session) = (self.id.clone(), self.model.clone(), self.session.clone());
+        let new = || cx.new(|cx| TuiView::new(id, model, into_message(session), window, cx));
+        self.app.get_or_insert_with(new).clone()
+    }
+
+    /// Adds the tab for a terminal app, as [`Self::offer_browser`] does.
+    pub fn offer_app(&mut self, front: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.app(window, cx);
+        if !self.tabs.contains(&Kind::TerminalApp) {
+            self.tabs.push(Kind::TerminalApp);
+        }
+        if front || self.active.is_none() {
+            self.active = Some(Kind::TerminalApp);
         }
         self.save(cx);
         cx.notify();
@@ -327,6 +368,10 @@ impl Pane {
                     cx.spawn(async move |_, _| closed.await).detach();
                 });
             }
+            Kind::TerminalApp => {
+                self.app = None;
+                self.model.read(cx).tui.close(&self.id);
+            }
             Kind::Changes => self.changes = None,
             Kind::Pull => self.pull = None,
             Kind::Progress => self.progress = None,
@@ -361,12 +406,7 @@ impl Pane {
         match terminal::Shell::start(&dir, &shell) {
             Ok(shell) => {
                 let session = self.session.clone();
-                let to_chat: ToChat = Rc::new(move |text, window, cx| {
-                    let _ = session.update(cx, |view, cx| {
-                        view.insert(text, window, cx);
-                        view.focus(window, cx);
-                    });
-                });
+                let to_chat = into_message(session);
                 let model = self.model.clone();
                 let terminal = cx.new(|cx| Terminal::new(shell, dir, agent, model, to_chat, cx));
                 self.terminal = Some(terminal.clone());
@@ -641,6 +681,7 @@ impl Render for Pane {
             Some(Kind::Overview) => self.overview.clone().map(IntoElement::into_any_element),
             Some(Kind::Files) => self.files.clone().map(IntoElement::into_any_element),
             Some(Kind::Browser) => self.browser.clone().map(IntoElement::into_any_element),
+            Some(Kind::TerminalApp) => self.app.clone().map(IntoElement::into_any_element),
             Some(Kind::Changes) => self.changes.clone().map(IntoElement::into_any_element),
             Some(Kind::Pull) => self.pull.clone().map(IntoElement::into_any_element),
             Some(Kind::Progress) => self.progress.clone().map(IntoElement::into_any_element),

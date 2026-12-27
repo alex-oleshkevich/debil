@@ -4,7 +4,7 @@ use crate::model::Model;
 use crate::question::prompt_text;
 use crate::ui::{busy, quiet};
 use crate::{AddToChat, CopyText, InlineCommand, PasteText};
-use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Boundary, Column, Point as Cell, Side};
@@ -16,6 +16,8 @@ use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use debil_core::assist;
 use debil_core::event::Level;
+use debil_core::tui::keys::{Held, mouse_bytes};
+use debil_core::tui::{self, Proxy, screen};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -28,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const PADDING: Pixels = px(8.);
 /// Lines of output that `@terminal` stands for.
@@ -41,16 +43,62 @@ const READY: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Puts text into the message box that belongs to the terminal.
 pub type ToChat = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
-#[derive(Clone)]
-struct Proxy(UnboundedSender<Event>);
+/// Takes what is typed and how large the screen is.
+type Sender = Rc<dyn Fn(Msg)>;
 
-impl EventListener for Proxy {
-    fn send_event(&self, event: Event) {
-        let _ = self.0.send(event);
+/// What a terminal app has and a shell has not: a size and colours of its own.
+struct Stage {
+    look: tui::Look,
+    theme: Theme,
+    /// How many cells there is room for at the usual size of the text.
+    room: tui::Size,
+    kept: Option<Kept>,
+}
+
+/// A screen to compare with.
+struct Kept {
+    size: tui::Size,
+    shot: screen::Shot,
+    pieces: Vec<Piece>,
+    ground: Hsla,
+}
+
+/// The largest cell with which the whole grid is seen, and its part of the usual one.
+fn shrunk(room: Size<Pixels>, cell: Size<Pixels>, grid: tui::Size) -> (Size<Pixels>, f32) {
+    let across = (room.width - PADDING * 2.) / (cell.width * grid.columns as f32);
+    let down = (room.height - PADDING * 2.) / (cell.height * grid.rows as f32);
+    let scale = across.min(down).clamp(0.2, 1.);
+    let height = (cell.height * scale).floor().max(px(1.));
+    (size(cell.width * scale, height), scale)
+}
+
+/// The edge of a terminal app and the cells that are different from another screen.
+fn paint_stage(
+    origin: Point<Pixels>,
+    cell: Size<Pixels>,
+    grid: tui::Size,
+    marks: &[(usize, Range<usize>)],
+    (edge, mark): (Hsla, Hsla),
+    window: &mut Window,
+) {
+    let area = size(cell.width * grid.columns as f32, cell.height * grid.rows as f32);
+    let around = Bounds::new(origin, area).dilate(px(2.));
+    window.paint_quad(outline(around, edge, BorderStyle::Solid));
+    for (line, columns) in marks {
+        let corner = point(cell.width * columns.start as f32, cell.height * *line as f32);
+        let area = size(cell.width * columns.len() as f32, cell.height);
+        let place = Bounds::new(origin + corner, area);
+        window.paint_quad(fill(place, mark.opacity(0.22)));
+        let below = Bounds::new(
+            place.origin + point(px(0.), cell.height - px(2.)),
+            size(area.width, px(2.)),
+        );
+        window.paint_quad(fill(below, mark));
     }
 }
 
 /// A stretch of a line whose characters are all equally wide.
+#[derive(Clone)]
 struct Piece {
     line: usize,
     column: usize,
@@ -92,7 +140,8 @@ fn window_size(grid: Grid, cell: Size<Pixels>) -> WindowSize {
 pub struct Terminal {
     term: Arc<FairMutex<Term<Proxy>>>,
     /// Without one it only shows what it is fed with.
-    sender: Option<EventLoopSender>,
+    sender: Option<Sender>,
+    stage: Option<Stage>,
     parser: Processor,
     grid: Grid,
     cell: Size<Pixels>,
@@ -102,6 +151,8 @@ pub struct Terminal {
     pub exited: bool,
     /// A selection is being drawn with the mouse.
     selecting: bool,
+    /// The program was told about a button that is still down.
+    held_down: bool,
     /// The cell of the last report to a program that follows the mouse.
     reported: Option<Cell>,
     /// Text of several lines that waits for a prompt which takes it without running it.
@@ -186,6 +237,41 @@ impl Shell {
     }
 }
 
+fn passing(sender: EventLoopSender) -> Sender {
+    Rc::new(move |message| {
+        let _ = sender.send(message);
+    })
+}
+
+/// Ligatures would join characters that belong to cells of their own.
+fn mono(theme: &Theme) -> Font {
+    let mut mono = font(theme.mono_font_family.clone());
+    mono.features = FontFeatures::disable_ligatures();
+    mono
+}
+
+fn cell_of(family: SharedString, font_size: Pixels, height: Pixels, window: &Window) -> Size<Pixels> {
+    let system = window.text_system();
+    let width = system.ch_advance(system.resolve_font(&font(family)), font_size);
+    size(width.unwrap_or(px(8.)), height)
+}
+
+impl Stage {
+    /// Chosen cells for the message, with what they look like.
+    fn quote(&self, text: &str, colours: &str) -> String {
+        let Self { look, .. } = self;
+        let ground = if look.light { "light" } else { "dark" };
+        let mut quoted = format!(
+            "From the screen of the terminal app `{}`, {}, {ground} background:\n```\n{text}\n```\n",
+            look.command, look.size
+        );
+        if !colours.is_empty() {
+            quoted += &format!("Its colours:\n{colours}");
+        }
+        quoted
+    }
+}
+
 /// Program and arguments. A path with spaces does not need quotes.
 fn program(text: &str) -> Option<(String, Vec<String>)> {
     let text = text.trim();
@@ -211,7 +297,102 @@ impl Terminal {
             events,
         } = shell;
         let task = Self::follow(events, cx);
-        Self::with(term, Some(sender), task, (dir, agent), model, to_chat, cx)
+        Self::with(term, Some(passing(sender)), task, (dir, agent), model, to_chat, cx)
+    }
+
+    /// The screen of a terminal app, which goes on without this view.
+    pub fn app(
+        session: String,
+        look: tui::Look,
+        term: tui::Screen,
+        dir: PathBuf,
+        model: Entity<Model>,
+        to_chat: ToChat,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let hub = model.read(cx).tui.clone();
+        let sender: Sender = Rc::new(move |message| {
+            if let Msg::Input(bytes) = message {
+                hub.input(&session, bytes.into_owned());
+            }
+        });
+        let mut this = Self::with(term, Some(sender), Task::ready(()), (dir, None), model, to_chat, cx);
+        this.stage = Some(Stage {
+            theme: crate::theme::with_light(look.light, cx),
+            look,
+            room: tui::Size::default(),
+            kept: None,
+        });
+        this
+    }
+
+    /// How the app stands now.
+    pub fn set_look(&mut self, look: tui::Look, cx: &mut Context<Self>) {
+        if let Some(stage) = &mut self.stage {
+            stage.theme = crate::theme::with_light(look.light, cx);
+            stage.look = look;
+        }
+        cx.notify();
+    }
+
+    /// Another run of the app, which can be compared with the same screen.
+    pub fn go_on(&mut self, look: tui::Look, term: tui::Screen, cx: &mut Context<Self>) {
+        self.term = term;
+        (self.reported, self.selecting) = (None, false);
+        self.set_look(look, cx);
+    }
+
+    pub fn room(&self) -> Option<tui::Size> {
+        self.stage.as_ref().map(|stage| stage.room)
+    }
+
+    pub fn takes_mouse(&self) -> bool {
+        self.term.lock().mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// Remembers the screen to compare with, or forgets it.
+    pub fn compare(&mut self, on: bool, cx: &mut Context<Self>) {
+        // `pieces` locks the screen as well.
+        let shot = screen::shot(&*self.term.lock());
+        let kept = self.stage.as_ref().filter(|_| on).map(|stage| Kept {
+            size: stage.look.size,
+            shot,
+            pieces: self.pieces(false, &mono(cx.theme()), &stage.theme),
+            ground: stage.theme.background,
+        });
+        if let Some(stage) = &mut self.stage {
+            stage.kept = kept;
+        }
+        cx.notify();
+    }
+
+    /// Where the screen differs from the remembered one. `None` if there is none.
+    pub fn differences(&self) -> Option<Vec<(usize, Range<usize>)>> {
+        let kept = self.stage.as_ref()?.kept.as_ref()?;
+        Some(screen::differences(&kept.shot, &screen::shot(&*self.term.lock())))
+    }
+
+    /// The remembered screen.
+    pub fn kept(&self, cx: &App) -> Option<AnyElement> {
+        let kept = self.stage.as_ref()?.kept.as_ref()?;
+        let (pieces, grid, ground) = (kept.pieces.clone(), kept.size, kept.ground);
+        let marks = self.differences().unwrap_or_default();
+        let p = crate::theme::palette(cx);
+        let theme = cx.theme();
+        let (family, font_size) = (theme.mono_font_family.clone(), theme.mono_font_size);
+        let line_height = (font_size * 1.4).round();
+        let drawing = canvas(
+            move |bounds, window, _| shrunk(bounds.size, cell_of(family, font_size, line_height, window), grid),
+            move |bounds, (cell, scale), window, cx| {
+                let origin = bounds.origin + point(PADDING, PADDING);
+                for piece in pieces {
+                    piece.paint(origin, cell, font_size * scale, window, cx);
+                }
+                paint_stage(origin, cell, grid, &marks, (p.line, p.orange), window);
+            },
+        );
+        let drawing = drawing.size_full();
+        Some(div().size_full().overflow_hidden().bg(ground).child(drawing).into_any_element())
     }
 
     /// Shows output that comes from somewhere else than a shell, colours included.
@@ -239,7 +420,7 @@ impl Terminal {
 
     fn with(
         term: Arc<FairMutex<Term<Proxy>>>,
-        sender: Option<EventLoopSender>,
+        sender: Option<Sender>,
         task: Task<()>,
         (dir, agent): (PathBuf, Option<String>),
         model: Entity<Model>,
@@ -249,6 +430,7 @@ impl Terminal {
         Self {
             term,
             sender,
+            stage: None,
             parser: Processor::new(),
             grid: START_GRID,
             cell: size(px(8.), px(18.)),
@@ -256,6 +438,7 @@ impl Terminal {
             scrolled: px(0.),
             exited: false,
             selecting: false,
+            held_down: false,
             reported: None,
             waiting: None,
             held: None,
@@ -295,7 +478,7 @@ impl Terminal {
         match Shell::start(&self.dir, &own) {
             Ok(shell) => {
                 self.term = shell.term;
-                self.sender = Some(shell.sender);
+                self.sender = Some(passing(shell.sender));
                 self._events = Self::follow(shell.events, cx);
                 (self.grid, self.exited, self.touched) = (START_GRID, false, false);
                 (self.waiting, self.held, self.reported) = (None, None, None);
@@ -381,7 +564,7 @@ impl Terminal {
 
     fn tell(&self, message: Msg) {
         if let Some(sender) = &self.sender {
-            let _ = sender.send(message);
+            sender(message);
         }
     }
 
@@ -484,8 +667,18 @@ impl Terminal {
         let Some(text) = self.selected() else {
             return self.typed(b"\x0c".to_vec());
         };
-        self.term.lock().selection = None;
-        let text = format!("From the terminal:\n```\n{}\n```\n", text.trim_end());
+        let mut term = self.term.lock();
+        let chosen = term.selection.take().and_then(|s| s.to_range(&*term));
+        let colours = match (&self.stage, chosen) {
+            (Some(_), Some(range)) => screen::colours(&*term, |cell| range.contains(cell)),
+            _ => String::new(),
+        };
+        drop(term);
+        let text = text.trim_end();
+        let text = match &self.stage {
+            Some(stage) => stage.quote(text, &colours),
+            None => format!("From the terminal:\n```\n{text}\n```\n"),
+        };
         let to_chat = self.to_chat.clone();
         window.defer(cx, move |window, cx| to_chat(text, window, cx));
         cx.notify();
@@ -493,7 +686,7 @@ impl Terminal {
 
     /// Puts a command that does what was described at the prompt, without running it.
     fn command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.exited || self.thinking.is_some() || self.sender.is_none() {
+        if self.exited || self.thinking.is_some() || self.sender.is_none() || self.stage.is_some() {
             return;
         }
         let view = cx.weak_entity();
@@ -550,6 +743,14 @@ impl Terminal {
         let lines = ((bounds.size.height - PADDING * 2.) / cell.height)
             .floor()
             .max(1.) as usize;
+        if let Some(stage) = &mut self.stage {
+            let usual = shrunk(bounds.size, cell, stage.look.size).0;
+            stage.room = tui::Size { columns: columns.min(400), rows: lines.min(200) };
+            let look = stage.look.size;
+            self.grid = Grid { columns: look.columns, lines: look.rows };
+            self.cell = usual;
+            return;
+        }
         let grid = Grid { columns, lines };
         if grid != self.grid || cell != self.cell {
             (self.grid, self.cell) = (grid, cell);
@@ -613,6 +814,7 @@ impl Terminal {
         if self.follows_mouse(event.modifiers) {
             if let Some(button) = button_code(event.button) {
                 self.report(button, true, event.position, event.modifiers);
+                self.held_down = true;
             }
             // The program has a use for the right button of its own.
             cx.stop_propagation();
@@ -623,6 +825,7 @@ impl Terminal {
         }
         let (cell, side) = self.cell_at(event.position);
         let kind = match event.click_count {
+            1 if event.modifiers.alt => SelectionType::Block,
             1 => SelectionType::Simple,
             2 => SelectionType::Semantic,
             _ => SelectionType::Lines,
@@ -634,7 +837,9 @@ impl Terminal {
 
     fn release(&mut self, event: &MouseUpEvent) {
         self.reported = None;
+        let told = std::mem::take(&mut self.held_down);
         if !std::mem::take(&mut self.selecting)
+            && told
             && self.follows_mouse(event.modifiers)
             && let Some(button) = button_code(event.button)
         {
@@ -724,7 +929,8 @@ impl Terminal {
                 }
                 .or_else(|| color(c, ground, theme))
             };
-            let (mut fg, mut bg) = (own(cell.fg, false), own(cell.bg, true));
+            let page = matches!(cell.bg, Color::Named(NamedColor::Background));
+            let (mut fg, mut bg) = (own(cell.fg, !page), own(cell.bg, true));
             if cell.flags.contains(Flags::INVERSE) {
                 (fg, bg) = (
                     Some(bg.unwrap_or(theme.background)),
@@ -873,22 +1079,6 @@ fn button_code(button: MouseButton) -> Option<u8> {
     }
 }
 
-/// A report about the mouse, in the newer form or the one from X10.
-fn mouse_bytes(button: u8, down: bool, x: usize, y: usize, sgr: bool) -> Vec<u8> {
-    if sgr {
-        let end = if down { 'M' } else { 'm' };
-        return format!("\x1b[<{button};{};{}{end}", x + 1, y + 1).into_bytes();
-    }
-    // The old form has no room for places further out, nor for which button was let go.
-    if x > 222 || y > 222 {
-        return vec![];
-    }
-    let button = if down { button } else { button & !3 | 3 };
-    let mut bytes = b"\x1b[M".to_vec();
-    bytes.extend([32 + button, 33 + x as u8, 33 + y as u8]);
-    bytes
-}
-
 fn from_rgb(c: Rgb) -> Hsla {
     rgb(u32::from_be_bytes([0, c.r, c.g, c.b])).into()
 }
@@ -910,10 +1100,10 @@ fn plain_color(index: usize, theme: &Theme) -> Rgb {
 }
 
 /// `None` is the terminal's own foreground or background. `ground` asks for the color behind
-/// the text.
+/// the text, or for text on such a color.
 fn color(color: Color, ground: bool, theme: &Theme) -> Option<Hsla> {
     let ansi = |index: u8| match index {
-        // White text has to be dark on a light page, but white behind text has to stay light.
+        // White text has to be dark on a light page, but white behind text or on a color has to stay light.
         7 if ground && !theme.is_dark() => rgb(0xd4d4d4).into(),
         15 if ground && !theme.is_dark() => rgb(0xf2f2f2).into(),
         0 => rgb(0x3b3b3b).into(),
@@ -964,78 +1154,13 @@ fn color(color: Color, ground: bool, theme: &Theme) -> Option<Hsla> {
 /// What a terminal sends for a key. `None` leaves the key to the app.
 fn key_bytes(key: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     let m = key.modifiers;
-    if m.platform {
-        return None;
-    }
-    let modifier = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.control as u8;
-    let letter = |c: char| match (modifier, app_cursor) {
-        (1, true) => format!("\x1bO{c}"),
-        (1, false) => format!("\x1b[{c}"),
-        _ => format!("\x1b[1;{modifier}{c}"),
+    let held = Held {
+        shift: m.shift,
+        alt: m.alt,
+        control: m.control,
     };
-    let tilde = |n: u8| {
-        if modifier == 1 {
-            format!("\x1b[{n}~")
-        } else {
-            format!("\x1b[{n};{modifier}~")
-        }
-    };
-    let text = match key.key.as_str() {
-        "enter" if m.alt => "\x1b\r".into(),
-        "enter" => "\r".into(),
-        "tab" if m.shift => "\x1b[Z".into(),
-        "tab" => "\t".into(),
-        "escape" => "\x1b".into(),
-        "backspace" if m.alt => "\x1b\x7f".into(),
-        "backspace" if m.control => "\x08".into(),
-        "backspace" => "\x7f".into(),
-        "up" => letter('A'),
-        "down" => letter('B'),
-        "right" => letter('C'),
-        "left" => letter('D'),
-        "home" => letter('H'),
-        "end" => letter('F'),
-        "insert" => tilde(2),
-        "delete" => tilde(3),
-        "pageup" => tilde(5),
-        "pagedown" => tilde(6),
-        "f1" => "\x1bOP".into(),
-        "f2" => "\x1bOQ".into(),
-        "f3" => "\x1bOR".into(),
-        "f4" => "\x1bOS".into(),
-        "f5" => tilde(15),
-        "f6" => tilde(17),
-        "f7" => tilde(18),
-        "f8" => tilde(19),
-        "f9" => tilde(20),
-        "f10" => tilde(21),
-        "f11" => tilde(23),
-        "f12" => tilde(24),
-        "space" if m.control => "\0".into(),
-        name if m.control => {
-            let c = name.chars().next().filter(|_| name.len() == 1)?;
-            let code = match c {
-                'a'..='z' => c as u8 & 0x1f,
-                '@' | '2' => 0,
-                '[' | '3' => 0x1b,
-                '\\' | '4' => 0x1c,
-                ']' | '5' => 0x1d,
-                '^' | '6' => 0x1e,
-                '_' | '/' | '-' | '7' => 0x1f,
-                _ => return None,
-            };
-            let prefix = if m.alt { "\x1b" } else { "" };
-            format!("{prefix}{}", code as char)
-        }
-        name => {
-            let typed = key
-                .key_char
-                .clone()
-                .or_else(|| (name.chars().count() == 1).then(|| name.to_owned()))?;
-            if m.alt { format!("\x1b{typed}") } else { typed }
-        }
-    };
-    Some(text.into_bytes())
+    let bytes = tui::keys::key_bytes(&key.key, key.key_char.as_deref(), held, app_cursor);
+    bytes.filter(|_| !m.platform)
 }
 
 /// Text from the keyboard or an input method. There is nothing to read back from a terminal.
@@ -1124,12 +1249,14 @@ impl EntityInputHandler for Terminal {
 
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (family, font_size) = (theme.mono_font_family.clone(), theme.mono_font_size);
+        let theme = self.stage.as_ref().map_or(cx.theme(), |stage| &stage.theme);
+        let (family, font_size) = (cx.theme().mono_font_family.clone(), cx.theme().mono_font_size);
         let line_height = (font_size * 1.4).round();
-        let mut mono = font(family.clone());
-        // Ligatures would join characters that belong to cells of their own.
-        mono.features = FontFeatures::disable_ligatures();
+        let mono = mono(cx.theme());
+        let ground = theme.background;
+        let staged = self.stage.as_ref().map(|stage| stage.look.size);
+        let marks = self.differences().unwrap_or_default();
+        let colours = (crate::theme::palette(cx).line, crate::theme::palette(cx).orange);
         let pieces = self.pieces(self.focus.is_focused(window), &mono, theme);
         self.used = Instant::now();
         let marked = (!self.marked.is_empty()).then(|| {
@@ -1152,19 +1279,21 @@ impl Render for Terminal {
         let family_for_size = family.clone();
         let measure = canvas(
             move |bounds, window, cx| {
-                let font_id = window.text_system().resolve_font(&font(family_for_size));
-                let width = window
-                    .text_system()
-                    .ch_advance(font_id, font_size)
-                    .unwrap_or(px(8.));
-                let cell = size(width, line_height);
+                let cell = cell_of(family_for_size, font_size, line_height, window);
                 let _ = view.update(cx, |this, cx| this.fit(bounds, cell, cx));
-                cell
+                match staged {
+                    Some(grid) => shrunk(bounds.size, cell, grid),
+                    None => (cell, 1.),
+                }
             },
-            move |bounds, cell, window, cx| {
+            move |bounds, (cell, scale), window, cx| {
                 let origin = bounds.origin + point(PADDING, PADDING);
+                let font_size = font_size * scale;
                 for piece in pieces {
                     piece.paint(origin, cell, font_size, window, cx);
+                }
+                if let Some(grid) = staged {
+                    paint_stage(origin, cell, grid, &marks, colours, window);
                 }
                 if let Some((text, run)) = marked {
                     let place = point(cell.width * column as f32, cell.height * line as f32);
@@ -1215,7 +1344,7 @@ impl Render for Terminal {
                             })),
                     )
                     .into_any_element()
-            } else if self.sender.is_none() {
+            } else if self.sender.is_none() || self.stage.is_some() {
                 div().into_any_element()
             } else {
                 // Only under the pointer, because it covers the end of a line.
@@ -1245,7 +1374,7 @@ impl Render for Terminal {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(theme.background)
+            .bg(ground)
             .font_family(family)
             .text_size(font_size)
             .line_height(line_height)
@@ -1273,7 +1402,7 @@ impl Render for Terminal {
                 let app_cursor = this.term.lock().mode().contains(TermMode::APP_CURSOR);
                 if let Some(bytes) = key_bytes(&event.keystroke, app_cursor) {
                     match event.keystroke.key.as_str() {
-                        "enter" if std::mem::take(&mut this.touched) => {
+                        "enter" if std::mem::take(&mut this.touched) && this.stage.is_none() => {
                             if let Some(line) = this.entered() {
                                 let dir = this.dir.clone();
                                 this.model
@@ -1336,11 +1465,12 @@ impl Render for Terminal {
                     return menu;
                 };
                 let (chosen, still) = (this.selected().is_some(), this.sender.is_none());
+                let app = this.stage.is_some();
                 menu.menu_with_disabled("Copy", Box::new(CopyText), !chosen)
                     .menu_with_disabled("Paste", Box::new(PasteText), still)
                     .separator()
                     .menu_with_disabled("Add to the message", Box::new(AddToChat), !chosen)
-                    .menu_with_disabled("Describe a command…", Box::new(InlineCommand), still)
+                    .menu_with_disabled("Describe a command…", Box::new(InlineCommand), still || app)
             })
     }
 }

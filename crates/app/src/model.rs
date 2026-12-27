@@ -101,6 +101,8 @@ pub enum ModelEvent {
     Visit(PathBuf),
     /// A browser tab drew something.
     Browser,
+    /// A terminal app started, ended or was handed over.
+    TerminalApp,
     Message(Level, String),
     /// The agent of this session did nothing with its first message.
     Refused(String, Prompt),
@@ -352,6 +354,7 @@ pub struct Model {
     /// Breakpoints, and the programs that are debugged.
     pub debugger: Arc<debil_core::debug::Hub>,
     pub tests: Arc<debil_core::testing::Hub>,
+    pub tui: Arc<debil_core::tui::Hub>,
     /// What voice input works with, once somebody wanted it.
     pub speech: Option<&'static SpeechModel>,
     speech_load: Option<SpeechLoad>,
@@ -449,6 +452,8 @@ impl Model {
         runtime.browser = Some(hub.clone());
         let debugger = debil_core::debug::Hub::new(store.root.join("breakpoints.json"));
         runtime.debugger = Some(debugger.clone());
+        let tui = debil_core::tui::Hub::new();
+        runtime.terminal_app = Some(tui.clone());
         let (screen, looking) = Screen::new(store.root.join("remote-control.token"));
         screen.limit(&settings.computer_program);
         let screen = Arc::new(screen);
@@ -478,6 +483,7 @@ impl Model {
             computer,
             debugger,
             tests: debil_core::testing::Hub::new(),
+            tui,
             speech: speech::installed(),
             speech_load: None,
             looking: Some(looking),
@@ -518,6 +524,7 @@ impl Model {
         model.load_logins(cx);
         model.load_forges(cx);
         model.watch_browser(cx);
+        crate::tui_view::watch(&model.tui, cx);
         model.count_recent(cx);
         cx.spawn(async move |this, cx| {
             loop {
@@ -1057,6 +1064,7 @@ impl Model {
             browser: None,
             computer: None,
             debugger: None,
+            terminal_app: None,
             logins: self.runtime.logins.clone(),
             bridge: None,
         };
@@ -1691,6 +1699,7 @@ impl Model {
             };
         }
         self.hub.new_turn(id);
+        self.tui.set_light(!gpui_kit::component::ActiveTheme::theme(&**cx).is_dark());
         let events = self.sessions[index].submit(
             prompt,
             when,
@@ -2080,8 +2089,9 @@ impl Model {
         cx.notify();
     }
 
-    /// Closes the browser pages of a session.
+    /// Closes the browser pages of a session, and its terminal app.
     fn close_pages(&self, id: &str) {
+        self.tui.close(id);
         let (hub, id) = (self.hub.clone(), id.to_owned());
         let work = move || async move { hub.close_session(&id).await };
         drop(self.runtime.run(work));
@@ -3742,6 +3752,10 @@ pub fn rule_text(request: &event::Request) -> &'static str {
             Some(Subject::Fetch(_)) => "reading pages of this site",
             Some(Subject::Tool(name)) if name.starts_with("BrowserTab ") => {
                 "the browser on this site"
+            }
+            Some(Subject::Tool(name)) if name.starts_with("TerminalApp ") => "typing into this app",
+            Some(Subject::Tool(name)) if name.starts_with("TerminalScreen ") => {
+                "looking at this app"
             }
             _ => "this tool",
         },

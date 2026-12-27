@@ -56,6 +56,8 @@ pub struct SessionSpec {
     pub browser: Option<Arc<crate::browser::Hub>>,
     /// The debugger the person sees too.
     pub debugger: Option<Arc<crate::debug::Hub>>,
+    /// The screen for terminal apps, which the person sees too.
+    pub terminal_app: Option<Arc<crate::tui::Hub>>,
     /// The person lets agents use this computer.
     pub computer: Option<Arc<crate::computer::Computer>>,
     /// Sign-ins to MCP servers.
