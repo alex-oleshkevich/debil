@@ -323,6 +323,7 @@ fn start(agent: Agent, change: impl FnOnce(&mut SessionSpec)) -> Run {
         memory_file: dir.path().join("memory.md"),
         browser: None,
         debugger: None,
+        android: None,
         computer: None,
         logins: debil_core::oauth::Logins::new().0,
         bridge: None,
