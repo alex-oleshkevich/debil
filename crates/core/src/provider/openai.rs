@@ -16,6 +16,7 @@ use crate::price::Tokens;
 use crate::sandbox::{self, Sandbox, Watch};
 use crate::store::{Team, read_json, write_json};
 use crate::tools::{self, Access};
+use crate::tui;
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -619,6 +620,14 @@ fn told(message: &Value) -> String {
     text + "\n\n"
 }
 
+/// The name of a call for hooks and skills. Starting a terminal app is running a command.
+fn public_call<'a>(tool: &'a str, args: &Value) -> &'a str {
+    match tool {
+        tui::NAME if args["action"] == "start" => public_name("bash"),
+        other => public_name(other),
+    }
+}
+
 /// The names that hooks and subagent files use for tools.
 fn public_name(tool: &str) -> &str {
     match tool {
@@ -1170,6 +1179,9 @@ impl Loop {
             if self.spec.debugger.is_some() {
                 tools.push(debug::definition());
             }
+            if self.spec.terminal_app.is_some() {
+                tools.push(tui::definition(self.sandbox.is_some()));
+            }
             if self.spec.computer.is_some() {
                 tools.push(crate::computer::definition());
             }
@@ -1659,7 +1671,7 @@ impl Loop {
             let text = format!("Error: you may not use {}.", call.name);
             return Ok(Step::Done(text, true));
         }
-        let public = public_name(&call.name).to_owned();
+        let public = public_call(&call.name, &args).to_owned();
         let verdict = self
             .hooks(
                 "PreToolUse",
@@ -1703,7 +1715,7 @@ impl Loop {
         for text in context {
             output.push_str(&format!("\n\n[{text}]"));
         }
-        let public = public_name(&call.name);
+        let public = public_call(&call.name, args);
         if !malformed && self.last != ToolStatus::Declined {
             let failed = output.starts_with("Error:") || self.last == ToolStatus::Failed;
             let response = json!({
@@ -1734,7 +1746,7 @@ impl Loop {
         self.last = ToolStatus::Done;
         match call.name.as_str() {
             "ask_user" | "write_plan" | "delegate" | "save_memory" | "browser"
-            | "computer" | debug::NAME | "update_plan"
+            | "computer" | debug::NAME | tui::NAME | "update_plan"
                 if self.chat.parent.is_some() =>
             {
                 return Ok((format!("Error: you may not use {}.", call.name), true));
@@ -1778,6 +1790,12 @@ impl Loop {
                 return self.browse(call, args, pictures).await;
             }
             debug::NAME if self.spec.debugger.is_some() => return self.debug(call, args).await,
+            tui::NAME if self.spec.terminal_app.is_some() => {
+                return match args["action"] == "start" {
+                    true => self.start_app(call, args).await,
+                    false => self.use_app(call, args).await,
+                };
+            }
             "computer" if self.spec.computer.is_some() => {
                 return self.compute(call, args, pictures).await;
             }
@@ -2210,7 +2228,7 @@ impl Loop {
             return Ok(Err(FORBIDDEN.into()));
         }
         let bypass = self.spec.mode == Mode::Bypass && leaves.is_none();
-        let public = public_name(&call.name).to_owned();
+        let public = public_call(&call.name, &args).to_owned();
         let (mut rule, mut told) = (rule, String::new());
         let subject = leaves.as_ref().unwrap_or(&need.subject);
         let skill = self.skills_say(&public, Some(subject));
@@ -2679,6 +2697,145 @@ impl Loop {
             return Ok((refusal, false));
         }
         let work = hub.act(&folder, &session, args);
+        match stoppable(&mut self.io, &mut self.waiting, work).await? {
+            Ok(text) => {
+                card.status = ToolStatus::Done;
+                card.output = text.clone();
+                self.show(&call.id, Body::Tool(card));
+                Ok((text, false))
+            }
+            Err(error) => Ok((self.failed(call, card, error), false)),
+        }
+    }
+
+    /// Starts a terminal app the way a command is run.
+    async fn start_app(&mut self, call: &Call, args: &Value) -> Result<(String, bool), Stop> {
+        let Some(hub) = self.spec.terminal_app.clone() else {
+            return Ok(("Error: there is no terminal for apps.".into(), true));
+        };
+        let mut card = tui::card(args);
+        self.show(&call.id, Body::Tool(card.clone()));
+        let (access, size) = match tools::access("bash", args, &self.spec.cwd)
+            .and_then(|access| Ok((access, tui::size_of(args)?.unwrap_or_default())))
+        {
+            Ok(both) => both,
+            Err(error) => return Ok((self.failed(call, card, error), true)),
+        };
+        if self.read_only() {
+            card.status = ToolStatus::Declined;
+            self.show(&call.id, Body::Tool(card));
+            return Ok(("Not allowed: you can only read right now.".into(), false));
+        }
+        let Access::Shell(mut command) = access.clone() else {
+            return Ok(("Error: say what to run.".into(), true));
+        };
+        let place = self.place(&command, args["outside_sandbox"] == true);
+        if let Some(mut need) = self.need(&card, &access, place) {
+            if need.free && place == Place::Inside {
+                need.risk = Risk::High;
+                need.free = false;
+                need.reason = "The sandbox is looked over when a command has ended, and this one stays open.".into();
+            }
+            match self.approve(call, args, need).await? {
+                Err(refusal) => {
+                    card.status = ToolStatus::Declined;
+                    self.show(&call.id, Body::Tool(card));
+                    return Ok((refusal, false));
+                }
+                Ok(None) => {}
+                Ok(Some(changed)) => {
+                    let mut args = args.clone();
+                    args["command"] = changed.as_str().into();
+                    (card, command) = (tui::card(&args), changed);
+                }
+            }
+        }
+        let hidden = self.hidden().0;
+        if let Some(sandbox) = &mut self.sandbox {
+            sandbox.hidden = hidden;
+        }
+        let sandbox = self.sandbox.as_ref().filter(|_| place == Place::Inside);
+        let session = self.spec.session.clone();
+        let keys = [self.spec.agent.key_env.clone()];
+        let started = hub.start(&session, tui::Start {
+            command: &command,
+            folder: &self.spec.cwd,
+            size,
+            light: args["light"].as_bool(),
+            agent: true,
+            remove_env: if keys[0].is_empty() { &[] } else { &keys },
+            sandbox,
+        });
+        let held = sandbox.is_some();
+        if let Err(error) = started {
+            return Ok((self.failed(call, card, error), false));
+        }
+        stoppable(&mut self.io, &mut self.waiting, hub.settle(&session)).await?;
+        let failure = hub.failure(&session);
+        let mut text = match hub.told(&session) {
+            Ok(text) => text,
+            Err(error) => return Ok((self.failed(call, card, error), false)),
+        };
+        if held && failure.as_ref().is_some_and(|shown| sandbox::looks_blocked(shown)) {
+            text += match args["outside_sandbox"] == true {
+                true => "\n[This ran in the sandbox, which may be why it failed. A rule set by the user keeps it there.]",
+                false => "\n[This ran in the sandbox, which may be why it failed. If so, start it again with \
+                    outside_sandbox set to true.]",
+            };
+        }
+        if args["command"] != command.as_str() {
+            text.insert_str(0, &format!("[the user changed the command to: {command}]\n"));
+        }
+        card.status = if failure.is_some() { ToolStatus::Failed } else { ToolStatus::Done };
+        card.output = text.clone();
+        self.show(&call.id, Body::Tool(card));
+        Ok((text, false))
+    }
+
+    async fn use_app(&mut self, call: &Call, args: &Value) -> Result<(String, bool), Stop> {
+        let Some(hub) = self.spec.terminal_app.clone() else {
+            return Ok(("Error: there is no terminal for apps.".into(), true));
+        };
+        let mut card = tui::card(args);
+        self.show(&call.id, Body::Tool(card.clone()));
+        let action = args["action"].as_str().unwrap_or_default();
+        if self.read_only() && !tui::only_looks(action) {
+            card.status = ToolStatus::Declined;
+            self.show(&call.id, Body::Tool(card));
+            return Ok(("Not allowed: you can only read right now.".into(), false));
+        }
+        let wish = match hub.wish(&self.spec, args) {
+            Ok(wish) => wish,
+            Err(error) => return Ok((self.failed(call, card, error), false)),
+        };
+        let subject = Subject::Tool(wish.subject.clone());
+        let verdict = match wish.rule {
+            Some(Effect::Deny) => Err(FORBIDDEN.into()),
+            _ if self.forbidden(&subject) => Err(FORBIDDEN.into()),
+            Some(Effect::Ask) => {
+                // Without a subject no rule for the app itself answers in place of the person.
+                let kind = RequestKind::Other { subject: String::new(), detail: wish.detail };
+                granted(self.ask(call, wish.title.into(), wish.reason.into(), kind).await?)
+            }
+            _ => {
+                let need = Need {
+                    subject,
+                    free: wish.free,
+                    risk: Risk::High,
+                    title: wish.title.into(),
+                    reason: wish.reason.into(),
+                    kind: RequestKind::Other { subject: wish.subject, detail: wish.detail },
+                };
+                self.approve(call, args, need).await?
+            }
+        };
+        if let Err(refusal) = verdict {
+            card.status = ToolStatus::Declined;
+            self.show(&call.id, Body::Tool(card));
+            return Ok((refusal, false));
+        }
+        let session = self.spec.session.clone();
+        let work = hub.act(&session, wish.number, args);
         match stoppable(&mut self.io, &mut self.waiting, work).await? {
             Ok(text) => {
                 card.status = ToolStatus::Done;

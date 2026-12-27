@@ -84,6 +84,10 @@ fn main() {
             "any_agent_can_use_the_browser",
             any_agent_can_use_the_browser,
         ),
+        ("any_agent_can_use_a_terminal_app", any_agent_can_use_a_terminal_app),
+        ("openai_terminal_app_asks_like_a_command", openai_terminal_app_asks_like_a_command),
+        ("openai_terminal_app_in_the_sandbox", openai_terminal_app_in_the_sandbox),
+        ("openai_terminal_app_in_smart_mode", openai_terminal_app_in_smart_mode),
         (
             "every_agent_works_in_all_folders",
             every_agent_works_in_all_folders,
@@ -323,6 +327,7 @@ fn start(agent: Agent, change: impl FnOnce(&mut SessionSpec)) -> Run {
         memory_file: dir.path().join("memory.md"),
         browser: None,
         debugger: None,
+        terminal_app: None,
         computer: None,
         logins: debil_core::oauth::Logins::new().0,
         bridge: None,
@@ -1197,6 +1202,153 @@ fn any_agent_can_use_the_browser() {
     assert_eq!(run.seen.iter().filter(closed).count(), 2);
 }
 
+fn any_agent_can_use_a_terminal_app() {
+    let mut run = start(agent(Backend::Acp, "acp"), |spec| {
+        spec.terminal_app = Some(debil_core::tui::Hub::new());
+        rule(spec, Effect::Deny, "Exec(rm)");
+    });
+    run.prompt("app");
+    let request = run.request();
+    assert_eq!(request.title, "Run this command?");
+    assert!(matches!(&request.kind, RequestKind::Command { command, .. } if command == "cat"));
+    run.allow(&request.id);
+    let request = run.request();
+    assert_eq!(request.title, "Type into the terminal app?");
+    assert_eq!(debil_core::rules::Subject::of(&request).unwrap().patterns(run.dir.path()), ["Tool(TerminalApp cat)"]);
+    run.deny(&request.id);
+    let request = run.request();
+    run.allow(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+    let text = run.text();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 8, "{text}");
+    assert_eq!(lines[1], "No program was started here. Use start.");
+    assert!(lines[2].contains("forbids"), "{text}");
+    assert!(lines[3].contains("cat, 80 × 24. Runs"), "{text}");
+    assert!(lines[4].contains("declined"), "{text}");
+    assert!(lines[5].contains("again") && !lines[5].contains("hello"), "{text}");
+    assert!(lines[6].contains("forbids"), "{text}");
+    assert!(lines[7].contains("Stopped"), "{text}");
+}
+
+fn openai_terminal_app_asks_like_a_command() {
+    let app = |args: &str| call(debil_core::tui::NAME, args);
+    let (agent, bodies) = server(vec![
+        app(r#"{"action":"start","command":"cat"}"#),
+        app(r#"{"action":"start","command":"cat"}"#),
+        app(r#"{"action":"keys","keys":["a","Enter"]}"#),
+        app(r#"{"action":"type","text":"x; sudo y\n"}"#),
+        app(r#"{"action":"type","text":"make it\n"}"#),
+        app(r#"{"action":"keys","keys":["Up","Enter"]}"#),
+        app(r#"{"action":"start","command":"sh"}"#),
+        app(r#"{"action":"type","text":"touch made\n"}"#),
+        app(r#"{"action":"read"}"#),
+        app(r#"{"action":"keys","keys":["Enter"]}"#),
+        say("Done"),
+    ]);
+    let hub = debil_core::tui::Hub::new();
+    let shared = hub.clone();
+    let mut run = start(agent, |spec| spec.terminal_app = Some(shared));
+    run.rule(Effect::Deny, "Exec(sudo)");
+    run.rule(Effect::Ask, "Exec(make)");
+    run.prompt("go");
+    let request = run.request();
+    assert!(matches!(&request.kind, RequestKind::Command { command, .. } if command == "cat"));
+    run.deny(&request.id);
+    let request = run.request();
+    assert!(hub.look("s").is_none(), "nothing runs after a no");
+    run.allow(&request.id);
+    let request = run.request();
+    assert_eq!(request.title, "Type into the terminal app?");
+    assert!(matches!(&request.kind, RequestKind::Other { detail, .. } if detail == "cat\nPress a Enter"));
+    run.rule(Effect::Allow, "Tool(TerminalApp cat)");
+    run.allow(&request.id);
+    // The rule for the app lets it type, but not this command.
+    let request = run.request();
+    assert!(matches!(&request.kind, RequestKind::Other { subject, detail } if subject.is_empty() && detail.contains("make it")));
+    run.allow(&request.id);
+    // Nobody knows what the first key brought back.
+    let request = run.request();
+    assert!(matches!(&request.kind, RequestKind::Other { subject, detail } if subject.is_empty() && detail.contains("Up Enter")));
+    run.allow(&request.id);
+    let request = run.request();
+    assert!(matches!(&request.kind, RequestKind::Command { command, .. } if command == "sh"));
+    run.allow(&request.id);
+    loop {
+        match run.next() {
+            Event::TurnEnded { .. } => break,
+            Event::Request(request) => panic!("asked for what a shell refuses: {request:?}"),
+            _ => {}
+        }
+    }
+    assert!(!run.dir.path().join("work/made").exists());
+    let said: Vec<String> = bodies.try_iter().map(|body| ends(&body).1).collect();
+    assert!(said[1].contains("declined"), "{}", said[1]);
+    assert!(said[2].contains("cat, 80 × 24. Runs"), "{}", said[2]);
+    assert!(said[3].contains("  2 a\n"), "{}", said[3]);
+    assert!(said[4].contains("forbids"), "{}", said[4]);
+    assert!(said[8].contains("This is a shell"), "{}", said[8]);
+    assert!(said[9].contains("sh, 80 × 24. Runs"), "{}", said[9]);
+}
+
+fn openai_terminal_app_in_the_sandbox() {
+    if sandbox::problem(sandbox::Level::Offline).is_some() {
+        return;
+    }
+    let app = |args: &str| call(debil_core::tui::NAME, args);
+    let (mut agent, bodies) = server(vec![
+        app(r#"{"action":"start","command":"touch in.txt; touch ../out.txt"}"#),
+        app(r#"{"action":"start","command":"touch ../out.txt; tty","outside_sandbox":true}"#),
+        say("Done"),
+    ]);
+    agent.sandbox = sandbox::Level::Offline;
+    let mut run = start(agent, |spec| spec.terminal_app = Some(debil_core::tui::Hub::new()));
+    run.prompt("go");
+    let request = run.request();
+    assert_eq!(request.title, "Run this command?", "it stays open, so it is never free");
+    run.allow(&request.id);
+    let request = run.request();
+    assert_eq!(request.title, "Run this command outside the sandbox?");
+    let place = run.dir.path().to_owned();
+    assert!(place.join("work/in.txt").exists() && !place.join("out.txt").exists());
+    run.allow(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert!(place.join("out.txt").exists());
+    let said: Vec<String> = bodies.try_iter().map(|body| ends(&body).1).collect();
+    assert!(said[1].contains("This ran in the sandbox"), "{}", said[1]);
+    assert!(said[2].contains("/dev/pts/"), "{}", said[2]);
+}
+
+/// No model decides about keys, nor about a program that stays open in the sandbox.
+fn openai_terminal_app_in_smart_mode() {
+    let app = |args: &str| call(debil_core::tui::NAME, args);
+    for level in [sandbox::Level::Off, sandbox::Level::Offline] {
+        if level != sandbox::Level::Off && sandbox::problem(level).is_some() {
+            continue;
+        }
+        let (mut agent, _bodies) = server(vec![
+            app(r#"{"action":"start","command":"cat"}"#),
+            app(r#"{"action":"keys","keys":["a"]}"#),
+            say("Done"),
+        ]);
+        agent.sandbox = level;
+        let mut run = start(agent, |spec| {
+            spec.mode = Mode::Smart;
+            spec.terminal_app = Some(debil_core::tui::Hub::new());
+        });
+        run.prompt("go");
+        if level != sandbox::Level::Off {
+            let request = run.request();
+            assert_eq!(request.title, "Run this command?");
+            run.allow(&request.id);
+        }
+        let request = run.request();
+        assert_eq!(request.title, "Type into the terminal app?");
+        run.allow(&request.id);
+        assert_eq!(run.end(), TurnEnd::Completed);
+    }
+}
+
 fn every_agent_works_in_all_folders() {
     let other = tempfile::tempdir().unwrap();
     let dir = other.path().canonicalize().unwrap();
@@ -1254,8 +1406,25 @@ fn effort_and_speed_reach_the_agent() {
     assert!(bodies.recv().unwrap().get("reasoning_effort").is_none());
 }
 
+const BROWSED: [&str; 4] = [
+    r#"{"action":"list"}"#,
+    r#"{"action":"open","url":"https://bad.example/x"}"#,
+    r#"{"action":"open","url":"https://good.example"}"#,
+    r#"{"action":"open","url":"https://good.example"}"#,
+];
+
+const APP: [&str; 7] = [
+    r#"{"action":"read"}"#,
+    r#"{"action":"start","command":"rm -rf x"}"#,
+    r#"{"action":"start","command":"cat"}"#,
+    r#"{"action":"type","text":"hello"}"#,
+    r#"{"action":"type","text":"again"}"#,
+    r#"{"action":"type","text":"\nrm -rf x\n"}"#,
+    r#"{"action":"stop"}"#,
+];
+
 /// What an agent does with the server it was given.
-fn use_browser(server: &Value) -> String {
+fn use_tool(server: &Value, name: &str, calls: &[&str]) -> String {
     let mut command = std::process::Command::new(server["command"].as_str().unwrap());
     for arg in server["args"].as_array().unwrap() {
         command.arg(arg.as_str().unwrap());
@@ -1288,15 +1457,11 @@ fn use_browser(server: &Value) -> String {
         "tools: {}",
         tools["result"]["tools"][0]["name"].as_str().unwrap()
     )];
-    for args in [
-        json!({ "action": "list" }),
-        json!({ "action": "open", "url": "https://bad.example/x" }),
-        json!({ "action": "open", "url": "https://good.example" }),
-        json!({ "action": "open", "url": "https://good.example" }),
-    ] {
+    for args in calls {
+        let args: Value = serde_json::from_str(args).unwrap();
         let answer = ask(
             "tools/call",
-            json!({ "name": "browser", "arguments": args }),
+            json!({ "name": name, "arguments": args }),
         );
         let text = answer["result"]["content"][0]["text"].as_str().unwrap();
         said.push(text.replace('\n', " "));
@@ -3557,7 +3722,8 @@ fn fake_acp(lines: Lines) {
                         lines.next().unwrap();
                         say(&roots.to_string());
                     }
-                    "browse" => say(&use_browser(&browser)),
+                    "browse" => say(&use_tool(&browser, "browser", &BROWSED)),
+                    "app" => say(&use_tool(&browser, debil_core::tui::NAME, &APP)),
                     _ => say("hello"),
                 }
                 reply(json!({ "stopReason": reason }));

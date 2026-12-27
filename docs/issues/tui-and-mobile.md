@@ -2,11 +2,8 @@
 
 Both would work like the browser tab: one view that the person and the agent share.
 
-**Terminal programs, first.** The terminal of the app already keeps a grid of cells; agents cannot reach it.
-
-- A tool for agents: start a program, read the screen as text with colours, press keys, click, wait for a text, change the size, stop.
-- The same questions and rules as for commands, and the same sandbox.
-- Selected cells go into the message. Sizes such as 80×24 to pick from, both palettes, a diff of two screens.
+**Terminal programs** have their tab now: `crates/core/src/tui` and `crates/app/src/tui_view.rs`. Left out: folders on other computers,
+more than one program for a session, and what a program puts into the clipboard.
 
 **Phones.** Android through `adb`; the simulator of iOS exists on macOS only.
 
