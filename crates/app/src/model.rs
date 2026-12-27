@@ -103,6 +103,8 @@ pub enum ModelEvent {
     Browser,
     /// A terminal app started, ended or was handed over.
     TerminalApp,
+    /// An emulator did something.
+    Android,
     Message(Level, String),
     /// The agent of this session did nothing with its first message.
     Refused(String, Prompt),
@@ -343,6 +345,7 @@ pub struct Model {
     /// Wikis being written, and what was there before.
     writing: HashMap<PathBuf, (Option<Fetch<Wiki>>, Task<()>)>,
     pub hub: Arc<Hub>,
+    pub android: Arc<debil_core::android::Hub>,
     /// What the last reject or "put files back" of a session took away.
     pub undos: HashMap<String, Vec<(PathBuf, Undo)>>,
     /// Copies of sessions whose agent does not know the conversation yet.
@@ -450,6 +453,8 @@ impl Model {
         let hub = Hub::new(store.root.join("browser"), program.map(PathBuf::from));
         let mut runtime = Runtime::new();
         runtime.browser = Some(hub.clone());
+        let android = debil_core::android::Hub::new(store.root.join("android"));
+        runtime.android = Some(android.clone());
         let debugger = debil_core::debug::Hub::new(store.root.join("breakpoints.json"));
         runtime.debugger = Some(debugger.clone());
         let tui = debil_core::tui::Hub::new();
@@ -481,6 +486,7 @@ impl Model {
             undos: HashMap::new(),
             copying: HashSet::new(),
             computer,
+            android: android.clone(),
             debugger,
             tests: debil_core::testing::Hub::new(),
             tui,
@@ -525,6 +531,7 @@ impl Model {
         model.load_forges(cx);
         model.watch_browser(cx);
         crate::tui_view::watch(&model.tui, cx);
+        crate::android_view::watch(android, cx);
         model.count_recent(cx);
         cx.spawn(async move |this, cx| {
             loop {
@@ -1065,6 +1072,7 @@ impl Model {
             computer: None,
             debugger: None,
             terminal_app: None,
+            android: None,
             logins: self.runtime.logins.clone(),
             bridge: None,
         };
@@ -2089,9 +2097,10 @@ impl Model {
         cx.notify();
     }
 
-    /// Closes the browser pages of a session, and its terminal app.
+    /// Closes the browser pages of a session and its terminal app, and lets go of its emulator.
     fn close_pages(&self, id: &str) {
         self.tui.close(id);
+        self.android.leave(id);
         let (hub, id) = (self.hub.clone(), id.to_owned());
         let work = move || async move { hub.close_session(&id).await };
         drop(self.runtime.run(work));

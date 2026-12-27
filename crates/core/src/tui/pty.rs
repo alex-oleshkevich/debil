@@ -289,8 +289,7 @@ pub(super) async fn drive(
     screen: Arc<FairMutex<Term<Proxy>>>,
     light: Arc<AtomicBool>,
     mut size: Size,
-    mut orders: UnboundedReceiver<Order>,
-    mut asked: UnboundedReceiver<Event>,
+    (mut orders, mut asked): (UnboundedReceiver<Order>, UnboundedReceiver<Event>),
 ) {
     let pid = pty.child.id();
     let master = pty.master.clone();

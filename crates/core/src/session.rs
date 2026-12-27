@@ -510,6 +510,7 @@ impl Session {
         spec.computer = runtime.computer.clone();
         spec.debugger = runtime.debugger.clone();
         spec.terminal_app = runtime.terminal_app.clone();
+        spec.android = runtime.android.clone().filter(|hub| hub.available());
         self.default_model = agent.model.clone();
         self.used = match agent.backend {
             Backend::Claude | Backend::OpenAi => self.meta.usage,
@@ -564,6 +565,7 @@ impl Session {
             browser: None,
             debugger: None,
             terminal_app: None,
+            android: None,
             computer: None,
             logins: runtime.logins.clone(),
             bridge: None,

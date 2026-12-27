@@ -54,6 +54,8 @@ pub struct SessionSpec {
     /// Notes our own agent keeps about this project.
     pub memory_file: PathBuf,
     pub browser: Option<Arc<crate::browser::Hub>>,
+    /// The Android emulators the person sees too.
+    pub android: Option<Arc<crate::android::Hub>>,
     /// The debugger the person sees too.
     pub debugger: Option<Arc<crate::debug::Hub>>,
     /// The screen for terminal apps, which the person sees too.

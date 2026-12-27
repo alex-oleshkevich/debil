@@ -144,6 +144,8 @@ pub struct SessionView {
     /// Why answers were not sent.
     wrong: HashMap<(String, usize), &'static str>,
     pub pane: Option<Entity<Pane>>,
+    /// How often the agent opened an emulator.
+    devices: usize,
     /// Pages the agent has open in the browser.
     pages: usize,
     /// The run of the terminal app that was shown last.
@@ -200,6 +202,7 @@ impl SessionView {
             cx.subscribe_in(&model, window, |this, _, event, window, cx| match event {
                 ModelEvent::Browser => this.show_page(window, cx),
                 ModelEvent::TerminalApp => this.show_app(window, cx),
+                ModelEvent::Android => this.show_device(window, cx),
                 ModelEvent::Transcript(id) if *id == this.id => this.sync(cx),
                 ModelEvent::Files(id) if *id == this.id => {
                     this.composer.update(cx, |c, _| c.forget_files());
@@ -253,6 +256,7 @@ impl SessionView {
             pane: None,
             pages: 0,
             app: 0,
+            devices: 0,
             pane_open: false,
             pane_offered: false,
             pane_full: false,
@@ -532,12 +536,26 @@ impl SessionView {
         let tabs = self.model.read(cx).hub.tabs(&self.id);
         let pages = tabs.iter().filter(|t| t.agent).count();
         let more = pages > std::mem::replace(&mut self.pages, pages);
-        if !more || self.side {
+        if more {
+            self.offer(Kind::Browser, window, cx);
+        }
+    }
+
+    /// The same for an emulator.
+    fn show_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = self.model.read(cx).android.offered(&self.id);
+        if opened > std::mem::replace(&mut self.devices, opened) {
+            self.offer(Kind::Android, window, cx);
+        }
+    }
+
+    fn offer(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side {
             return;
         }
         let front = !self.pane_open && !self.tight() && self.narrow.is_none();
         self.pane(cx)
-            .update(cx, |pane, cx| pane.offer_browser(front, window, cx));
+            .update(cx, |pane, cx| pane.offer(kind, front, window, cx));
         self.pane_open |= front;
         cx.notify();
     }
@@ -2943,6 +2961,55 @@ fn doing(item: Option<&Item>) -> &'static str {
     }
 }
 
+fn android_sentence(tool: &Tool, say: impl Fn(&str, &str, &str) -> String) -> String {
+    let word = |key: &str| {
+        visible(
+            tool.input[key]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .next()
+                .unwrap_or_default(),
+        )
+    };
+    let aim = match (word("name"), tool.input["element"].as_u64()) {
+        (name, _) if !name.is_empty() => format!("“{name}”"),
+        (_, Some(element)) => format!("element {element}"),
+        _ => "a place on the screen".into(),
+    };
+    let (verb, what) = match tool.input["action"].as_str().unwrap_or_default() {
+        "list" => (say("Listing", "Listed", "List"), "the emulators".into()),
+        "open" => (
+            say("Opening", "Opened", "Open"),
+            format!("the emulator {}", word("device")),
+        ),
+        "look" => (say("Looking", "Looked", "Look"), "at the emulator".into()),
+        "screenshot" => (
+            say("Taking", "Took", "Take"),
+            "a picture of the emulator".into(),
+        ),
+        "press" => (say("Pressing", "Pressed", "Press"), aim),
+        "type" => (
+            say("Typing", "Typed", "Type"),
+            format!("“{}”", word("text")),
+        ),
+        "swipe" => (say("Swiping", "Swiped", "Swipe"), word("direction")),
+        "key" => (say("Pressing", "Pressed", "Press"), word("key")),
+        "wait" => (say("Waiting", "Waited", "Wait"), "for the emulator".into()),
+        "logs" => (
+            say("Reading", "Read", "Read"),
+            "the log of the emulator".into(),
+        ),
+        "install" => (say("Installing", "Installed", "Install"), word("path")),
+        "start" => (say("Starting", "Started", "Start"), word("app")),
+        other => (
+            say("Using", "Used", "Use"),
+            format!("the emulator: {other}"),
+        ),
+    };
+    format!("{verb} {what}")
+}
+
 /// `Ran cargo test`, `Read src/main.rs`: a tool call as a person would tell it. What did not
 /// happen is named without claiming that it did: `Edit src/main.rs`, with the mark behind it.
 pub fn sentence(tool: &Tool) -> String {
@@ -2999,6 +3066,9 @@ pub fn sentence(tool: &Tool) -> String {
             other => (say("Using", "Used", "Use"), format!("the browser: {other}")),
         };
         return format!("{verb} {what}");
+    }
+    if tool.name == "Android" {
+        return android_sentence(tool, say);
     }
     match tool.name.as_str() {
         "ExitPlanMode" => {

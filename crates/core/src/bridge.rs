@@ -4,6 +4,7 @@
 //! The agent starts `debil --mcp`, which only passes lines on to this process. Here the
 //! call is checked against the rules and the mode, the same way for every agent.
 
+use crate::android;
 use crate::browser::{self, Hub};
 use crate::computer::{self, Computer, Gate};
 use crate::config::Backend;
@@ -42,6 +43,7 @@ pub fn card(tool: &str, args: &Value) -> Tool {
         computer::NAME => computer::card(args),
         debug::NAME => debug::card(args),
         tui::NAME => tui::card(args),
+        android::NAME => android::card(args),
         _ => browser::card(args, ""),
     }
 }
@@ -52,6 +54,7 @@ enum Use {
     Computer,
     Debugger,
     TerminalApp,
+    Android,
 }
 
 impl Use {
@@ -61,6 +64,7 @@ impl Use {
             computer::NAME => Some(Use::Computer),
             debug::NAME => Some(Use::Debugger),
             tui::NAME => Some(Use::TerminalApp),
+            android::NAME => Some(Use::Android),
             _ => None,
         }
     }
@@ -89,6 +93,7 @@ pub struct Bridge {
     terminal_app: Option<Arc<tui::Hub>>,
     /// The key of the agent, which is not for programs.
     key: Option<String>,
+    android: Option<Arc<android::Hub>>,
     folder: PathBuf,
     session: String,
     counter: usize,
@@ -101,7 +106,8 @@ impl Bridge {
         let nothing = spec.browser.is_none()
             && spec.computer.is_none()
             && spec.debugger.is_none()
-            && spec.terminal_app.is_none();
+            && spec.terminal_app.is_none()
+            && spec.android.is_none();
         if nothing || spec.agent.backend == Backend::OpenAi {
             return None;
         }
@@ -119,6 +125,7 @@ impl Bridge {
             spec.browser.as_ref().map(|_| browser::definition()),
             spec.debugger.as_ref().map(|_| debug::definition()),
             spec.terminal_app.as_ref().map(|_| tui::definition(false)),
+            spec.android.as_ref().map(|_| android::definition()),
             spec.computer.as_ref().map(|_| computer::definition()),
         ];
         let tools: Vec<Value> = tools.into_iter().flatten().map(offer).collect();
@@ -163,6 +170,7 @@ impl Bridge {
             debugger: spec.debugger.clone(),
             terminal_app: spec.terminal_app.clone(),
             key: Some(spec.agent.key_env.clone()).filter(|key| !key.is_empty()),
+            android: spec.android.clone(),
             folder: spec.cwd.clone(),
             session: spec.session.clone(),
             counter: 0,
@@ -194,6 +202,9 @@ impl Bridge {
         if call.what == Use::TerminalApp {
             return self.handle_app(call, spec, events);
         }
+        if let (Some(hub), Use::Android) = (&self.android, call.what) {
+            call.args = hub.settle_on(&self.session, &self.folder, call.args);
+        }
         let action = call.args["action"].as_str().unwrap_or_default();
         let (looks, free, subject, title, detail) = match call.what {
             Use::Computer if let Some(computer) = &self.computer => (
@@ -209,6 +220,13 @@ impl Bridge {
                 debug::subject(&call.args),
                 debug::QUESTION.to_owned(),
                 debug::told(&call.args),
+            ),
+            Use::Android if let Some(hub) = &self.android => (
+                android::only_looks(action),
+                hub.is_free(&self.session, &spec.folders(), &call.args),
+                android::SUBJECT.to_owned(),
+                android::QUESTION.to_owned(),
+                android::told(&call.args),
             ),
             Use::Browser if let Some(hub) = &self.hub => {
                 let site = &call.site;
@@ -349,6 +367,7 @@ impl Bridge {
         let (hub, computer) = (self.hub.clone(), self.computer.clone());
         let (debugger, folder) = (self.debugger.clone(), self.folder.clone());
         let (terminal_app, key) = (self.terminal_app.clone(), self.key.clone());
+        let android = self.android.clone();
         let session = self.session.clone();
         self.running.spawn(async move {
             let Call {
@@ -384,6 +403,9 @@ impl Bridge {
                         hub.settle(&session).await;
                         Ok((hub.told(&session)?, None))
                     }
+                    Use::Android if let Some(hub) = &android => {
+                        hub.act(&session, &args).await
+                    }
                     _ => Err(anyhow::anyhow!("There is no such tool.")),
                 }
             };
@@ -406,6 +428,9 @@ impl Bridge {
             Answer::Allow { .. } => {
                 if let Some(hub) = self.hub.as_ref().filter(|_| call.what == Use::Browser) {
                     hub.allow(&self.session, &call.site);
+                }
+                if let Some(hub) = self.android.as_ref().filter(|_| call.what == Use::Android) {
+                    hub.allow(&self.session, &call.args);
                 }
                 if let Some(computer) = self.computer.as_ref().filter(|_| again) {
                     computer.allow(&self.session);
