@@ -114,7 +114,13 @@ impl Sandbox {
         let read = |path: PathBuf| {
             let kept = match std::fs::read_link(&path) {
                 Ok(target) => Kept::Link(target, std::fs::read(&path).ok()),
-                Err(_) => Kept::File(std::fs::read(&path).ok()?),
+                Err(_) => match std::fs::read(&path) {
+                    Ok(bytes) => Kept::File(bytes),
+                    Err(_) => {
+                        let data = path.symlink_metadata().ok().filter(|data| !data.is_dir())?;
+                        Kept::Closed(data.modified().ok(), data.len())
+                    }
+                },
             };
             Some((path, kept))
         };
@@ -154,7 +160,10 @@ impl Sandbox {
             // Git itself notes branches there all the time.
             let programs =
                 |kept: Option<&Kept>| crate::git::programs_in(kept.map_or(&[], Kept::bytes));
-            if old == new || config && programs(old) == programs(new) {
+            let plain =
+                |kept: Option<&Kept>| kept.is_none_or(|kept| matches!(kept, Kept::File(_)));
+            let same = plain(old) && plain(new) && programs(old) == programs(new);
+            if old == new || config && same {
                 continue;
             }
             let text = |kept: Option<&Kept>| kept.map(Kept::text);
@@ -264,6 +273,8 @@ enum Kept {
     File(Vec<u8>),
     /// With what it led to, if that was a file.
     Link(PathBuf, Option<Vec<u8>>),
+    /// There, but nobody may read it.
+    Closed(Option<std::time::SystemTime>, u64),
 }
 
 impl Kept {
@@ -271,6 +282,7 @@ impl Kept {
         match self {
             Kept::File(bytes) => bytes,
             Kept::Link(_, bytes) => bytes.as_deref().unwrap_or_default(),
+            Kept::Closed(..) => &[],
         }
     }
 
@@ -279,6 +291,7 @@ impl Kept {
         match self {
             Kept::File(_) => text.into_owned(),
             Kept::Link(target, _) => format!("(a link to {})\n{text}", target.display()),
+            Kept::Closed(..) => "(a file that cannot be read)\n".into(),
         }
     }
 }
@@ -295,18 +308,31 @@ impl Watch {
         let above = path.ancestors().skip(1).find_map(|dir| dir.canonicalize().ok());
         let inside = above.is_some_and(|dir| self.within.iter().any(|root| dir.starts_with(root)));
         ensure!(inside, "{} leads out of the folders now", path.display());
+        let old = self.files.get(path);
+        let closed = matches!(old, Some(Kept::Closed(..)));
+        ensure!(!closed, "{} could not be read before", path.display());
         match path.symlink_metadata() {
             Ok(data) if data.is_dir() => std::fs::remove_dir_all(path)?,
             Ok(_) => std::fs::remove_file(path)?,
             Err(_) => {}
         }
-        let Some(old) = self.files.get(path) else { return Ok(()) };
+        let Some(old) = old else { return Ok(()) };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         #[cfg(unix)]
-        if let Kept::Link(target, _) = old {
-            return Ok(std::os::unix::fs::symlink(target, path)?);
+        if let Kept::Link(target, bytes) = old {
+            std::os::unix::fs::symlink(target, path)?;
+            if std::fs::read(path).ok() == *bytes {
+                return Ok(());
+            }
+            let real = path.canonicalize().ok();
+            let real = real.filter(|real| self.within.iter().any(|root| real.starts_with(root)));
+            let (Some(real), Some(bytes)) = (real, bytes) else {
+                std::fs::remove_file(path)?;
+                bail!("{} leads to something else now", path.display());
+            };
+            return Ok(std::fs::write(real, bytes)?);
         }
         std::fs::write(path, old.bytes())?;
         #[cfg(unix)]
@@ -512,6 +538,26 @@ mod tests {
                 assert_eq!(std::fs::read(other.path().join(file)).unwrap(), b"mine", "{line}");
             }
         }
+        std::fs::remove_dir_all(plain.path().join(".git")).unwrap();
+        let first = "git init -q; mkdir -p .git/hooks; echo old >hook; ln -s ../../hook .git/hooks/x; \
+                     cp .git/config copy";
+        let shell = async |line: &str| {
+            crate::process::run_shell(line, plain.path(), &[], Some(&fence), time, 9999).await
+        };
+        shell(first).await.unwrap();
+        for line in [
+            "echo new >hook",
+            "rm .git/config; ln -s ../copy .git/config",
+            "echo evil >.git/hooks/y; chmod 111 .git/hooks/y",
+        ] {
+            let before = fence.watch();
+            assert_eq!(shell(line).await.unwrap().code, Some(0), "{line}");
+            let (paths, _) = fence.changed(&before);
+            assert!(!paths.is_empty(), "{line}");
+            before.restore(&paths).unwrap();
+            assert!(fence.changed(&before).0.is_empty(), "{line}");
+        }
+        assert_eq!(std::fs::read(plain.path().join("hook")).unwrap(), b"old\n");
         // Only newer kernels can do this, and it takes a program that can talk to a socket.
         let talk = format!(
             "python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{}\")'",
