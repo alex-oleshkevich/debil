@@ -4,7 +4,7 @@
 //! session and in a temporary folder of their own. Services that listen on local sockets, such as Docker, are out
 //! of reach, since they would do things for the command that it may not do itself.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -155,14 +155,19 @@ impl Sandbox {
             let programs =
                 |kept: Option<&Kept>| crate::git::programs_in(kept.map_or(&[], Kept::bytes));
             let plain =
-                |kept: Option<&Kept>| kept.is_none_or(|kept| matches!(kept, Kept::File(_)));
+                |kept: Option<&Kept>| kept.is_none_or(|kept| matches!(kept, Kept::File(..)));
             let same = plain(old) && plain(new) && programs(old) == programs(new);
             if old == new || config && same {
                 continue;
             }
             let text = |kept: Option<&Kept>| kept.map(Kept::text);
             let shown = path.display().to_string();
-            let (old, new) = (text(old), text(new));
+            let (old, new) = match (old, new) {
+                (Some(Kept::File(a, old)), Some(Kept::File(b, new))) if a == b => {
+                    (Some(format!("(rights {old:o})\n")), Some(format!("(rights {new:o})\n")))
+                }
+                _ => (text(old), text(new)),
+            };
             diffs += &crate::diff::file_diff(&shown, old.as_deref(), new.as_deref());
             paths.push(path.clone());
         }
@@ -264,7 +269,8 @@ pub struct Watch {
 
 #[derive(Clone, PartialEq)]
 enum Kept {
-    File(Vec<u8>),
+    /// With its rights.
+    File(Vec<u8>, u32),
     /// With what it led to, if there was anything.
     Link(PathBuf, Option<Box<Kept>>),
     /// There, but nobody may read it. A command cannot choose the time of the last change.
@@ -287,12 +293,16 @@ impl Kept {
         };
         #[cfg(not(unix))]
         let stamp = format!("{:?} {}", data.modified().ok(), data.len());
-        Some(bytes.map_or(Kept::Closed(stamp), Kept::File))
+        #[cfg(unix)]
+        let rights = std::os::unix::fs::PermissionsExt::mode(&data.permissions()) & 0o777;
+        #[cfg(not(unix))]
+        let rights = 0;
+        Some(bytes.map_or(Kept::Closed(stamp), |bytes| Kept::File(bytes, rights)))
     }
 
     fn bytes(&self) -> &[u8] {
         match self {
-            Kept::File(bytes) => bytes,
+            Kept::File(bytes, _) => bytes,
             Kept::Link(_, inner) => inner.as_ref().map_or(&[], |inner| inner.bytes()),
             Kept::Closed(_) | Kept::Folder => &[],
         }
@@ -300,7 +310,7 @@ impl Kept {
 
     fn text(&self) -> String {
         match self {
-            Kept::File(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Kept::File(bytes, _) => String::from_utf8_lossy(bytes).into_owned(),
             Kept::Link(target, inner) => {
                 let inner = inner.as_ref().map(|inner| inner.text()).unwrap_or_default();
                 format!("(a link to {})\n{inner}", target.display())
@@ -318,58 +328,90 @@ impl Watch {
         results.into_iter().collect()
     }
 
+    /// Opens the folder of a file, and gives the file a path that stays in that folder even if
+    /// a process that is still there puts a link in its place.
+    fn hold(&self, path: &Path) -> Result<(std::fs::File, PathBuf)> {
+        let (dir, name) = (path.parent(), path.file_name());
+        let (dir, name) = dir.zip(name).context("this is no file")?;
+        let mut open = std::fs::File::options();
+        open.read(true);
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_PATH | libc::O_DIRECTORY);
+        let held = open.open(dir)?;
+        #[cfg(target_os = "linux")]
+        let dir = {
+            use std::os::fd::AsRawFd as _;
+            &PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()))
+        };
+        self.inside(&dir.canonicalize()?, path)?;
+        Ok((held, dir.join(name)))
+    }
+
+    fn inside(&self, real: &Path, path: &Path) -> Result<()> {
+        let inside = self.within.iter().any(|root| real.starts_with(root));
+        ensure!(inside, "{} leads out of the folders now", path.display());
+        Ok(())
+    }
+
     fn put_back(&self, path: &Path) -> Result<()> {
         // A folder on the way may be a link by now.
         let above = path.ancestors().skip(1).find_map(|dir| dir.canonicalize().ok());
-        let inside = above.is_some_and(|dir| self.within.iter().any(|root| dir.starts_with(root)));
-        ensure!(inside, "{} leads out of the folders now", path.display());
+        self.inside(&above.unwrap_or_default(), path)?;
         let old = self.files.get(path);
         let closed = matches!(old, Some(Kept::Closed(_)));
         ensure!(!closed, "{} could not be read before", path.display());
-        match path.symlink_metadata() {
-            Ok(data) if data.is_dir() => std::fs::remove_dir_all(path)?,
-            Ok(_) => std::fs::remove_file(path)?,
+        if let Some(dir) = path.parent() {
+            match old {
+                Some(_) => std::fs::create_dir_all(dir)?,
+                None if !dir.exists() => return Ok(()),
+                None => {}
+            }
+        }
+        let (_held, place) = self.hold(path)?;
+        match place.symlink_metadata() {
+            Ok(data) if data.is_dir() => std::fs::remove_dir_all(&place)?,
+            Ok(_) => std::fs::remove_file(&place)?,
             Err(_) => {}
         }
-        let Some(old) = old else { return Ok(()) };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let is_hook = path.parent().is_some_and(|dir| dir.ends_with("hooks"));
-        #[cfg(unix)]
-        if let Kept::Link(target, inner) = old {
-            std::os::unix::fs::symlink(target, path)?;
-            if Kept::at(path) == inner.as_deref().cloned() {
-                return Ok(());
+        match old {
+            None | Some(Kept::Closed(_) | Kept::Folder) => Ok(()),
+            Some(Kept::File(bytes, rights)) => replace(&place, bytes, *rights),
+            #[cfg(not(unix))]
+            Some(Kept::Link(..)) => bail!("{} was a link", path.display()),
+            #[cfg(unix)]
+            Some(Kept::Link(target, inner)) => {
+                std::os::unix::fs::symlink(target, &place)?;
+                if Kept::at(&place) == inner.as_deref().cloned() {
+                    return Ok(());
+                }
+                let written = match (place.canonicalize(), inner.as_deref()) {
+                    (Ok(real), Some(Kept::File(bytes, rights))) => {
+                        let held = self.hold(&real);
+                        held.and_then(|(_held, real)| replace(&real, bytes, *rights))
+                    }
+                    _ => Err(anyhow::anyhow!("it leads to something else now")),
+                };
+                written.or_else(|error| {
+                    std::fs::remove_file(&place)?;
+                    bail!("{} was removed: {error:#}", path.display())
+                })
             }
-            let real = path.canonicalize().ok();
-            let real = real.filter(|real| self.within.iter().any(|root| real.starts_with(root)));
-            let written = match (real, inner.as_deref()) {
-                (Some(real), Some(Kept::File(bytes))) => replace(&real, bytes, is_hook),
-                _ => Err(anyhow::anyhow!("it leads to something else now")),
-            };
-            return written.or_else(|error| {
-                std::fs::remove_file(path)?;
-                bail!("{} was removed: {error:#}", path.display())
-            });
         }
-        replace(path, old.bytes(), is_hook)
     }
 }
 
 /// Puts a new file in the place of what is there, which is never opened: it may be a pipe, or
 /// another name of a file elsewhere.
-fn replace(path: &Path, bytes: &[u8], runs: bool) -> Result<()> {
+fn replace(path: &Path, bytes: &[u8], rights: u32) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(path))?;
     std::io::Write::write_all(&mut file, bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = if runs { 0o755 } else { 0o644 };
-        file.as_file().set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.as_file().set_permissions(std::fs::Permissions::from_mode(rights))?;
     }
     #[cfg(not(unix))]
-    let _ = runs;
+    let _ = rights;
     file.persist(path)?;
     Ok(())
 }
@@ -570,7 +612,7 @@ mod tests {
         }
         std::fs::remove_dir_all(plain.path().join(".git")).unwrap();
         let first = "git init -q; mkdir -p .git/hooks; echo old >hook; ln -s ../../hook .git/hooks/x; \
-                     cp .git/config copy";
+                     cp .git/config copy; chmod 600 .git/config; echo no >.git/hooks/off";
         let shell = async |line: &str| {
             crate::process::run_shell(line, plain.path(), &[], Some(&fence), time, 9999).await
         };
@@ -579,6 +621,7 @@ mod tests {
             "echo new >hook",
             "rm .git/config; ln -s ../copy .git/config",
             "echo evil >.git/hooks/y; chmod 111 .git/hooks/y",
+            "chmod +x .git/hooks/off",
         ] {
             let before = fence.watch();
             assert_eq!(shell(line).await.unwrap().code, Some(0), "{line}");
@@ -588,6 +631,8 @@ mod tests {
             assert!(fence.changed(&before).0.is_empty(), "{line}");
         }
         assert_eq!(std::fs::read(plain.path().join("hook")).unwrap(), b"old\n");
+        let rights = plain.path().join(".git/config").metadata().unwrap().permissions();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&rights) & 0o777, 0o600);
         // Each time the hook is there again, or is gone.
         for line in ["rm hook; mkfifo hook", "rm hook; echo evil >hook; chmod 111 hook", "rm hook; ln copy hook"] {
             let before = fence.watch();
