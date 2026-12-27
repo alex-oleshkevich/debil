@@ -6,6 +6,7 @@ use crate::sidebar::{mark_if_any, place_and_time};
 use crate::theme::palette;
 use crate::ui::*;
 use debil_core::pull;
+use debil_core::server::Do;
 use debil_core::session::{Session, State};
 use debil_core::store::SessionMeta;
 use gpui_kit::assets::IconName;
@@ -168,7 +169,7 @@ impl SessionsPage {
         self.picked.retain(|id| !ids.contains(id));
         self.model.update(cx, |model, cx| {
             for id in &ids {
-                model.set_done(id, done, cx);
+                model.to(id, Do::Done(done));
             }
             if done && !ids.is_empty() {
                 cx.emit(ModelEvent::Done(ids));

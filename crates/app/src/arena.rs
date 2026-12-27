@@ -5,6 +5,7 @@ use crate::ui::model_label;
 use debil_core::config::Backend;
 use debil_core::event::{Level, Prompt};
 use debil_core::git;
+use debil_core::server::Do;
 use debil_core::session::When;
 use debil_core::store::{Arena, SessionMeta, read_json, write_json};
 use gpui_kit::*;
@@ -64,19 +65,6 @@ impl Model {
             return None;
         }
         self.agent(&meta.agent).map(|a| a.backend)
-    }
-
-    /// The other sessions that work on the same task.
-    pub fn rivals(&self, id: &str) -> Vec<String> {
-        let arena = |meta: &SessionMeta| meta.arena.as_ref().map(|a| a.id.clone());
-        let Some(own) = self.session(id).and_then(|s| arena(&s.meta)) else {
-            return vec![];
-        };
-        self.sessions
-            .iter()
-            .filter(|s| s.meta.id != id && arena(&s.meta).as_ref() == Some(&own))
-            .map(|s| s.meta.id.clone())
-            .collect()
     }
 
     /// Starts one session for every rival, one after the other because git locks.
@@ -143,12 +131,7 @@ impl Model {
                 }
             }
             if let [only] = ids.as_slice() {
-                let _ = this.update(cx, |this, cx| {
-                    this.with(only, cx, |s, store| {
-                        s.meta.arena = None;
-                        s.save_meta(store);
-                    })
-                });
+                let _ = this.update(cx, |this, _| this.to(only, Do::LeaveArena));
             }
             Ok(ids)
         })
@@ -172,7 +155,7 @@ impl Model {
                 When::Place(_) => When::Next,
                 when => when,
             };
-            for rival in self.rivals(id) {
+            for rival in self.sessions.rivals(id) {
                 if self.session(&rival).is_some_and(|s| !s.meta.archived) {
                     self.submit(&rival, prompt.clone(), when, cx);
                 }
@@ -181,34 +164,16 @@ impl Model {
         self.submit(id, prompt, when, cx)
     }
 
-    pub fn set_together(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
-        let mut all = self.rivals(id);
-        all.push(id.into());
-        for id in all {
-            self.with(&id, cx, |s, store| {
-                if let Some(arena) = &mut s.meta.arena {
-                    arena.together = on;
-                }
-                s.save_meta(store);
-            });
-        }
-    }
-
     /// Everybody goes on as an ordinary session.
-    pub fn end_arena(&mut self, id: &str, cx: &mut Context<Self>) {
-        let mut all = self.rivals(id);
-        all.push(id.into());
-        for id in all {
-            self.with(&id, cx, |s, store| {
-                s.meta.arena = None;
-                s.save_meta(store);
-            });
+    pub fn end_arena(&self, id: &str) {
+        for id in self.sessions.rivals(id).iter().chain([&id.to_owned()]) {
+            self.to(id, Do::LeaveArena);
         }
     }
 
     /// Goes on with one session. The others are archived and their work stays on their branches.
     pub fn keep(&mut self, id: &str, cx: &mut Context<Self>) {
-        let rivals = self.rivals(id);
+        let rivals = self.sessions.rivals(id);
         let name = |this: &Self, id: &str| {
             this.session(id)
                 .map(|s| this.rival_name(&s.meta.agent, s.meta.model.as_deref()))
@@ -227,67 +192,9 @@ impl Model {
                 cx,
             );
         }
-        let parent = self.session(id).and_then(|s| s.meta.parent.clone());
-        // The first one started the group. Whatever it belonged to is where the kept one goes.
-        let above = parent
-            .as_ref()
-            .filter(|p| rivals.contains(p))
-            .map(|first| self.session(first).and_then(|s| s.meta.parent.clone()));
-        self.with(id, cx, |s, store| {
-            s.meta.arena = None;
-            if let Some(above) = above {
-                s.meta.parent = above;
-            }
-            s.save_meta(store);
-        });
-        let mut trees = Vec::new();
-        for rival in &rivals {
-            let tree = self.with(rival, cx, |s, store| {
-                s.stop(store);
-                s.close();
-                s.meta.arena = None;
-                s.meta.archived = true;
-                s.meta.unread = false;
-                s.meta.queue.clear();
-                s.save_meta(store);
-                s.meta.worktree.clone()
-            });
-            trees.extend(tree.flatten());
-        }
+        self.to(id, Do::Keep);
         let text = format!("You kept {winner}. {} went to Done.", losers.join(", "));
         self.message(Level::Info, text, cx);
-        cx.spawn(async move |this, cx| {
-            // Their processes may still be writing the last file.
-            for _ in 0..200 {
-                let busy = this.read_with(cx, |this, _| {
-                    let running = |id: &String| this.session(id).is_some_and(|s| s.is_running());
-                    rivals.iter().any(running)
-                });
-                if !busy.unwrap_or(false) {
-                    break;
-                }
-                let moment = std::time::Duration::from_millis(100);
-                cx.background_executor().timer(moment).await;
-            }
-            let _ = this.update(cx, |this, cx| {
-                for tree in trees {
-                    // A copy or a child of a rival may go on there.
-                    let (users, _) = this.users_of(&tree);
-                    let mut users = users.iter().filter_map(|id| this.session(id));
-                    if let Some(user) = users.find(|s| !s.meta.archived) {
-                        let place = debil_core::host::shown(&tree.path);
-                        let text = format!(
-                            "The worktree {place} was kept, since “{}” works in it.",
-                            user.title()
-                        );
-                        this.message(Level::Info, text, cx);
-                        continue;
-                    }
-                    this.take_worktree(tree, Some("Not kept in the arena"), false, cx);
-                }
-            });
-        })
-        .detach();
     }
 
     /// Makes the changes of a worktree in the folder it was made from.

@@ -15,6 +15,7 @@ use crate::theme::{HEADER, palette};
 use crate::tui_view::TuiView;
 use crate::ui::*;
 use debil_core::event::{Level, Prompt};
+use debil_core::server::Do;
 use debil_core::store;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -141,6 +142,8 @@ pub struct Pane {
     progress: Option<Entity<Progress>>,
     terminal: Option<Entity<Terminal>>,
     side: Option<Entity<SessionView>>,
+    /// The server makes a side chat. These questions wait for it.
+    coming: Option<Vec<Prompt>>,
 }
 
 impl Pane {
@@ -175,6 +178,7 @@ impl Pane {
             progress: None,
             terminal: None,
             side: None,
+            coming: None,
         }
     }
 
@@ -290,7 +294,7 @@ impl Pane {
             Kind::SideChat => {
                 self.open_side(false, window, cx);
                 if let Some(id) = self.side_id(cx) {
-                    self.model.update(cx, |model, cx| model.mark_read(&id, cx));
+                    self.model.read(cx).mark_read(&id);
                 }
             }
         }
@@ -484,6 +488,9 @@ impl Pane {
     }
 
     fn open_side(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.coming.is_some() {
+            return;
+        }
         let model = self.model.read(cx);
         // It may have been deleted, or marked as done, somewhere else.
         let there = |side: &Entity<SessionView>| {
@@ -501,17 +508,41 @@ impl Pane {
             .max_by_key(|s| s.meta.updated)
             .map(|s| s.meta.id.clone())
             .filter(|_| !fresh);
-        let id = known.or_else(|| {
-            let id = self.id.clone();
-            self.model.update(cx, |model, cx| model.side_chat(&id, cx))
-        });
-        self.side = id.map(|id| {
-            let (model, shell) = (self.model.clone(), self.shell.clone());
-            cx.new(|cx| SessionView::new(id, true, model, shell, window, cx))
-        });
-        if let Some(side) = &self.side {
+        if let Some(id) = known {
+            return self.put_side(id, window, cx);
+        }
+        self.coming = Some(Vec::new());
+        let id = self.id.clone();
+        let new = self
+            .model
+            .update(cx, |model, cx| model.new_from(&id, Do::SideChat, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let new = new.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let asked = this.coming.take().unwrap_or_default();
+                if let Ok(id) = new {
+                    this.put_side(id, window, cx);
+                }
+                for prompt in asked {
+                    if !this.ask_side(prompt.clone(), cx) {
+                        let _ = this
+                            .session
+                            .update(cx, |session, cx| session.insert(prompt, window, cx));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn put_side(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let (model, shell) = (self.model.clone(), self.shell.clone());
+        let side = cx.new(|cx| SessionView::new(id, true, model, shell, window, cx));
+        // The person may have gone on to another tab meanwhile.
+        if self.active == Some(Kind::SideChat) {
             side.update(cx, |side, cx| side.focus(window, cx));
         }
+        self.side = Some(side);
         cx.notify();
     }
 
@@ -523,6 +554,10 @@ impl Pane {
 
     /// Returns whether the question was taken.
     pub fn ask_side(&mut self, prompt: Prompt, cx: &mut Context<Self>) -> bool {
+        if let Some(coming) = &mut self.coming {
+            coming.push(prompt);
+            return true;
+        }
         self.side.as_ref().is_some_and(|side| ask(side, prompt, cx))
     }
 

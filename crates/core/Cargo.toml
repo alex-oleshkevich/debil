@@ -60,3 +60,8 @@ harness = false
 [[test]]
 name = "android"
 harness = false
+
+# Keeps the settings of whoever runs it out of the way, which only its own main can do.
+[[test]]
+name = "server"
+harness = false

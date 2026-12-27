@@ -1,6 +1,7 @@
 //! What a person does in the app between two messages, so that the agent does not have to be told.
 
 use crate::diff::file_diff;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -11,9 +12,33 @@ const LONG: usize = 4000;
 /// All that is told at once.
 const MOST: usize = 12_000;
 
-enum Doing {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Doing {
     Edited(PathBuf, String),
     Ran(PathBuf, String),
+}
+
+impl Doing {
+    /// Nothing if the text is the same.
+    pub fn edited(path: &Path, before: &str, after: &str) -> Option<Self> {
+        let short = before.len().max(after.len()) < 1_000_000;
+        let name = path.display().to_string();
+        let diff = short.then(|| file_diff(&name, Some(before), Some(after)));
+        if diff.as_deref() == Some("") {
+            return None;
+        }
+        // The names above the first part are said anyway.
+        let diff = diff.and_then(|d| Some(d[d.find("@@")?..].to_owned()));
+        let diff = diff.filter(|d| d.len() < LONG).unwrap_or_default();
+        Some(Doing::Edited(path.into(), diff))
+    }
+
+    /// `line` is what stood in the terminal, with its prompt.
+    pub fn ran(dir: &Path, line: &str) -> Option<Self> {
+        let line: String = line.trim().chars().take(500).collect();
+        (!line.is_empty()).then(|| Doing::Ran(dir.into(), line))
+    }
 }
 
 #[derive(Default)]
@@ -25,33 +50,11 @@ pub struct Doings {
 }
 
 impl Doings {
-    fn add(&mut self, doing: Doing) {
+    pub fn add(&mut self, doing: Doing) {
         self.count += 1;
         self.all.push_back((self.count, doing));
         if self.all.len() > KEPT {
             self.all.pop_front();
-        }
-    }
-
-    pub fn edited(&mut self, path: &Path, before: &str, after: &str) {
-        let short = before.len().max(after.len()) < 1_000_000;
-        let name = path.display().to_string();
-        let diff = short.then(|| file_diff(&name, Some(before), Some(after)));
-        if diff.as_deref() == Some("") {
-            return;
-        }
-        // The names above the first part are said anyway.
-        let diff = diff.and_then(|d| Some(d[d.find("@@")?..].to_owned()));
-        let diff = diff.filter(|d| d.len() < LONG).unwrap_or_default();
-        self.add(Doing::Edited(path.into(), diff));
-    }
-
-    /// `line` is what stood in the terminal, with its prompt.
-    pub fn ran(&mut self, dir: &Path, line: &str) {
-        let line = line.trim();
-        if !line.is_empty() {
-            let line = line.chars().take(500).collect();
-            self.add(Doing::Ran(dir.into(), line));
         }
     }
 
@@ -101,6 +104,20 @@ impl Doings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Doings {
+        fn edited(&mut self, path: &Path, before: &str, after: &str) {
+            if let Some(doing) = Doing::edited(path, before, after) {
+                self.add(doing);
+            }
+        }
+
+        fn ran(&mut self, dir: &Path, line: &str) {
+            if let Some(doing) = Doing::ran(dir, line) {
+                self.add(doing);
+            }
+        }
+    }
 
     #[test]
     fn each_session_hears_once_what_happened_in_its_folders() {

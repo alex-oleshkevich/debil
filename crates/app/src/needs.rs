@@ -95,8 +95,8 @@ impl Shell {
             let (id, request) = (id.to_owned(), request_id.clone().unwrap_or_default());
             cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                this.model.update(cx, |model, cx| {
-                    model.answer(&id, &request, answer.clone(), Remember::Once, cx)
+                this.model.update(cx, |model, _| {
+                    model.answer(&id, &request, answer.clone(), Remember::Once)
                 });
             })
         };

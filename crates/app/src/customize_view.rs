@@ -11,6 +11,7 @@ use debil_core::customize::{self, Customizations, McpConfig, McpServer, NewPlugi
 use debil_core::event::Level;
 use debil_core::host;
 use debil_core::mcp::Listed;
+use debil_core::server::Ask;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -931,7 +932,7 @@ impl Render for CustomizeView {
         let view = cx.weak_entity();
         let pick: Pick<PathBuf> = Rc::new(move |dir, _, cx| {
             let _ = view.update(cx, |this, cx| {
-                this.model.update(cx, |model, _| model.space_for(&dir));
+                this.model.update(cx, |model, _| model.tell(Ask::AddSpace(dir.clone())));
                 this.dir = Some(dir);
                 this.refresh(cx);
             });

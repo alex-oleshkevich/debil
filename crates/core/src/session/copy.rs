@@ -2,7 +2,6 @@
 //! original by what is sent here.
 
 use super::*;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// All of a session but its transcript.
@@ -30,7 +29,7 @@ pub struct Head {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
-    Whole(Item),
+    Whole(Box<Item>),
     /// Only so much was added to its text, which is most of what a working agent does.
     More {
         text: String,
@@ -109,7 +108,7 @@ impl Session {
                     text,
                     updated: item.updated,
                 },
-                None => Change::Whole(item.clone()),
+                None => Change::Whole(Box::new(item.clone())),
             };
             (index, change)
         };
@@ -127,7 +126,7 @@ impl Session {
 
     /// Everything, for somebody who has no copy yet.
     pub fn everything(&self) -> Update {
-        let items = self.items.iter().cloned().map(Change::Whole);
+        let items = self.items.iter().cloned().map(Box::new).map(Change::Whole);
         Update {
             session: self.meta.id.clone(),
             head: Some(Box::new(self.head())),
@@ -187,10 +186,10 @@ impl Session {
         }
         for (index, change) in update.items {
             match change {
-                Change::Whole(item) if index < self.items.len() => self.items[index] = item,
+                Change::Whole(item) if index < self.items.len() => self.items[index] = *item,
                 Change::Whole(item) if index == self.items.len() => {
                     self.index.insert(item.id.clone(), index);
-                    self.items.push(item);
+                    self.items.push(*item);
                 }
                 Change::More { text, updated } if index < self.items.len() => {
                     let item = &mut self.items[index];

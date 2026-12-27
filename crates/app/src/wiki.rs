@@ -5,6 +5,7 @@ use crate::session_view::{link_files, linked_place};
 use crate::theme::palette;
 use crate::ui::*;
 use debil_core::assist::Page;
+use debil_core::server::Ask;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -50,7 +51,7 @@ impl WikiView {
             self.page = 0;
         }
         self.model.update(cx, |model, _| {
-            model.space_for(&dir);
+            model.tell(Ask::AddSpace(dir.clone()));
             model.load_wiki(&dir)
         });
         self.dir = Some(dir);

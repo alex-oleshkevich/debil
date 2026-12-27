@@ -34,8 +34,10 @@ use crate::{
 use debil_core::config::Backend;
 use debil_core::debug::Step;
 use debil_core::diff::Place;
+use debil_core::doings::Doing;
 use debil_core::event::{Level, Prompt};
 use debil_core::host;
+use debil_core::server::Ask;
 use debil_core::session::workspace_name;
 use debil_core::tools;
 use gpui_kit::assets::IconName;
@@ -1693,7 +1695,7 @@ impl EditorView {
                     if !file.private.get() {
                         let (before, after) = (&file.saved, &text);
                         self.model
-                            .update(cx, |model, _| model.doings.edited(path, before, after));
+                            .update(cx, |model, _| model.did(Doing::edited(path, before, after)));
                     }
                     file.saved = text;
                     file.stale = false;
@@ -1703,7 +1705,7 @@ impl EditorView {
                 }
                 // The changes of the session count it as well.
                 let path = path.to_owned();
-                self.model.update(cx, |model, cx| model.wrote(&path, cx));
+                self.model.read(cx).tell(Ask::Wrote(path.clone()));
             }
             Err(error) => {
                 let text = format!("{} was not saved: {error:#}", host::shown(path));
@@ -2054,7 +2056,7 @@ impl EditorView {
                 let (model, tree) = (model.clone(), tree.clone());
                 crate::shell::ask_removal(window, cx, move |_, cx| {
                     let tree = tree.clone();
-                    model.update(cx, |model, cx| model.take_worktree(tree, None, true, cx));
+                    model.read(cx).tell(Ask::TakeWorktree(tree, None, true));
                 });
             }));
             menu.scrollable(true).max_h(px(420.))
