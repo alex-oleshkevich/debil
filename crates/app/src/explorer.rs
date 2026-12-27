@@ -9,6 +9,7 @@ use debil_core::event::Level;
 use debil_core::host;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Component, Path, PathBuf};
 
@@ -71,16 +72,56 @@ pub(crate) fn file_menu(
             let _ = view.update(cx, |view, cx| run(view, path.clone(), window, cx));
         })
     };
+    let near = host::of(&path).is_none();
     let menu = menu
         .item(entry("New file…", EditorView::new_file, &within))
+        .item(entry("New folder…", EditorView::new_folder, &within))
+        .separator()
         .item(entry("Add to the message", EditorView::mention, &path))
+        .item(entry("Open in the terminal", EditorView::terminal_at, &within))
+        .when(near, |menu| menu.item(entry("Show in the file manager", EditorView::show_outside, &path)))
+        .separator()
         .item(entry("Copy path", EditorView::copy_path, &path));
     if top {
         return menu;
     }
-    menu.separator()
+    menu.item(entry("Copy relative path", EditorView::copy_short_path, &path))
+        .separator()
+        .when(!folder, |menu| menu.item(entry("Duplicate…", EditorView::duplicate_file, &path)))
         .item(entry("Rename…", EditorView::rename_file, &path))
         .item(entry("Delete…", EditorView::delete_file, &path))
+}
+
+/// The entries for the tab of an open file.
+pub(crate) fn tab_menu(menu: PopupMenu, view: &WeakEntity<EditorView>, path: PathBuf) -> PopupMenu {
+    let entry = |label: &str,
+                 run: fn(&mut EditorView, PathBuf, &mut Window, &mut Context<EditorView>)| {
+        let (view, path) = (view.clone(), path.clone());
+        PopupMenuItem::new(label.to_owned()).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |view, cx| run(view, path.clone(), window, cx));
+        })
+    };
+    let near = host::of(&path).is_none();
+    menu.item(entry("Close", |view, path, window, cx| view.close(&path, window, cx)))
+        .item(entry("Close others", |view, path, window, cx| {
+            view.close_saved(|at, own| at != own, &path, window, cx)
+        }))
+        .item(entry("Close to the right", |view, path, window, cx| {
+            view.close_saved(|at, own| at > own, &path, window, cx)
+        }))
+        .item(entry("Close all saved", |view, path, window, cx| {
+            view.close_saved(|_, _| true, &path, window, cx)
+        }))
+        .separator()
+        .item(entry("Add to the message", EditorView::mention))
+        .item(entry("Open in the terminal", |view, path, window, cx| {
+            let folder = path.parent().unwrap_or(&path).to_owned();
+            view.terminal_at(folder, window, cx)
+        }))
+        .when(near, |menu| menu.item(entry("Show in the file manager", EditorView::show_outside)))
+        .separator()
+        .item(entry("Copy path", EditorView::copy_path))
+        .item(entry("Copy relative path", EditorView::copy_short_path))
 }
 
 impl EditorView {
@@ -110,6 +151,70 @@ impl EditorView {
                     );
                 });
             });
+    }
+
+    fn new_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let (view, place) = (cx.weak_entity(), folder.clone());
+        Question::new("New folder", "name or folder/name", "Create")
+            .check(move |name| taken(&place, name))
+            .ask(window, cx, move |name, window, cx| {
+                let Some(path) = inside(&folder, &name) else { return };
+                let _ = view.update(cx, |this, cx| {
+                    let work = move || host::create_dir(&path);
+                    this.change_files("The folder was not created", work, window, cx, |_, _, _| {});
+                });
+            });
+    }
+
+    fn duplicate_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = path.parent().map(Path::to_owned) else { return };
+        let ending = path.extension().map(|e| format!(".{}", e.to_string_lossy()));
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let name = format!("{stem} copy{}", ending.unwrap_or_default());
+        let (view, place) = (cx.weak_entity(), folder.clone());
+        Question::new("Duplicate", "Name of the copy", "Duplicate")
+            .file(name)
+            .check(move |name| taken(&place, name))
+            .ask(window, cx, move |name, window, cx| {
+                let (from, Some(to)) = (path.clone(), inside(&folder, &name)) else { return };
+                let _ = view.update(cx, |this, cx| {
+                    let made = to.clone();
+                    let work = move || host::copy(&from, &to);
+                    this.change_files("It was not copied", work, window, cx, move |this, window, cx| {
+                        this.open_file(made, None, window, cx)
+                    });
+                });
+            });
+    }
+
+    fn terminal_at(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let plain = host::split(&folder).map_or(folder, |(_, path)| path);
+        self.run_in_terminal(&plain, window, cx);
+    }
+
+    fn show_outside(&mut self, path: PathBuf, _: &mut Window, cx: &mut Context<Self>) {
+        cx.reveal_path(&path);
+    }
+
+    /// Files with changes that are not saved stay open.
+    fn close_saved(
+        &mut self,
+        which: fn(usize, usize) -> bool,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(own) = self.open.iter().position(|f| f.path == path) else { return };
+        let front = self.open.get(self.active).map(|f| f.path.clone());
+        for index in (0..self.open.len()).rev().filter(|at| which(*at, own)) {
+            if !self.open[index].dirty {
+                self.drop_file(index, window, cx);
+            }
+        }
+        if let Some(at) = self.open.iter().position(|f| Some(&f.path) == front.as_ref()) {
+            self.active = at;
+            self.go_to(None, window, cx);
+        }
     }
 
     fn rename_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -209,6 +314,10 @@ impl EditorView {
 
     fn copy_path(&mut self, path: PathBuf, _: &mut Window, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(host::shown(&path)));
+    }
+
+    fn copy_short_path(&mut self, path: PathBuf, _: &mut Window, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.short(&path)));
     }
 
     /// Whether a file at or below a path has edits that would be lost. Says so.

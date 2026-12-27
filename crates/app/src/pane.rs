@@ -522,11 +522,11 @@ impl Pane {
                 .aria_selected(on)
                 .min_w(px(58.))
                 .when(on, |this| this.flex_none())
-                .h(px(28.))
-                .pl(px(10.))
+                .h(px(24.))
+                .pl(px(8.))
                 .pr(px(if on { 4. } else { 10. }))
                 .gap(px(6.))
-                .rounded(px(6.))
+                .rounded(px(4.))
                 .map(|this| {
                     if on {
                         this.bg(p.fill)

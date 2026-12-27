@@ -1148,6 +1148,28 @@ pub fn create(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn create_dir(path: &Path) -> Result<()> {
+    if let Some(host) = of(path) {
+        return host.call("create_dir", (path,));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(std::fs::create_dir(path)?)
+}
+
+/// Copies a file. What is already at the new place stays, and this fails.
+pub fn copy(from: &Path, to: &Path) -> Result<()> {
+    if of(from).is_some() {
+        let bytes = read(from)?;
+        create(to)?;
+        return write(to, bytes);
+    }
+    create(to)?;
+    std::fs::copy(from, to)?;
+    Ok(())
+}
+
 /// Moves a file or a folder. What is already at the new place stays, and this fails.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
     if let Some(host) = of(from) {

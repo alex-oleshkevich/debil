@@ -2,20 +2,20 @@
 
 use debil_core::config::{Appearance, Settings};
 use gpui_kit::component::highlighter::SyntaxColors;
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, oklch};
 use gpui_kit::*;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub const SANS: &str = "Inter";
 pub const MONO: &str = "JetBrains Mono";
 
 /// Width of the transcript and of the message box.
 pub const COLUMN: Pixels = px(800.);
-pub const TITLE_BAR: Pixels = px(38.);
-pub const HEADER: Pixels = px(40.);
-pub const RAIL: Pixels = px(80.);
-pub const STATUS_BAR: Pixels = px(24.);
+pub const TITLE_BAR: Pixels = px(34.);
+pub const HEADER: Pixels = px(34.);
+pub const RAIL: Pixels = px(44.);
+pub const STATUS_BAR: Pixels = px(26.);
 
 /// They come with the app, so that it looks the same everywhere.
 pub const FONTS: [&[u8]; 9] = [
@@ -51,133 +51,160 @@ pub struct Palette {
     pub page: Hsla,
     /// Lists beside the page.
     pub bar: Hsla,
-    /// Chips, user messages, the outer composer card.
+    /// Chips, user messages, what is under the pointer.
     pub fill: Hsla,
     pub fill_hover: Hsla,
+    /// The open row of a list.
+    pub chosen: Hsla,
+    /// Menus, popovers and dialogs.
     pub card: Hsla,
     pub line: Hsla,
+    /// Around what one types into.
+    pub edge: Hsla,
     pub text: Hsla,
     pub soft: Hsla,
     pub faint: Hsla,
     pub blue: Hsla,
+    pub on_blue: Hsla,
     pub orange: Hsla,
     pub green: Hsla,
     pub red: Hsla,
     pub added: Hsla,
     pub removed: Hsla,
+    keyword: Hsla,
+    string: Hsla,
+    number: Hsla,
+    kind: Hsla,
+    function: Hsla,
 }
 
-fn hex(value: u32) -> Hsla {
-    rgb(value).into()
+fn mix(color: Hsla, base: Hsla, weight: f32) -> Hsla {
+    let (color, base) = (color.to_rgb(), base.to_rgb());
+    let channel = |color: f32, base: f32| color * weight + base * (1. - weight);
+    Hsla::from(Rgba {
+        r: channel(color.r, base.r),
+        g: channel(color.g, base.g),
+        b: channel(color.b, base.b),
+        a: 1.,
+    })
 }
 
-impl Palette {
-    /// Words on the blue of the main button.
-    pub fn on_blue(&self) -> Hsla {
-        if self.blue.l > 0.6 {
-            hex(0x0d1524)
-        } else {
-            hex(0xffffff)
-        }
+// The same values as in rest-client and rever. Change them in all three.
+static LIGHT: LazyLock<Palette> = LazyLock::new(|| {
+    let page = oklch(0.995, 0.002, 255.);
+    let blue = oklch(0.46, 0.15, 255.);
+    let green = oklch(0.43, 0.11, 155.);
+    let red = oklch(0.46, 0.16, 20.);
+    Palette {
+        chrome: oklch(0.93, 0.003, 255.),
+        page,
+        bar: oklch(0.965, 0.003, 255.),
+        fill: oklch(0.915, 0.006, 255.),
+        fill_hover: oklch(0.885, 0.012, 255.),
+        chosen: mix(blue, page, 0.16),
+        card: oklch(0.995, 0.002, 255.),
+        line: oklch(0.87, 0.006, 255.),
+        edge: oklch(0.6, 0.01, 255.),
+        text: oklch(0.23, 0.01, 255.),
+        soft: oklch(0.44, 0.01, 255.),
+        faint: oklch(0.48, 0.01, 255.),
+        blue,
+        on_blue: oklch(0.99, 0.002, 255.),
+        orange: oklch(0.47, 0.1, 70.),
+        green,
+        red,
+        added: mix(green, page, 0.14),
+        removed: mix(red, page, 0.14),
+        keyword: oklch(0.45, 0.16, 300.),
+        string: oklch(0.43, 0.1, 140.),
+        number: oklch(0.45, 0.11, 60.),
+        kind: oklch(0.44, 0.09, 210.),
+        function: oklch(0.44, 0.14, 255.),
     }
+});
 
-    fn light() -> Self {
-        Self {
-            chrome: hex(0xe6e9ed),
-            page: hex(0xfdfdfe),
-            bar: hex(0xf2f4f6),
-            fill: hex(0xeef0f3),
-            fill_hover: hex(0xdfe3e8),
-            card: hex(0xffffff),
-            line: hex(0xd8dce2),
-            text: hex(0x1b2027),
-            soft: hex(0x4f5965),
-            faint: hex(0x5b6575),
-            blue: hex(0x2457c5),
-            orange: hex(0xb4500b),
-            green: hex(0x18794e),
-            red: hex(0xc62a2f),
-            added: hex(0xd5f7e3),
-            removed: hex(0xfde3e1),
-        }
+static DARK: LazyLock<Palette> = LazyLock::new(|| {
+    let page = oklch(0.205, 0.008, 255.);
+    let blue = oklch(0.77, 0.1, 255.);
+    let green = oklch(0.79, 0.11, 155.);
+    let red = oklch(0.78, 0.11, 20.);
+    Palette {
+        chrome: oklch(0.265, 0.008, 255.),
+        page,
+        bar: oklch(0.232, 0.008, 255.),
+        fill: oklch(0.29, 0.01, 255.),
+        fill_hover: oklch(0.33, 0.012, 255.),
+        chosen: mix(blue, page, 0.16),
+        card: oklch(0.25, 0.009, 255.),
+        line: oklch(0.33, 0.01, 255.),
+        edge: oklch(0.56, 0.012, 255.),
+        text: oklch(0.92, 0.006, 255.),
+        soft: oklch(0.77, 0.01, 255.),
+        faint: oklch(0.7, 0.01, 255.),
+        blue,
+        on_blue: oklch(0.2, 0.02, 255.),
+        orange: oklch(0.82, 0.1, 80.),
+        green,
+        red,
+        added: mix(green, page, 0.14),
+        removed: mix(red, page, 0.14),
+        keyword: oklch(0.8, 0.09, 300.),
+        string: oklch(0.81, 0.08, 140.),
+        number: oklch(0.81, 0.08, 60.),
+        kind: oklch(0.81, 0.07, 210.),
+        function: oklch(0.8, 0.08, 255.),
     }
-
-    fn dark() -> Self {
-        Self {
-            chrome: hex(0x121519),
-            page: hex(0x1c2025),
-            bar: hex(0x171a1f),
-            fill: hex(0x272c33),
-            fill_hover: hex(0x323842),
-            card: hex(0x22272d),
-            line: hex(0x323842),
-            text: hex(0xe7eaee),
-            soft: hex(0xaeb6c0),
-            faint: hex(0x8b95a2),
-            blue: hex(0x86acff),
-            orange: hex(0xf2a65a),
-            green: hex(0x63cf95),
-            red: hex(0xf58780),
-            added: hex(0x16311f),
-            removed: hex(0x3a1d1c),
-        }
-    }
-}
+});
 
 pub fn palette(cx: &App) -> Palette {
-    if cx.theme().is_dark() {
-        Palette::dark()
-    } else {
-        Palette::light()
-    }
+    if cx.theme().is_dark() { *DARK } else { *LIGHT }
 }
 
-/// The colours of code: red keywords, blue names, purple functions.
-fn code_colours(dark: bool) -> SyntaxColors {
-    let [red, blue, purple, navy, brown, grey, green, text] = if dark {
-        [
-            "#ff7b72", "#79c0ff", "#d2a8ff", "#a5d6ff", "#ffa657", "#8b949e", "#7ee787", "#ededed",
-        ]
-    } else {
-        [
-            "#cf222e", "#0550ae", "#8250df", "#0a3069", "#953800", "#6e7781", "#116329", "#1f2328",
-        ]
+fn code_colours(p: &Palette) -> SyntaxColors {
+    let color = |c: Hsla| {
+        let c = c.to_rgb();
+        let [r, g, b] = [c.r, c.g, c.b].map(|v| (v * 255.).round() as u8);
+        serde_json::json!({ "color": format!("#{r:02x}{g:02x}{b:02x}") })
     };
-    let color = |c: &str| serde_json::json!({ "color": c });
+    let with = |c: Hsla, key: &str, value: serde_json::Value| {
+        let mut style = color(c);
+        style[key] = value;
+        style
+    };
     serde_json::from_value(serde_json::json!({
-        "keyword": color(red),
-        "operator": color(blue),
-        "preproc": color(red),
-        "attribute": color(blue),
-        "boolean": color(blue),
-        "constant": color(blue),
-        "number": color(blue),
-        "property": color(blue),
-        "embedded": color(text),
-        "function": color(purple),
-        "constructor": color(purple),
-        "title": { "color": blue, "font_weight": 600 },
-        "string": color(navy),
-        "string.escape": color(blue),
-        "string.regex": color(green),
-        "string.special": color(navy),
-        "string.special.symbol": color(blue),
-        "text.literal": color(blue),
-        "link_text": color(navy),
-        "link_uri": color(blue),
-        "type": color(brown),
-        "enum": color(brown),
-        "variant": color(blue),
-        "variable": color(text),
-        "variable.special": color(blue),
-        "tag": color(green),
-        "label": color(navy),
-        "comment": color(grey),
-        "comment.doc": color(grey),
-        "punctuation": color(text),
-        "punctuation.bracket": color(text),
-        "punctuation.delimiter": color(text),
-        "punctuation.special": color(red),
+        "keyword": color(p.keyword),
+        "operator": color(p.text),
+        "preproc": color(p.keyword),
+        "attribute": color(p.kind),
+        "boolean": color(p.keyword),
+        "constant": color(p.keyword),
+        "number": color(p.number),
+        "property": color(p.function),
+        "embedded": color(p.text),
+        "function": color(p.function),
+        "constructor": color(p.kind),
+        "title": with(p.function, "font_weight", 600.into()),
+        "string": color(p.string),
+        "string.escape": color(p.number),
+        "string.regex": color(p.string),
+        "string.special": color(p.string),
+        "string.special.symbol": color(p.number),
+        "text.literal": color(p.string),
+        "link_text": color(p.function),
+        "link_uri": color(p.string),
+        "type": color(p.kind),
+        "enum": color(p.kind),
+        "variant": color(p.kind),
+        "variable": color(p.text),
+        "variable.special": color(p.number),
+        "tag": color(p.function),
+        "label": color(p.function),
+        "comment": with(p.faint, "font_style", "italic".into()),
+        "comment.doc": with(p.faint, "font_style", "italic".into()),
+        "punctuation": color(p.text),
+        "punctuation.bracket": color(p.text),
+        "punctuation.delimiter": color(p.text),
+        "punctuation.special": color(p.keyword),
         "emphasis": { "font_style": "italic" },
         "emphasis.strong": { "font_weight": 600 },
     }))
@@ -215,9 +242,9 @@ pub fn apply(settings: &Settings, window: &mut Window, cx: &mut App) {
         theme.mono_font_family = mono;
         // The kit sizes everything for 16 px and writes most text at 14.
         theme.font_size = px(font_size * 16. / 14.);
-        theme.mono_font_size = px(settings.code_font_size.unwrap_or(font_size - 1.5));
-        theme.radius = px(6.);
-        theme.radius_lg = px(8.);
+        theme.mono_font_size = px(settings.code_font_size.unwrap_or(font_size - 1.));
+        theme.radius = px(5.);
+        theme.radius_lg = px(6.);
         theme.shadow = true;
         theme.focus_ring = false;
         // Over the end of the session list, where they hide nothing one works with.
@@ -226,7 +253,7 @@ pub fn apply(settings: &Settings, window: &mut Window, cx: &mut App) {
         theme.notification.margins.bottom = STATUS_BAR + px(8.);
         theme.notification.width = px(272.);
         let mut code = (*theme.highlight_theme).clone();
-        code.style.syntax = code_colours(dark);
+        code.style.syntax = code_colours(&p);
         code.style.editor_background = Some(p.page);
         code.style.editor_active_line = Some(p.fill.opacity(0.6));
         theme.highlight_theme = Arc::new(code);
@@ -238,22 +265,23 @@ pub fn apply(settings: &Settings, window: &mut Window, cx: &mut App) {
         c.muted_foreground = p.soft;
         c.popover = p.card;
         c.popover_foreground = p.text;
-        c.accent = p.fill;
+        c.accent = p.chosen;
+        c.window_border = p.edge;
         c.accent_foreground = p.text;
         c.secondary = p.fill;
         c.secondary_hover = p.fill_hover;
         c.secondary_active = p.fill_hover;
         c.secondary_foreground = p.text;
         c.primary = p.blue;
-        c.primary_foreground = p.on_blue();
+        c.primary_foreground = p.on_blue;
         c.primary_hover = p.blue.opacity(0.88);
         c.primary_active = p.blue.opacity(0.78);
-        c.button = p.card;
+        c.button = transparent_black();
         c.button_foreground = p.text;
         c.button_hover = p.fill;
         c.button_active = p.fill_hover;
         c.button_primary = p.blue;
-        c.button_primary_foreground = p.on_blue();
+        c.button_primary_foreground = p.on_blue;
         c.button_primary_hover = p.blue.opacity(0.88);
         c.button_primary_active = p.blue.opacity(0.78);
         c.button_secondary = p.fill;
@@ -271,32 +299,30 @@ pub fn apply(settings: &Settings, window: &mut Window, cx: &mut App) {
         c.sidebar_accent_foreground = p.text;
         c.list = p.page;
         c.list_hover = p.fill;
-        c.list_active = p.fill_hover;
-        c.list_active_border = p.fill_hover;
+        c.list_active = p.chosen;
+        c.list_active_border = p.chosen;
         c.tab_bar = p.bar;
         c.tab = p.bar;
         c.tab_active = p.page;
         c.tab_foreground = p.soft;
         c.tab_active_foreground = p.text;
         c.tab_bar_segmented = p.fill;
-        c.input = p.line;
+        c.input = p.edge;
         c.ring = p.blue.opacity(0.5);
         c.caret = p.text;
         c.link = p.blue;
         c.link_hover = p.blue;
         c.link_active = p.blue;
         c.selection = p.blue.opacity(0.22);
-        // Diffs mix this at 15 %, so it is brighter than the green of the counts.
-        c.success = if dark { p.green } else { hex(0x10c45c) };
+        c.success = p.green;
         c.danger = p.red;
-        // The cross of the window button on red.
-        c.danger_foreground = if dark { p.page } else { hex(0xffffff) };
+        c.danger_foreground = p.page;
         c.danger_hover = p.red.opacity(0.88);
         c.danger_active = p.red.opacity(0.78);
         c.warning = p.orange;
         c.info = p.blue;
         // The knob is dark on the dark theme.
-        c.switch = if dark { p.faint } else { p.fill_hover };
+        c.switch = if dark { p.edge } else { p.fill_hover };
         c.progress_bar = p.blue;
         c.slider_bar = p.blue;
         c.slider_thumb = if dark { p.text } else { p.card };

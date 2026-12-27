@@ -819,10 +819,13 @@ impl Hub {
                     text += &format!("\n{mark}{:5} {code}", at + 1);
                 }
             }
-            // Only the first, which are the local ones. The rest can be asked for.
-            for (at, (name, of, expensive)) in self.scopes(folder).await?.into_iter().enumerate() {
+            // Only the local ones. The rest can be asked for.
+            let mut local = true;
+            for (name, of, expensive) in self.scopes(folder).await? {
                 text += &format!("\n\n{name} [{of}]");
-                if at == 0 && !expensive {
+                let shown = local;
+                local &= is_block(&name);
+                if shown && !expensive {
                     for variable in self.variables(folder, of).await?.iter().take(60) {
                         text += &format!("\n  {}", spelled(variable));
                     }
@@ -925,6 +928,11 @@ async fn far(
         bail!("the connection to the debugger broke off. {said}");
     }
     Ok(())
+}
+
+/// JavaScript has a group for each block, and that of the function after them.
+pub fn is_block(name: &str) -> bool {
+    name.starts_with("Block")
 }
 
 /// Whether an action changes nothing.

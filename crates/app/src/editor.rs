@@ -1,11 +1,12 @@
 //! Files of one folder with an editor: a tab beside a session, or the whole IDE view.
 
+use crate::lines::Line;
 use crate::changes::Changes;
 use crate::codemap_view::CodemapView;
 use crate::csv_view::{self, is_table};
-use crate::debugger::{self, DebugPanel, Dots, menu_beside};
+use crate::debugger::{self, Beside, DebugPanel, Dots, menu_beside};
 use crate::diagram::diagram;
-use crate::explorer::{DraggedFile, file_menu};
+use crate::explorer::{DraggedFile, file_menu, tab_menu};
 use crate::edit::Edit;
 use crate::inline::{Marks, Rewrite, follow, overlay, part_buttons};
 use crate::lens::{self, Lens};
@@ -26,9 +27,9 @@ use crate::theme::palette;
 use crate::ui::*;
 use crate::wiki::{OpenLink, WikiView};
 use crate::{
-    AcceptPart, AddToChat, CloseTab, NextPart, PreviousPart, RejectPart, CycleMode, FindText, FindUses, FormatFile, GoToLine, GoToSymbol,
+    AcceptPart, AddToChat, CloseTab, CopyLineDown, CopyLineUp, DeleteLine, MoveLineDown, MoveLineUp, NextPart, NextProblem, PreviousProblem, ToggleComment, PreviousPart, RejectPart, CycleMode, FindText, FindUses, FormatFile, GoToLine, GoToSymbol,
     InlineCommand, NextChange, OpenFolder, PreviousChange, RenameSymbol, SaveFile, SmartPaste,
-    OpenBrowser, StopTurn, ToggleTerminal,
+    OpenBrowser, ShowDebugger, StopTurn, ToggleTerminal,
 };
 use debil_core::config::Backend;
 use debil_core::debug::Step;
@@ -46,11 +47,10 @@ use gpui_kit::component::input::{
     TabSize, ToggleCodeActions,
 };
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::text::TextViewState;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
@@ -130,6 +130,7 @@ pub(crate) struct OpenFile {
     pub band: LineDecorationCollection,
     /// Its breakpoints.
     pub dots: Rc<Dots>,
+    pub beside: Rc<Beside>,
     _points: LineDecorationCollection,
     _changed: Subscription,
     _moved: Subscription,
@@ -143,7 +144,6 @@ pub enum Side {
     Source,
     Codemaps,
     Wiki,
-    Debug,
 }
 
 pub struct EditorView {
@@ -190,7 +190,7 @@ pub struct EditorView {
     pub(crate) explained: Option<Explained>,
     pub(crate) finder: Option<Finder>,
     pub(crate) page_scroll: ScrollHandle,
-    focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
     changes: Option<Entity<Changes>>,
     pub(crate) review: Option<(Entity<ReviewBar>, Subscription)>,
     codemaps: Option<Entity<CodemapView>>,
@@ -203,7 +203,9 @@ pub struct EditorView {
     pub(crate) pages: Pages,
     lenses_on: bool,
     /// What the program prints is shown below. It takes the place of the terminal.
-    pub(crate) console_open: bool,
+    pub(crate) debug_open: bool,
+    /// The keyboard stays where it is when a file comes to the front.
+    pub(crate) quiet: bool,
     pub(crate) _debug: Task<()>,
     _load: Task<()>,
     /// Files being read, with the place to show in them.
@@ -696,7 +698,8 @@ impl EditorView {
             terminal_open: false,
             lenses_on,
             debug,
-            console_open: false,
+            debug_open: false,
+            quiet: false,
             pages: Pages::default(),
             _debug: Task::ready(()),
             _load: Task::ready(()),
@@ -793,7 +796,7 @@ impl EditorView {
 
     pub fn show_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_open = self.side != side || !self.tree_open || side == Side::Search;
-        if side != self.side && !matches!(side, Side::Explorer | Side::Search | Side::Debug) {
+        if side != self.side && !matches!(side, Side::Explorer | Side::Search) {
             // The editor goes away, and with it what had the keyboard.
             self.focus.focus(window, cx);
         }
@@ -836,9 +839,6 @@ impl EditorView {
                     cx.new(|cx| WikiView::new(model, open, cx))
                 });
                 self.point_pages(cx);
-            }
-            Side::Debug => {
-                self.debug.update(cx, |panel, cx| panel.find_targets(cx));
             }
             Side::Explorer => {}
         }
@@ -1136,11 +1136,30 @@ impl EditorView {
 
     pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_open = !self.terminal_open;
-        self.console_open &= !self.terminal_open;
+        self.debug_open &= !self.terminal_open;
         if self.terminal_open
             && let Some(terminal) = self.terminal(cx)
         {
             terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Goes to a folder in the terminal of the current one.
+    pub(crate) fn run_in_terminal(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = dir.to_string_lossy();
+        // The terminal acts on these even inside of quotes.
+        if dir.chars().any(char::is_control) {
+            let text = "The terminal cannot go there, because the name of the folder has control characters.";
+            return self.say(Level::Warning, text, cx);
+        }
+        (self.terminal_open, self.debug_open) = (true, false);
+        if let (Some(terminal), Ok(line)) = (self.terminal(cx), shlex::try_join(["cd", "--", &*dir]))
+        {
+            terminal.update(cx, |terminal, cx| {
+                terminal.run(&line, cx);
+                terminal.focus(window, cx);
+            });
         }
         cx.notify();
     }
@@ -1332,7 +1351,7 @@ impl EditorView {
             *at = place.or(*at);
             return;
         }
-        let folders = self.folders();
+        let (folders, quiet) = (self.folders(), self.quiet);
         let key = path.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             // What is used once the dialog or menu that led here is gone.
@@ -1344,7 +1363,7 @@ impl EditorView {
             let (path, loaded) = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let place = this.opens.remove(&path).and_then(|(place, _)| place);
-                let still = window.focused(cx) == used;
+                let still = !quiet && window.focused(cx) == used;
                 this.show_file(path, place, loaded, still, window, cx)
             });
         });
@@ -1462,8 +1481,13 @@ impl EditorView {
         let points = editor.update(cx, |editor, cx| {
             editor.create_line_decorations_collection(dots.clone(), cx)
         });
+        let beside = Rc::new(Beside::default());
+        editor.update(cx, |editor, _| {
+            editor.lsp_mut().inlay_hint_provider = Some(beside.clone());
+        });
         self.open.push(OpenFile {
             dots,
+            beside,
             _points: points,
             before: text.clone(),
             private,
@@ -1541,12 +1565,19 @@ impl EditorView {
             // A place is in the text, not on the page.
             file.preview &= place.is_none();
             if let Some(place) = place.filter(|_| file.other.is_none()) {
+                let quiet = self.quiet;
                 file.editor.update(cx, |editor, cx| {
-                    editor.set_cursor_position(place, window, cx)
+                    if !quiet {
+                        return editor.set_cursor_position(place, window, cx);
+                    }
+                    let at = editor.text().position_to_offset(&place);
+                    editor.set_selected_range(at..at, cx);
                 });
             }
             self.reveal(cx);
-            self.focus_file(window, cx);
+            if !self.quiet {
+                self.focus_file(window, cx);
+            }
         }
         cx.notify();
     }
@@ -1700,7 +1731,7 @@ impl EditorView {
         .detach_and_log_err(cx);
     }
 
-    fn close(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.open.iter().position(|f| f.path == path) else {
             return;
         };
@@ -1805,7 +1836,7 @@ impl EditorView {
                         let icon = Icon::new(IconName::TriangleAlert).xsmall();
                         this.child(icon.text_color(p.orange))
                     })
-                    .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                    .tooltip(tip(hint))
                     .child(
                         quiet(("close-file", index), cx)
                             .xsmall()
@@ -1821,6 +1852,10 @@ impl EditorView {
                         this.hide_pages();
                         this.go_to(None, window, cx);
                     }))
+                    .context_menu({
+                        let (view, path) = (cx.weak_entity(), file.path.clone());
+                        move |menu, _, _| tab_menu(menu, &view, path.clone())
+                    })
                     .into_any_element()
             })
             .collect();
@@ -1923,7 +1958,6 @@ impl EditorView {
             (Side::Source, IconName::GitBranch, "Changes of the session"),
             (Side::Codemaps, IconName::Waypoints, "Codemaps"),
             (Side::Wiki, IconName::BookOpen, "Wiki"),
-            (Side::Debug, IconName::Bug, "Debugger"),
         ];
         let small =
             |button: Button, on: bool| button.xsmall().size(px(20.)).rounded(px(4.)).selected(on);
@@ -1938,6 +1972,14 @@ impl EditorView {
                         cx.listener(move |this, _, window, cx| this.show_side(side, window, cx)),
                     )
             }))
+            .child(
+                small(quiet("ide-debugger", cx), self.debug_open)
+                    .icon(IconName::Bug)
+                    .tooltip_with_action("Debugger", &ShowDebugger, None)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_debugger(!this.debug_open, cx)
+                    })),
+            )
             .child(
                 small(quiet("ide-terminal", cx), self.terminal_open)
                     .icon(IconName::SquareTerminal)
@@ -2066,10 +2108,13 @@ impl EditorView {
             file_menu(menu, &view, path, entry.is_folder(), cx)
         });
         let folder = root.to_owned();
+        let (view, top) = (cx.weak_entity(), folder.clone());
         v_flex()
             .size_full()
             .child(
                 h_flex()
+                    .id("explorer-head")
+                    .context_menu(move |menu, _, cx| file_menu(menu, &view, top.clone(), true, cx))
                     .h(px(34.))
                     .flex_none()
                     .px_3()
@@ -2138,6 +2183,7 @@ impl EditorView {
                 None => &self.sought,
             };
             let problem = matches!(self.found, Some(Found::Problems));
+            let whole = text.trim().to_owned();
             let (text, at, mark) = match problem {
                 // Its kind stands in front.
                 true => {
@@ -2158,6 +2204,7 @@ impl EditorView {
                     (text, at, mark)
                 }
             };
+            let named = path.clone();
             rows.push(
                 h_flex()
                     .id(("hit", n))
@@ -2194,6 +2241,28 @@ impl EditorView {
                         }
                     }))
                     .test_support()
+                    .context_menu({
+                        let (view, path, whole) = (cx.weak_entity(), named, whole);
+                        move |menu, _, _| {
+                            let (view, place) = (view.clone(), format!("@{path} (line {line}) "));
+                            let (copied, whole) = (format!("{path}:{line}"), whole.clone());
+                            menu.item(PopupMenuItem::new("Add to the message").on_click(
+                                move |_, window, cx| {
+                                    let text = place.clone();
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.send_to_chat(text, window, cx)
+                                    });
+                                },
+                            ))
+                            .separator()
+                            .item(PopupMenuItem::new("Copy the line").on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(whole.clone()))
+                            }))
+                            .item(PopupMenuItem::new("Copy its place").on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
+                            }))
+                        }
+                    })
                     .into_any_element(),
             );
         }
@@ -2612,7 +2681,6 @@ impl Render for EditorView {
         let side = match self.side {
             Side::Explorer => Some(self.explorer(&root, cx)),
             Side::Search => Some(self.results(cx)),
-            Side::Debug => Some(self.debug.clone().into_any_element()),
             _ => None,
         }
         .filter(|_| self.tree_open);
@@ -2661,6 +2729,43 @@ impl Render for EditorView {
                 }
             }
         };
+        let content = match side {
+            None => content,
+            Some(side) if is_small(window) => h_resizable("editor-side-small")
+                .child(
+                    resizable_panel()
+                        .size(px(150.))
+                        .size_range(px(120.)..px(240.))
+                        .fixed()
+                        .child(
+                            div()
+                                .size_full()
+                                .bg(p.bar)
+                                .border_r_1()
+                                .border_color(p.line)
+                                .child(side),
+                        ),
+                )
+                .child(resizable_panel().child(content))
+                .into_any_element(),
+            Some(side) => h_resizable(if self.compact { "tab-files" } else { "editor-files" })
+            .child(
+                resizable_panel()
+                    .size(px(if self.compact { 190. } else { 240. }))
+                    .size_range(px(120.)..px(480.))
+                    .fixed()
+                    .child(
+                        div()
+                            .size_full()
+                            .bg(p.bar)
+                            .border_r_1()
+                            .border_color(p.line)
+                            .child(side),
+                    ),
+            )
+            .child(resizable_panel().child(content))
+            .into_any_element(),
+        };
         let shell = self
             .terminals
             .get(&root)
@@ -2668,8 +2773,8 @@ impl Render for EditorView {
             .cloned();
         let below = match shell {
             Some(terminal) => Some(terminal.into_any_element()),
-            None if self.console_open => {
-                Some(self.debug.read(cx).console(&self.debug, cx))
+            None if self.debug_open => {
+                Some(self.debug.clone().into_any_element())
             }
             None => None,
         };
@@ -2683,7 +2788,7 @@ impl Render for EditorView {
                 )
                 .child(
                     resizable_panel()
-                        .size(px(260.))
+                        .size(px(300.))
                         .size_range(px(80.)..px(2000.))
                         .fixed()
                         .child(
@@ -2696,49 +2801,6 @@ impl Render for EditorView {
                 )
                 .into_any_element(),
         };
-        let content = match side {
-            None => content,
-            Some(side) if is_small(window) => h_resizable("editor-side-small")
-                .child(
-                    resizable_panel()
-                        .size(px(150.))
-                        .size_range(px(120.)..px(240.))
-                        .fixed()
-                        .child(
-                            div()
-                                .size_full()
-                                .border_r_1()
-                                .border_color(p.line)
-                                .child(side),
-                        ),
-                )
-                .child(resizable_panel().child(content))
-                .into_any_element(),
-            Some(side) => h_resizable(match (self.compact, self.side) {
-                (_, Side::Debug) => "editor-debug",
-                (true, _) => "tab-files",
-                _ => "editor-files",
-            })
-            .child(
-                resizable_panel()
-                    .size(px(match (self.compact, self.side) {
-                        (_, Side::Debug) => 300.,
-                        (true, _) => 190.,
-                        _ => 240.,
-                    }))
-                    .size_range(px(120.)..px(480.))
-                    .fixed()
-                    .child(
-                        div()
-                            .size_full()
-                            .border_r_1()
-                            .border_color(p.line)
-                            .child(side),
-                    ),
-            )
-            .child(resizable_panel().child(content))
-            .into_any_element(),
-        };
         v_flex()
             .size_full()
             .key_context("Files")
@@ -2750,6 +2812,7 @@ impl Render for EditorView {
                 this.debug.update(cx, |panel, cx| panel.stop(cx))
             }))
             .on_action(cx.listener(|this, _: &debugger::RestartDebug, window, cx| {
+                this.debug.update(cx, |panel, cx| panel.keep_command(window, cx));
                 this.start_debug(window, cx)
             }))
             .on_action(
@@ -2790,6 +2853,30 @@ impl Render for EditorView {
                     false => cx.propagate(),
                 }),
             )
+            .on_action(cx.listener(|this, _: &MoveLineUp, window, cx| {
+                this.change_lines(Line::MoveUp, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineDown, window, cx| {
+                this.change_lines(Line::MoveDown, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CopyLineUp, window, cx| {
+                this.change_lines(Line::CopyUp, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CopyLineDown, window, cx| {
+                this.change_lines(Line::CopyDown, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DeleteLine, window, cx| {
+                this.change_lines(Line::Delete, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleComment, window, cx| {
+                this.change_lines(Line::Comment, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &NextProblem, window, cx| this.step_problem(false, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &PreviousProblem, window, cx| {
+                this.step_problem(true, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &FindUses, window, cx| this.find_uses(window, cx)))
             .on_action(cx.listener(|this, _: &GoToLine, window, cx| this.go_to_line(window, cx)))
             .on_action(

@@ -7,7 +7,7 @@ mod panel;
 mod point;
 mod values;
 
-pub use dots::{Dots, picture};
+pub use dots::{Beside, Dots, picture};
 pub use glue::menu_beside;
 pub use panel::{DebugPanel, Wish};
 pub use point::{edit_point, gutter_menu};

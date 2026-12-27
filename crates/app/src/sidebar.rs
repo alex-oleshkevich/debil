@@ -6,15 +6,13 @@ use crate::needs;
 use crate::pull_view::state_look;
 use crate::session_view::doing_now;
 use crate::shell::{Page, Shell};
-use crate::theme::palette;
+use crate::theme::{HEADER, palette};
 use crate::ui::*;
 use debil_core::config::{Filter, Grouping, Sidebar};
 use debil_core::session::{Session, State, workspace_name};
 use debil_core::store::now;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -216,13 +214,14 @@ impl Shell {
                 .aria_label(title.clone())
                 .test_support()
                 .items_start()
-                .py(px(5.))
-                .pl(px(8. + 20. * depth.min(5) as f32))
-                .pr(px(10.))
-                .gap(px(8.))
-                .rounded(px(6.))
-                .when(active, |this| this.bg(p.fill_hover))
-                .hover(|style| style.bg(p.fill_hover))
+                .py(px(3.))
+                .pl(px(8. + 14. * depth.min(5) as f32))
+                .pr(px(12.))
+                .gap(px(6.))
+                .map(|this| match active {
+                    true => this.bg(p.chosen),
+                    false => this.hover(|style| style.bg(p.fill)),
+                })
                 // As high as a line of the title.
                 .child(state_mark(session, cx).h(rems(1.25)))
                 .child(
@@ -248,9 +247,7 @@ impl Shell {
                                         .id("pull")
                                         .flex_none()
                                         .child(Icon::new(icon).xsmall().text_color(color))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(text.clone()).build(window, cx)
-                                        })
+                                        .tooltip(tip(text))
                                 }))
                                 .children(tally.map(|t| {
                                     counts(t.added, t.removed, cx)
@@ -314,21 +311,27 @@ impl Shell {
             .aria_label(name.to_owned())
             .test_support()
             .aria_expanded(!folded)
-            .h(px(28.))
-            .mt(px(6.))
-            .pl(px(10.))
-            .pr(px(4.))
+            .h(px(26.))
+            .mt(px(4.))
+            .pl(px(9.))
+            .pr(px(8.))
             .gap_1()
             .text_size(crate::theme::scaled(13.))
             .text_color(p.faint)
-            .child(div().min_w_0().truncate().child(visible(name)))
             .child(
                 Icon::new(if folded {
                     IconName::ChevronRight
                 } else {
                     IconName::ChevronDown
                 })
-                .xsmall(),
+                .size(px(12.)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .pl(px(3.))
+                    .child(visible(name)),
             )
             .child(div().flex_1())
             .children(dir.map(|dir| {
@@ -358,8 +361,7 @@ impl Shell {
         let by_folder = self.model.read(cx).settings.sidebar.grouping == Grouping::Folder;
         let folder = Some(name.to_owned()).filter(|name| name != NO_FOLDER);
         let row = row.when(by_folder, |row| {
-            row.rounded(px(6.))
-                .drag_over::<Dragged>(move |style, _, _, _| style.bg(p.blue.opacity(0.16)))
+            row.drag_over::<Dragged>(move |style, _, _, _| style.bg(p.blue.opacity(0.16)))
                 .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| {
                     this.put_into(&dragged.id, folder.clone(), cx);
                 }))
@@ -402,7 +404,6 @@ impl Shell {
             .collect();
         let model = self.model.clone();
         quiet("filter", cx)
-            .xsmall()
             .icon(IconName::ListFilter)
             .tooltip("Filter, group and sort")
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
@@ -571,7 +572,7 @@ impl Shell {
         let heading = |text: String| {
             div()
                 .h(px(28.))
-                .px(px(6.))
+                .px(px(12.))
                 .line_height(px(28.))
                 .text_size(crate::theme::scaled(12.))
                 .font_medium()
@@ -584,26 +585,14 @@ impl Shell {
             .size_full()
             .bg(p.bar)
             .child(
-                div().flex_none().px(px(10.)).pt(px(10.)).pb(px(6.)).child(
-                    Button::new("new-session")
-                        .w_full()
-                        .h(px(30.))
-                        .outline()
-                        .selected(on_home)
-                        .icon(IconName::Plus)
-                        .label("New session")
-                        .tooltip_with_action("New session", &NewSessionAction, None)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.open(Page::Home, window, cx)),
-                        ),
-                ),
-            )
-            .child(
                 h_flex()
                     .flex_none()
-                    .pl(px(16.))
-                    .pr(px(10.))
-                    .pt_1()
+                    .h(HEADER)
+                    .pl(px(12.))
+                    .pr(px(8.))
+                    .gap(px(2.))
+                    .border_b_1()
+                    .border_color(p.line)
                     .child(
                         div()
                             .id("all-sessions")
@@ -622,11 +611,21 @@ impl Shell {
                     .child(self.filter_button(cx))
                     .child(
                         quiet("manage", cx)
-                            .xsmall()
                             .icon(IconName::ListChecks)
                             .tooltip("All sessions")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open(Page::All, window, cx)),
+                            ),
+                    )
+                    .child(
+                        quiet("new-session", cx)
+                            .selected(on_home)
+                            .icon(IconName::Plus)
+                            .tooltip_with_action("New session", &NewSessionAction, None)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.open(Page::Home, window, cx)
+                                }),
                             ),
                     ),
             )
@@ -637,9 +636,7 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(px(10.))
                     .pb_3()
-                    .gap_px()
                     .when(!waiting.is_empty(), |this| {
                         this.child(heading(format!("Waiting for you ({})", waiting.len())))
                             .children(waiting)
@@ -648,7 +645,7 @@ impl Shell {
                     .when(none, |this| {
                         this.child(
                             div()
-                                .px(px(10.))
+                                .px(px(12.))
                                 .py_2()
                                 .text_size(crate::theme::scaled(13.))
                                 .text_color(p.faint)

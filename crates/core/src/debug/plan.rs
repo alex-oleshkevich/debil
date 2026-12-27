@@ -330,10 +330,8 @@ pub fn targets(folder: &Path, file: Option<(&Path, u32)>) -> Vec<Target> {
     for name in scripts["scripts"].as_object().into_iter().flatten().map(|(name, _)| name) {
         add(format!("npm run {name}"), format!("npm run {}", quoted(name)));
     }
-    for name in ["main.py", "app.py", "manage.py", "__main__.py"] {
-        if folder.join(name).is_file() {
-            add(format!("Run {name}"), format!("python {name}"));
-        }
+    for name in python_programs(folder) {
+        add(format!("Run {name}"), format!("python {}", quoted(&name)));
     }
     for name in programs_in(folder) {
         add(format!("Run {name}"), quoted(&format!("./{name}")));
@@ -349,6 +347,21 @@ fn text_of(path: &Path) -> String {
 
 fn script_text(folder: &Path) -> String {
     text_of(&folder.join("package.json"))
+}
+
+fn python_programs(folder: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten().take(500);
+    let names = entries.map(|entry| entry.file_name().to_string_lossy().into_owned());
+    let usual = ["main.py", "app.py", "manage.py", "__main__.py"];
+    let mut found: Vec<_> = names
+        .filter(|name| name.ends_with(".py"))
+        .filter(|name| {
+            usual.contains(&name.as_str()) || text_of(&folder.join(name)).contains("if __name__ ==")
+        })
+        .collect();
+    found.sort_by_key(|name| (!usual.contains(&name.as_str()), name.clone()));
+    found.truncate(20);
+    found
 }
 
 /// Built programs in the places where C and C++ projects have them.
@@ -589,6 +602,17 @@ mod tests {
             let error = format!("{:#}", read(line).unwrap_err());
             assert!(error.contains(why), "{line}: {error}");
         }
+    }
+
+    #[test]
+    fn python_files_that_run_on_their_own_are_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = "if __name__ == \"__main__\":\n    pass\n";
+        for (name, text) in [("price.py", main), ("lib.py", "x = 1"), ("main.py", ""), ("a b.py", main)] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let found = targets(dir.path(), None).into_iter().map(|t| t.command).collect::<Vec<_>>();
+        assert_eq!(found, ["python main.py", "python 'a b.py'", "python price.py"]);
     }
 
     #[test]

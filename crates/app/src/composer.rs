@@ -1167,7 +1167,7 @@ impl Composer {
                 .h(px(32.))
                 .px_2()
                 .gap_2()
-                .rounded(px(8.))
+                .rounded(px(6.))
                 .when(n == self.selected, |this| this.bg(p.fill))
                 .hover(|style| style.bg(p.fill))
                 .child(Icon::new(item.icon).small().text_color(p.soft))
@@ -1206,7 +1206,7 @@ impl Composer {
                         .overflow_y_scroll()
                         .track_scroll(&self.menu_scroll)
                         .p_1()
-                        .rounded(px(10.))
+                        .rounded(px(6.))
                         .border_1()
                         .border_color(p.line)
                         .bg(p.card)
@@ -1234,7 +1234,7 @@ impl Composer {
                             div()
                                 .size(px(56.))
                                 .overflow_hidden()
-                                .rounded(px(8.))
+                                .rounded(px(6.))
                                 .border_1()
                                 .border_color(p.line)
                                 .child(img(path.clone()).size_full().object_fit(ObjectFit::Contain)),
@@ -1244,7 +1244,7 @@ impl Composer {
                                 solid(("remove-image", n), cx)
                                     .xsmall()
                                     .size(px(20.))
-                                    .rounded(px(10.))
+                                    .rounded(px(6.))
                                     .icon(IconName::X)
                                     .tooltip("Remove")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1723,8 +1723,8 @@ impl Render for Composer {
         let sendable = hearing.is_capturing() || ready && !hearing.is_active();
         let action = if setup.running && !ready && !hearing.is_active() {
             solid("stop", cx)
-                .rounded(px(6.))
-                .size(px(28.))
+                .rounded(px(5.))
+                .size(px(26.))
                 .child(div().size(px(10.)).rounded(px(2.)).bg(p.page))
                 .tooltip(if setup.stopping { "Stopping" } else { "Stop" })
                 .accessibility_label("Stop")
@@ -1732,8 +1732,8 @@ impl Render for Composer {
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Stop)))
         } else {
             solid("send", cx)
-                .rounded(px(6.))
-                .size(px(28.))
+                .rounded(px(5.))
+                .size(px(26.))
                 .icon(IconName::ArrowUp)
                 .accessibility_label(if hearing.is_active() {
                     "Finish speaking"
@@ -1745,8 +1745,8 @@ impl Render for Composer {
                 .on_click(cx.listener(|this, _, window, cx| this.send(false, window, cx)))
         };
         let bar = h_flex()
-            .px(px(8.))
-            .pb(px(8.))
+            .px(px(6.))
+            .pb(px(6.))
             .gap(px(2.))
             .child(plus)
             .child(slash)
@@ -1788,19 +1788,10 @@ impl Render for Composer {
         let card = v_flex()
             .relative()
             .w_full()
-            .rounded(px(10.))
-            .bg(p.card)
+            .rounded(px(6.))
+            .bg(p.page)
             .border_1()
-            .border_color(p.line)
-            .when(home, |this| {
-                this.shadow(vec![BoxShadow {
-                    color: black().opacity(0.06),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(4.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }])
-            })
+            .border_color(p.edge)
             .children(self.pictures(cx))
             .child(
                 div()

@@ -772,7 +772,7 @@ impl Home {
                 .h(px(34.))
                 .px_3()
                 .gap_2()
-                .rounded(px(10.))
+                .rounded(px(6.))
                 .hover(|style| style.bg(p.fill))
                 .child(Icon::new(icon).small().text_color(p.soft))
                 .child(div().flex_1().min_w_0().truncate().child(text))
@@ -1072,7 +1072,7 @@ impl Home {
                 let missing = model.is_missing(&agent);
                 let (color, state) = match model.models_at(&agent.id, model.draft.dir.as_deref()) {
                     _ if missing => (p.faint, format!("“{}” is not installed", agent.command)),
-                    Some(Fetch::Failed(error)) => (p.orange, error.clone()),
+                    Some(Fetch::Failed(_)) => (p.orange, "Does not answer".into()),
                     Some(Fetch::Loading) => (p.faint, "Looking…".into()),
                     Some(Fetch::Done(_)) => (p.green, "Ready".into()),
                     // Whether it is signed in shows with the first message.

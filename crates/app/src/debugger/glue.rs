@@ -1,7 +1,7 @@
 //! How the debugger sits in the editor.
 
 use super::{DebugPanel, Dots, StartDebug, Wish, edit_point, gutter_menu};
-use crate::editor::{EditorView, SAVING, Side};
+use crate::editor::{EditorView, SAVING};
 use crate::terminal::ToChat;
 use debil_core::event::Level;
 use debil_core::debug::{Point as Breakpoint, State, Step};
@@ -53,25 +53,38 @@ impl EditorView {
     fn debug_wish(&mut self, wish: Wish, window: &mut Window, cx: &mut Context<Self>) {
         match wish {
             Wish::Start => self.start_debug(window, cx),
-            // An agent may use the debugger while the person looks at something else.
-            Wish::Show(path, line) if self.side == Side::Debug || self.console_open => {
-                self.open_file(path, Some(line), window, cx)
+            // An agent may use the debugger while the person types in another file.
+            Wish::Stand(path, line) if self.debug_open && !self.is_typing(window, cx) => {
+                let at = window.focused(cx);
+                let mut files = self.open.iter().map(|file| file.editor.focus_handle(cx));
+                self.quiet = at.is_some_and(|at| at != self.focus && !files.any(|file| file == at));
+                self.open_file(path, Some(line), window, cx);
+                self.quiet = false;
             }
-            Wish::Show(..) => {}
-            Wish::Console => {
-                self.console_open = !self.console_open;
-                self.terminal_open &= !self.console_open;
-                cx.notify();
-            }
+            Wish::Stand(..) => {}
+            Wish::Show(path, line) => self.open_file(path, Some(line), window, cx),
+            Wish::Look => self.show_debugger(true, cx),
+            Wish::Close => self.show_debugger(false, cx),
         }
+    }
+
+    fn is_typing(&self, window: &Window, cx: &App) -> bool {
+        let file = self.open.get(self.active).filter(|file| file.dirty);
+        file.is_some_and(|file| file.editor.focus_handle(cx).is_focused(window))
+    }
+
+    pub fn show_debugger(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.debug_open = on;
+        if on {
+            self.terminal_open = false;
+            self.debug.update(cx, |panel, cx| panel.find_targets(cx));
+        }
+        cx.notify();
     }
 
     /// Saves the files and runs what the panel names.
     pub(crate) fn start_debug(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        (self.console_open, self.terminal_open) = (true, false);
-        if self.side != Side::Debug || !self.tree_open {
-            self.show_side(Side::Debug, window, cx);
-        }
+        self.show_debugger(true, cx);
         self.save_all(window, cx);
         self._debug = cx.spawn_in(window, async move |this, cx| {
             while this.update(cx, |this, _| this.saving()).unwrap_or(false) {
@@ -126,7 +139,7 @@ impl EditorView {
         let Some(root) = self.root.clone() else {
             return;
         };
-        let near = self.near(cx).filter(|_| self.side == Side::Debug);
+        let near = self.near(cx).filter(|_| self.debug_open);
         let panel = self.debug.clone();
         window.defer(cx, move |window, cx| {
             panel.update(cx, |panel, cx| {
@@ -144,6 +157,10 @@ impl EditorView {
         for file in &self.open {
             if file.dots.refresh(&hub, self.root.as_deref()) {
                 file.editor.update(cx, |_, cx| cx.notify());
+            }
+            let values = self.debug.read(cx).beside(&file.path, &file.seen);
+            if file.beside.set(values) {
+                file.editor.update(cx, |editor, cx| editor.refresh(cx));
             }
         }
         cx.notify();

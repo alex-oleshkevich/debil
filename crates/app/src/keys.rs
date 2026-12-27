@@ -37,6 +37,9 @@ pub const LIST: [(&str, &[(&str, Keys)]); 7] = [
             ("Back", Of("debil::GoBack")),
             ("Forward", Of("debil::GoForward")),
             ("New window", Of("debil::NewWindow")),
+            ("Files of the project", Of("debil::ShowExplorer")),
+            ("Debugger", Of("debil::ShowDebugger")),
+            ("Open a folder", Of("debil::OpenFolder")),
             ("Agents, Editor, Wiki and the rest", Fixed("Ctrl+1 to 7")),
             ("Quit", Of("debil::Quit")),
         ],
@@ -116,10 +119,15 @@ pub const LIST: [(&str, &[(&str, Keys)]); 7] = [
             ("Paste, fitted to the file", Fixed("Ctrl+Alt+V")),
             ("Explain a name", Fixed("Ctrl+Shift+Click")),
             ("Explain, refactor, fix", Fixed("Ctrl+.")),
-            ("Next change in the file", Fixed("F7")),
-            ("Previous change in the file", Fixed("Shift+F7")),
+            ("Move the line up, down", Fixed("Alt+↑, Alt+↓")),
+            ("Copy the line up, down", Fixed("Ctrl+Alt+Shift+↑, ↓")),
+            ("Delete the line", Fixed("Ctrl+Shift+K")),
+            ("Make it a comment", Fixed("Ctrl+/")),
+            ("Next, previous problem", Fixed("F8, Shift+F8")),
+            ("Next change in the file", Fixed("Alt+.")),
+            ("Previous change in the file", Fixed("Alt+,")),
             ("Accept the change of the agent", Fixed("Alt+Y")),
-            ("Reject the change of the agent", Fixed("Alt+N")),
+            ("Reject the change of the agent", Fixed("Ctrl+Alt+Z")),
             ("Accept the new code", Fixed("Ctrl+Enter")),
             ("Reject the new code", Fixed("Ctrl+Shift+Backspace")),
         ],
@@ -127,7 +135,7 @@ pub const LIST: [(&str, &[(&str, Keys)]); 7] = [
     (
         "Debugger",
         &[
-            ("Start, or go on", Fixed("F5")),
+            ("Start, or go on", Fixed("F4, F5")),
             ("Stop", Fixed("Shift+F5")),
             ("Start again", Fixed("Ctrl+Shift+F5")),
             ("Pause", Fixed("F6")),
@@ -204,12 +212,13 @@ fn replaced(
         let Some(new) = load(keys, old.action().boxed_clone(), false) else {
             continue;
         };
+        // If none of the keys works in the terminal, the new one does not either.
+        let left = |old: &KeyBinding| {
+            own.iter().any(|b| is_no_action(b.action()) && b.keystrokes() == old.keystrokes())
+        };
+        let shell = own.iter().filter(|b| is_of(b, name)).all(left);
         own.retain(|b| !is_of(b, name));
         own.push(new);
-        // What the program in the terminal had before the app, it has again.
-        let shell = own
-            .iter()
-            .any(|b| is_no_action(b.action()) && b.keystrokes() == old.keystrokes());
         if shell {
             own.extend(load(keys, NoAction.boxed_clone(), true));
         }
@@ -289,6 +298,7 @@ mod tests {
         Some(match (terminal, action.name()) {
             (true, _) => KeyBinding::new(keys, NoAction, Some("Terminal")),
             (_, "debil::OpenPalette") => KeyBinding::new(keys, crate::OpenPalette, None),
+            (_, "debil::OpenFile") => KeyBinding::new(keys, crate::OpenFile, None),
             _ => KeyBinding::new(keys, crate::ToggleTerminal, None),
         })
     }
@@ -322,16 +332,18 @@ mod tests {
                 is_no_action(b.action()) && b.match_keystrokes(std::slice::from_ref(&key)).is_some()
             })
         };
-        assert_eq!(keys_of(&crate::own_keys(), palette).len(), 2);
+        assert_eq!(keys_of(&crate::own_keys(), palette).len(), 3);
 
         let own = replaced(crate::own_keys(), &changed(palette, "ctrl-y"), load);
         assert_eq!(keys_of(&own, palette), ["ctrl-y"]);
+        // One of its keys works in the terminal, so another one has to as well.
+        assert!(!free(&own, "ctrl-y"));
+        let own = replaced(crate::own_keys(), &changed("debil::OpenFile", "ctrl-y"), load);
         assert!(
             cfg!(target_os = "macos") || free(&own, "ctrl-y"),
             "the shell keeps it"
         );
 
-        // The terminal key works in the terminal, so another one has to as well.
         let own = replaced(
             crate::own_keys(),
             &changed("debil::ToggleTerminal", "ctrl-y"),
@@ -340,7 +352,7 @@ mod tests {
         assert!(!free(&own, "ctrl-y"));
 
         let own = replaced(crate::own_keys(), &changed(palette, "nonsense-key-"), load);
-        assert_eq!(keys_of(&own, palette).len(), 2);
+        assert_eq!(keys_of(&own, palette).len(), 3);
         let own = replaced(crate::own_keys(), &changed("debil::Gone", "ctrl-y"), load);
         assert_eq!(own.len(), crate::own_keys().len());
     }

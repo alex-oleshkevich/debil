@@ -290,7 +290,7 @@ impl CodemapView {
                     .gap_3()
                     .px_3()
                     .py_2()
-                    .rounded(px(8.))
+                    .rounded(px(6.))
                     .hover(|style| style.bg(p.fill))
                     .child(
                         div()

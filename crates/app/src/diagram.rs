@@ -122,7 +122,7 @@ pub fn diagram(
         .relative()
         .w_full()
         .p_3()
-        .rounded(px(8.))
+        .rounded(px(6.))
         .border_1()
         .border_color(p.line)
         .bg(p.card)

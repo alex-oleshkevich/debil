@@ -8,7 +8,7 @@ mod hub;
 pub mod plan;
 
 pub use engine::{run, serve};
-pub use hub::{Hub, NAME, QUESTION, Variable, card, definition, only_looks, subject, targets, tests, told};
+pub use hub::{Hub, NAME, QUESTION, Variable, card, definition, is_block, only_looks, subject, targets, tests, told};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

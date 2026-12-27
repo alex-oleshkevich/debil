@@ -1185,7 +1185,7 @@ impl BrowserView {
                 div().flex_1().min_w_0().px_1().child(
                     Input::new(&self.address)
                         .small()
-                        .rounded(px(8.))
+                        .rounded(px(6.))
                         .aria_label("Address"),
                 ),
             )
@@ -1436,7 +1436,7 @@ impl BrowserView {
                 .px_2()
                 .h(px(30.))
                 .gap_2()
-                .rounded(px(8.))
+                .rounded(px(6.))
                 .hover(|style| style.bg(p.fill))
                 .child(
                     div()
@@ -1738,7 +1738,7 @@ impl BrowserView {
                 .max_w(px(180.))
                 .pl_2()
                 .gap_1()
-                .rounded(px(8.))
+                .rounded(px(6.))
                 .text_size(crate::theme::scaled(13.))
                 .map(|this| {
                     if on {
@@ -2282,7 +2282,7 @@ impl Render for BrowserView {
                     .px_3()
                     .py_1()
                     .gap_2()
-                    .rounded(px(8.))
+                    .rounded(px(6.))
                     .bg(p.card)
                     .border_1()
                     .border_color(p.line)
