@@ -328,6 +328,7 @@ fn start(agent: Agent, change: impl FnOnce(&mut SessionSpec)) -> Run {
         browser: None,
         debugger: None,
         terminal_app: None,
+        android: None,
         computer: None,
         logins: debil_core::oauth::Logins::new().0,
         bridge: None,

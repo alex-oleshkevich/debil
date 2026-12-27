@@ -2027,6 +2027,7 @@ dependencies = [
  "gitlab",
  "glob",
  "globset",
+ "h2",
  "http",
  "ignore",
  "image",

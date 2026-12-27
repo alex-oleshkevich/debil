@@ -60,6 +60,7 @@ pub struct Runtime {
     pub browser: Option<Arc<Hub>>,
     pub debugger: Option<Arc<crate::debug::Hub>>,
     pub terminal_app: Option<Arc<crate::tui::Hub>>,
+    pub android: Option<Arc<crate::android::Hub>>,
     /// Given to sessions if the person lets agents use this computer.
     pub computer: Option<Arc<Computer>>,
     pub logins: Arc<Logins>,
@@ -113,6 +114,7 @@ impl Runtime {
             browser: None,
             debugger: None,
             terminal_app: None,
+            android: None,
             computer: None,
             logins,
             renewed: Some(renewed),

@@ -1,5 +1,6 @@
 //! Everything except the window: providers, sessions, storage, rules and git.
 
+pub mod android;
 pub mod askpass;
 pub mod assist;
 pub mod automation;

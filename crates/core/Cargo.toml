@@ -17,6 +17,7 @@ rmcp = { version = "3.17", default-features = false, features = [
     "auth", "client", "elicitation", "transport-child-process", "transport-streamable-http-client-reqwest",
 ] }
 gitlab = "0.1907"
+h2 = "0.4"
 http = "1"
 rustls-native-certs = "0.8"
 webpki-root-certs = "1"
@@ -53,4 +54,9 @@ landlock = "0.4.8"
 # Plays the fake agents itself, so it needs its own main.
 [[test]]
 name = "providers"
+harness = false
+
+# Plays the emulator and adb itself.
+[[test]]
+name = "android"
 harness = false

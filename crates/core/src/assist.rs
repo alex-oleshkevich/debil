@@ -22,6 +22,7 @@ pub fn spec(mut spec: SessionSpec, model: Option<String>) -> SessionSpec {
     spec.team = Team::Single;
     spec.tuning = Default::default();
     spec.browser = None;
+    spec.android = None;
     spec.computer = None;
     spec.bridge = None;
     spec.short = true;

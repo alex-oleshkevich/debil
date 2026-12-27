@@ -1,5 +1,6 @@
 //! The right side of a session: files, browser, changes, progress, terminal and side chat.
 
+use crate::android_view::AndroidView;
 use crate::browser_view::BrowserView;
 use crate::changes::Changes;
 use crate::editor::EditorView;
@@ -32,6 +33,7 @@ pub enum Kind {
     Files,
     Browser,
     TerminalApp,
+    Android,
     Changes,
     Pull,
     Progress,
@@ -40,11 +42,12 @@ pub enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 9] = [
+    const ALL: [Kind; 10] = [
         Kind::Overview,
         Kind::Files,
         Kind::Browser,
         Kind::TerminalApp,
+        Kind::Android,
         Kind::Changes,
         Kind::Pull,
         Kind::Progress,
@@ -58,6 +61,7 @@ impl Kind {
             Kind::Files => "Files",
             Kind::Browser => "Browser",
             Kind::TerminalApp => "Terminal app",
+            Kind::Android => "Android",
             Kind::Changes => "Changes",
             Kind::Pull => "Pull request",
             Kind::Progress => "Progress",
@@ -72,6 +76,7 @@ impl Kind {
             Kind::Files => "Browse and edit files in this workspace",
             Kind::Browser => "Browse any site in a tab on your machine",
             Kind::TerminalApp => "Try a terminal program together with the agent",
+            Kind::Android => "Run apps in an emulator you share with the agent",
             Kind::Changes => "See the agent's file edits",
             Kind::Pull => "Checks and comments of the branch",
             Kind::Progress => "Understand the agent's history and actions",
@@ -86,6 +91,7 @@ impl Kind {
             Kind::Files => IconName::Folder,
             Kind::Browser => IconName::Globe,
             Kind::TerminalApp => IconName::AppWindow,
+            Kind::Android => IconName::Smartphone,
             Kind::Changes => IconName::Diff,
             Kind::Pull => IconName::GitPullRequest,
             Kind::Progress => IconName::TextSearch,
@@ -129,6 +135,7 @@ pub struct Pane {
     files: Option<Entity<EditorView>>,
     browser: Option<Entity<BrowserView>>,
     app: Option<Entity<TuiView>>,
+    android: Option<Entity<AndroidView>>,
     changes: Option<Entity<Changes>>,
     pull: Option<Entity<PullView>>,
     progress: Option<Entity<Progress>>,
@@ -162,6 +169,7 @@ impl Pane {
             files: None,
             browser: None,
             app: None,
+            android: None,
             changes: None,
             pull: None,
             progress: None,
@@ -242,6 +250,10 @@ impl Pane {
                 let view = self.app(window, cx);
                 view.update(cx, |view, cx| view.focus(window, cx));
             }
+            Kind::Android => {
+                let view = self.android(window, cx);
+                view.update(cx, |view, cx| view.focus(window, cx));
+            }
             Kind::Changes => {
                 let changes = self.changes.get_or_insert_with(|| {
                     cx.new(|cx| Changes::new(id, model, session, window, cx))
@@ -292,7 +304,7 @@ impl Pane {
         self.app.get_or_insert_with(new).clone()
     }
 
-    /// Adds the tab for a terminal app, as [`Self::offer_browser`] does.
+    /// Adds the tab for a terminal app, as [`Self::offer`] does.
     pub fn offer_app(&mut self, front: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.app(window, cx);
         if !self.tabs.contains(&Kind::TerminalApp) {
@@ -320,14 +332,28 @@ impl Pane {
         self.browser.get_or_insert_with(new).clone()
     }
 
-    /// Adds the browser tab. In front only if the pane was not in use.
-    pub fn offer_browser(&mut self, front: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.browser(window, cx);
-        if !self.tabs.contains(&Kind::Browser) {
-            self.tabs.push(Kind::Browser);
+    fn android(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<AndroidView> {
+        let (id, model, session) = (self.id.clone(), self.model.clone(), self.session.clone());
+        let new = || {
+            let to_chat = Rc::new(move |prompt, window: &mut Window, cx: &mut App| {
+                let _ = session.update(cx, |view, cx| view.insert(prompt, window, cx));
+            });
+            cx.new(|cx| AndroidView::new(id, model, to_chat, window, cx))
+        };
+        self.android.get_or_insert_with(new).clone()
+    }
+
+    /// Adds the tab of the browser or of the emulator. In front only if the pane was not in use.
+    pub fn offer(&mut self, kind: Kind, front: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match kind {
+            Kind::Android => drop(self.android(window, cx)),
+            _ => drop(self.browser(window, cx)),
+        }
+        if !self.tabs.contains(&kind) {
+            self.tabs.push(kind);
         }
         if front || self.active.is_none() {
-            self.active = Some(Kind::Browser);
+            self.active = Some(kind);
         }
         self.save(cx);
         cx.notify();
@@ -371,6 +397,10 @@ impl Pane {
             Kind::TerminalApp => {
                 self.app = None;
                 self.model.read(cx).tui.close(&self.id);
+            }
+            Kind::Android => {
+                self.android = None;
+                self.model.read(cx).android.leave(&self.id);
             }
             Kind::Changes => self.changes = None,
             Kind::Pull => self.pull = None,
@@ -682,6 +712,7 @@ impl Render for Pane {
             Some(Kind::Files) => self.files.clone().map(IntoElement::into_any_element),
             Some(Kind::Browser) => self.browser.clone().map(IntoElement::into_any_element),
             Some(Kind::TerminalApp) => self.app.clone().map(IntoElement::into_any_element),
+            Some(Kind::Android) => self.android.clone().map(IntoElement::into_any_element),
             Some(Kind::Changes) => self.changes.clone().map(IntoElement::into_any_element),
             Some(Kind::Pull) => self.pull.clone().map(IntoElement::into_any_element),
             Some(Kind::Progress) => self.progress.clone().map(IntoElement::into_any_element),

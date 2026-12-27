@@ -239,7 +239,7 @@ const ABOUTS: [About; 9] = [
         words: "the tool",
         start: "Tool(",
         example: "mcp__github__get_me",
-        note: "Tools of MCP servers begin with mcp__ and the name of the server, and a * at the end stands for the rest. Computer is the mouse and the screen.",
+        note: "Tools of MCP servers begin with mcp__ and the name of the server, and a * at the end stands for the rest. Computer is the mouse and the screen, and Android the emulators.",
     },
     About {
         words: "outside the sandbox, commands that begin with",

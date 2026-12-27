@@ -102,6 +102,11 @@ mod tests {
         assert!(answers(port) && listens(port));
         assert_ne!(free(port).unwrap(), port);
         drop(taken);
+        // A program that another test starts at this moment holds a copy until it runs.
+        let start = Instant::now();
+        while answers(port) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!answers(port));
         assert_eq!(free(port).unwrap(), port);
     }

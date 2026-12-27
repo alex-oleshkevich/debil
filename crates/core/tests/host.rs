@@ -184,6 +184,7 @@ fn works_in_a_folder_on_another_computer() {
         browser: None,
         debugger: None,
         terminal_app: None,
+        android: None,
         computer: None,
         logins: Logins::new().0,
         bridge: None,

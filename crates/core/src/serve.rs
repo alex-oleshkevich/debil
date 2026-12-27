@@ -156,6 +156,7 @@ impl Start {
             browser: None,
             debugger: None,
             terminal_app: None,
+            android: None,
             computer: None,
             logins,
             bridge: None,

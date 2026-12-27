@@ -1182,6 +1182,9 @@ impl Loop {
             if self.spec.terminal_app.is_some() {
                 tools.push(tui::definition(self.sandbox.is_some()));
             }
+            if self.spec.android.is_some() {
+                tools.push(crate::android::definition());
+            }
             if self.spec.computer.is_some() {
                 tools.push(crate::computer::definition());
             }
@@ -1746,7 +1749,7 @@ impl Loop {
         self.last = ToolStatus::Done;
         match call.name.as_str() {
             "ask_user" | "write_plan" | "delegate" | "save_memory" | "browser"
-            | "computer" | debug::NAME | tui::NAME | "update_plan"
+            | "computer" | debug::NAME | tui::NAME | crate::android::NAME | "update_plan"
                 if self.chat.parent.is_some() =>
             {
                 return Ok((format!("Error: you may not use {}.", call.name), true));
@@ -1795,6 +1798,9 @@ impl Loop {
                     true => self.start_app(call, args).await,
                     false => self.use_app(call, args).await,
                 };
+            }
+            crate::android::NAME if self.spec.android.is_some() => {
+                return self.emulate(call, args, pictures).await;
             }
             "computer" if self.spec.computer.is_some() => {
                 return self.compute(call, args, pictures).await;
@@ -2228,7 +2234,7 @@ impl Loop {
             return Ok(Err(FORBIDDEN.into()));
         }
         let bypass = self.spec.mode == Mode::Bypass && leaves.is_none();
-        let public = public_call(&call.name, &args).to_owned();
+        let public = public_call(&call.name, args).to_owned();
         let (mut rule, mut told) = (rule, String::new());
         let subject = leaves.as_ref().unwrap_or(&need.subject);
         let skill = self.skills_say(&public, Some(subject));
@@ -2838,6 +2844,60 @@ impl Loop {
         let work = hub.act(&session, wish.number, args);
         match stoppable(&mut self.io, &mut self.waiting, work).await? {
             Ok(text) => {
+                card.status = ToolStatus::Done;
+                card.output = text.clone();
+                self.show(&call.id, Body::Tool(card));
+                Ok((text, false))
+            }
+            Err(error) => Ok((self.failed(call, card, error), false)),
+        }
+    }
+
+    async fn emulate(
+        &mut self,
+        call: &Call,
+        args: &Value,
+        pictures: &mut Vec<(String, String)>,
+    ) -> Result<(String, bool), Stop> {
+        use crate::android;
+        let Some(hub) = self.spec.android.clone() else {
+            return Ok(("Error: there is no emulator.".into(), true));
+        };
+        let (session, folder) = (self.spec.session.clone(), self.spec.cwd.clone());
+        let args = &hub.settle_on(&session, &folder, args.clone());
+        let mut card = android::card(args);
+        self.show(&call.id, Body::Tool(card.clone()));
+        let action = args["action"].as_str().unwrap_or_default();
+        if self.read_only() && !android::only_looks(action) {
+            card.status = ToolStatus::Declined;
+            self.show(&call.id, Body::Tool(card));
+            return Ok(("Not allowed: you can only read right now.".into(), false));
+        }
+        let need = Need {
+            subject: Subject::Tool(android::SUBJECT.into()),
+            free: hub.is_free(&session, &self.spec.folders(), args),
+            risk: Risk::Unsure,
+            title: android::QUESTION.into(),
+            reason: String::new(),
+            kind: RequestKind::Other {
+                subject: android::SUBJECT.into(),
+                detail: android::told(args),
+            },
+        };
+        let asked = self.counter;
+        if let Err(refusal) = self.approve(call, args, need).await? {
+            card.status = ToolStatus::Declined;
+            self.show(&call.id, Body::Tool(card));
+            return Ok((refusal, false));
+        }
+        // A rule, a mode or a hook speaks only for this one call.
+        if self.counter != asked {
+            hub.allow(&session, args);
+        }
+        let work = hub.act(&session, args);
+        match stoppable(&mut self.io, &mut self.waiting, work).await? {
+            Ok((text, picture)) => {
+                pictures.extend(picture.map(|p| (SCREENSHOT.into(), p)));
                 card.status = ToolStatus::Done;
                 card.output = text.clone();
                 self.show(&call.id, Body::Tool(card));
