@@ -1,7 +1,7 @@
 //! A program on a terminal of its own.
 
 use super::{Hub, Proxy, Size};
-use crate::process::{GroupGuard, Launch, signal_group};
+use crate::process::{Launch, signal_group};
 use crate::sandbox::Sandbox;
 use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::sync::FairMutex;
@@ -34,13 +34,34 @@ pub enum Order {
 pub struct Pty {
     child: tokio::process::Child,
     pub master: Arc<AsyncFd<File>>,
+    _guard: SessionGuard,
+}
+
+/// Signals everything on the terminal of `pid`, also what has moved to a group of its own.
+fn signal_session(pid: Option<u32>, signal: i32) {
+    signal_group(pid, signal);
+    let Some(pid) = pid else { return };
+    for other in processes().into_iter().flatten().filter(|p| p.session == Some(pid) && p.group != pid) {
+        unsafe { libc::kill(other.id as i32, signal) };
+    }
+}
+
+struct SessionGuard(Option<u32>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        signal_session(self.0, 9);
+    }
 }
 
 fn open(size: Size) -> std::io::Result<(File, File)> {
     let failed = std::io::Error::last_os_error;
     // Another program that starts at the same moment must not inherit this end.
-    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK;
-    let master = unsafe { libc::posix_openpt(flags) };
+    #[cfg(target_os = "linux")]
+    let at_once = libc::O_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let at_once = 0;
+    let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | at_once) };
     if master < 0 {
         return Err(failed());
     }
@@ -48,7 +69,9 @@ fn open(size: Size) -> std::io::Result<(File, File)> {
     let fd = master.as_raw_fd();
     let mut name = [0; 128];
     let ready = unsafe {
-        libc::grantpt(fd) == 0
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+            && libc::fcntl(fd, libc::F_SETFL, libc::O_RDWR | libc::O_NONBLOCK) == 0
+            && libc::grantpt(fd) == 0
             && libc::unlockpt(fd) == 0
             && libc::ptsname_r(fd, name.as_mut_ptr(), name.len()) == 0
     };
@@ -129,6 +152,7 @@ pub fn spawn(
         .spawn()
         .context("bash could not start")?;
     Ok(Pty {
+        _guard: SessionGuard(child.id()),
         child,
         // The file owns its descriptor and is never replaced in there.
         master: Arc::new(unsafe { AsyncFd::register(master) }.map_err(std::io::Error::from)?),
@@ -141,9 +165,16 @@ impl Pty {
     }
 }
 
-/// The words of every program that may get the keys: those in front, and all that `child` has
-/// started, as one of them may pass the keys on to a terminal of its own.
-pub fn readers(master: &AsyncFd<File>, child: u32) -> Option<Vec<Vec<String>>> {
+/// A program that may get the keys.
+pub struct Reader {
+    pub words: Vec<String>,
+    /// It has another name than it says, or gets the keys only if another program passes them on.
+    pub hidden: bool,
+}
+
+/// Every program that may get the keys: those in front, and all that `child` has started, as one
+/// of them may pass the keys on to a terminal of its own.
+pub fn readers(master: &AsyncFd<File>, child: u32) -> Option<Vec<Reader>> {
     let front = unsafe { libc::tcgetpgrp(master.get_ref().as_raw_fd()) };
     let all = processes()?;
     let mut ours = vec![child];
@@ -153,14 +184,23 @@ pub fn readers(master: &AsyncFd<File>, child: u32) -> Option<Vec<Vec<String>>> {
         from += 1;
     }
     let near = all.into_iter().filter(|p| ours.contains(&p.id) || front > 0 && p.group == front as u32);
-    let words: Vec<_> = near.filter(|p| reads_a_terminal(p.id)).map(|p| p.words).collect();
-    (!words.is_empty()).then_some(words)
+    let mut readers = vec![];
+    for Process { id, words, .. } in near {
+        if let Some(name) = real_name(id) {
+            let words = std::iter::once(name).chain(words.iter().skip(1).cloned()).collect();
+            readers.push(Reader { words, hidden: true });
+        }
+        readers.push(Reader { words, hidden: !reads_a_terminal(id) });
+    }
+    readers.iter().any(|reader| !reader.hidden).then_some(readers)
 }
 
 struct Process {
     id: u32,
     parent: u32,
     group: u32,
+    /// Known only on Linux.
+    session: Option<u32>,
     words: Vec<String>,
 }
 
@@ -170,11 +210,12 @@ fn processes() -> Option<Vec<Process>> {
         let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
         // The name before it may hold anything.
         let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(1);
-        let (parent, group) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+        let mut number = || fields.next()?.parse().ok();
+        let (parent, group, session) = (number()?, number()?, number());
         let line = std::fs::read(format!("/proc/{id}/cmdline")).ok()?;
         let words = line.split(|byte| *byte == 0).filter(|word| !word.is_empty());
         let words = words.map(|word| String::from_utf8_lossy(word).into_owned()).collect();
-        Some(Process { id, parent, group, words })
+        Some(Process { id, parent, group, session, words })
     };
     let ids = std::fs::read_dir("/proc").ok()?.flatten();
     Some(ids.filter_map(|entry| one(entry.file_name().to_str()?.parse().ok()?)).collect())
@@ -187,9 +228,16 @@ fn processes() -> Option<Vec<Process>> {
         let mut words = line.split_whitespace();
         let mut number = || words.next()?.parse().ok();
         let (id, parent, group) = (number()?, number()?, number()?);
-        Some(Process { id, parent, group, words: words.map(String::from).collect() })
+        Some(Process { id, parent, group, session: None, words: words.map(String::from).collect() })
     };
     Some(String::from_utf8_lossy(&told.stdout).lines().filter_map(one).collect())
+}
+
+/// The name of the file that runs, whatever the program calls itself.
+fn real_name(id: u32) -> Option<String> {
+    let file = std::fs::read_link(format!("/proc/{id}/exe")).ok()?;
+    let name = file.file_name()?.to_string_lossy();
+    Some(name.trim_end_matches(" (deleted)").to_owned())
 }
 
 /// Not for a helper that talks through a pipe. `true` if it cannot be seen, as with `sudo`.
@@ -245,7 +293,6 @@ pub(super) async fn drive(
     mut asked: UnboundedReceiver<Event>,
 ) {
     let pid = pty.child.id();
-    let _guard = GroupGuard(pid);
     let master = pty.master.clone();
     let mut parser = Processor::<StdSyncHandler>::new();
     let mut waiting: Vec<u8> = Vec::new();
@@ -274,8 +321,8 @@ pub(super) async fn drive(
                     open = order.is_some();
                     if !stopping {
                         stopping = true;
-                        signal_group(pid, 1);
-                        signal_group(pid, 15);
+                        signal_session(pid, 1);
+                        signal_session(pid, 15);
                         alarm.as_mut().reset(Instant::now() + GRACE);
                     }
                 }
@@ -334,7 +381,7 @@ pub(super) async fn drive(
                 if status.is_some() {
                     break;
                 }
-                signal_group(pid, 9);
+                signal_session(pid, 9);
                 alarm.as_mut().reset(Instant::now() + GRACE);
             }
         }
@@ -346,6 +393,8 @@ pub(super) async fn drive(
     let status = status.flatten();
     let code = status.and_then(|status| status.code());
     let signal = status.and_then(|status| status.signal());
+    // Nothing of it runs any more once it has ended.
+    drop(pty);
     hub.ended(&session, number, code, signal);
 }
 

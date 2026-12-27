@@ -87,6 +87,7 @@ fn main() {
         ("any_agent_can_use_a_terminal_app", any_agent_can_use_a_terminal_app),
         ("openai_terminal_app_asks_like_a_command", openai_terminal_app_asks_like_a_command),
         ("openai_terminal_app_in_the_sandbox", openai_terminal_app_in_the_sandbox),
+        ("openai_terminal_app_in_smart_mode", openai_terminal_app_in_smart_mode),
         (
             "every_agent_works_in_all_folders",
             every_agent_works_in_all_folders,
@@ -1316,6 +1317,36 @@ fn openai_terminal_app_in_the_sandbox() {
     let said: Vec<String> = bodies.try_iter().map(|body| ends(&body).1).collect();
     assert!(said[1].contains("This ran in the sandbox"), "{}", said[1]);
     assert!(said[2].contains("/dev/pts/"), "{}", said[2]);
+}
+
+/// No model decides about keys, nor about a program that stays open in the sandbox.
+fn openai_terminal_app_in_smart_mode() {
+    let app = |args: &str| call(debil_core::tui::NAME, args);
+    for level in [sandbox::Level::Off, sandbox::Level::Offline] {
+        if level != sandbox::Level::Off && sandbox::problem(level).is_some() {
+            continue;
+        }
+        let (mut agent, _bodies) = server(vec![
+            app(r#"{"action":"start","command":"cat"}"#),
+            app(r#"{"action":"keys","keys":["a"]}"#),
+            say("Done"),
+        ]);
+        agent.sandbox = level;
+        let mut run = start(agent, |spec| {
+            spec.mode = Mode::Smart;
+            spec.terminal_app = Some(debil_core::tui::Hub::new());
+        });
+        run.prompt("go");
+        if level != sandbox::Level::Off {
+            let request = run.request();
+            assert_eq!(request.title, "Run this command?");
+            run.allow(&request.id);
+        }
+        let request = run.request();
+        assert_eq!(request.title, "Type into the terminal app?");
+        run.allow(&request.id);
+        assert_eq!(run.end(), TurnEnd::Completed);
+    }
 }
 
 fn every_agent_works_in_all_folders() {

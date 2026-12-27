@@ -44,10 +44,12 @@ const MOST_TOLD: usize = 40_000;
 const OURS: &str = "The user started this program, so its screen may show what is theirs.";
 const TYPING: &str = "A program can run commands for what is typed into it, and your rules for commands do not see them.";
 const UNSURE: &str = "Other keys have changed the line, so your rules for commands cannot be checked before this Enter.";
+const DOUBT: &str = "Nobody can tell which program gets these keys, and it may run them as commands.";
 const RULED: &str = "A rule of yours asks about this command.";
 const TAKEN: &str = "The user has taken over the program. You can read and wait, but not type until they hand it back.";
 const SHELL: &str = "This is a shell or another prompt that runs what is typed. Use your tool for commands, which \
     follows the rules of the user.";
+const ENDED: &str = "The program has ended. Use start.";
 const NOTHING: &str = "No program was started here. Use start.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,8 +129,11 @@ struct Run {
     orders: UnboundedSender<pty::Order>,
     #[cfg(unix)]
     pid: Option<u32>,
+    /// Closed when the program has ended.
     #[cfg(unix)]
-    master: Arc<tokio::io::unix::AsyncFd<std::fs::File>>,
+    master: Option<Arc<tokio::io::unix::AsyncFd<std::fs::File>>>,
+    /// The last question said that nobody can tell who gets the keys.
+    doubt: bool,
     failed: bool,
     drawn: Instant,
     /// It has shown something.
@@ -174,8 +179,21 @@ pub struct Wish {
 
 /// One thing an agent types.
 enum Stroke {
+    /// Without a line break, or nothing but one.
     Text(String),
     Key(Key),
+}
+
+impl Stroke {
+    /// Whether a prompt would run its line now.
+    fn enters(&self) -> bool {
+        match self {
+            Stroke::Text(text) => text == "\n",
+            Stroke::Key(key) => {
+                key.name == "enter" || key.held.control && matches!(key.name.as_str(), "j" | "m" | "o")
+            }
+        }
+    }
 }
 
 fn strokes(args: &Value) -> Result<Vec<Stroke>> {
@@ -183,7 +201,11 @@ fn strokes(args: &Value) -> Result<Vec<Stroke>> {
         let text = args["text"].as_str().context("say which text")?.replace("\r\n", "\n");
         let strange = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
         ensure!(!text.contains(strange), "use keys for control characters");
-        return Ok(vec![Stroke::Text(text)]);
+        let parts = text.split_inclusive('\n').flat_map(|line| match line.strip_suffix('\n') {
+            Some(line) => [line, "\n"],
+            None => [line, ""],
+        });
+        return Ok(parts.filter(|part| !part.is_empty()).map(|part| Stroke::Text(part.into())).collect());
     }
     let named = match &args["keys"] {
         Value::String(one) => vec![one.as_str()],
@@ -264,24 +286,55 @@ fn runs_what_is_typed(words: &[String]) -> bool {
     if !shell && !prompt {
         return false;
     }
+    let modules = ["code", "asyncio", "pdb", "IPython", "ptpython", "bpython", "sqlite3"];
     let mut words = rest.iter();
     while let Some(word) = words.next() {
         match word.as_str() {
-            "-i" | "--interactive" | "-s" | "repl" => return true,
+            "--interactive" | "repl" => return true,
             "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O" | "-X" | "-W" => drop(words.next()),
             "--eval" | "--print" => return false,
+            joined if joined.starts_with("-W") || joined.starts_with("-X") => {}
             short if short.starts_with('-') && !short.starts_with("--") => {
                 let code = if shell { &['c'][..] } else { &['c', 'm', 'e', 'p', 'r'][..] };
-                if short.contains(code) {
-                    return rest.iter().any(|word| word == "-i");
+                let (flags, value) = match short[1..].split_once(code) {
+                    // `bash -ci` has two flags, `python -ci` runs `i`.
+                    Some((flags, value)) if !shell => (flags, Some(value)),
+                    found => (&short[1..], found.map(|_| "")),
+                };
+                if flags.contains(if shell { &['i', 's'][..] } else { &['i'][..] }) {
+                    return true;
+                }
+                if let Some(value) = value {
+                    let module = if value.is_empty() { words.next().map_or("", |word| word) } else { value };
+                    let module = short.contains('m') && modules.contains(&module);
+                    return module || rest.iter().any(|word| word == "-i" || word == "--interactive");
                 }
             }
             long if long.starts_with(['-', '+']) => {}
             // A script. After it nothing is for the shell.
-            _ => return rest.first().is_some_and(|first| first == "-i"),
+            _ => return false,
         }
     }
     true
+}
+
+/// Fails if a prompt would get the keys. `false` if nobody can tell.
+#[cfg(unix)]
+fn no_prompt(readers: Option<Vec<pty::Reader>>) -> Result<bool> {
+    let Some(readers) = readers else { return Ok(false) };
+    let mut prompts = readers.iter().filter(|reader| runs_what_is_typed(&reader.words)).peekable();
+    let none = prompts.peek().is_none();
+    ensure!(prompts.all(|prompt| prompt.hidden), SHELL);
+    Ok(none)
+}
+
+/// Whether an agent may start a program in the place of this one.
+fn gives_way(look: Option<&Look>) -> Result<()> {
+    if let Some(look) = look.filter(|look| look.end.is_none()) {
+        ensure!(!look.taken, TAKEN);
+        ensure!(look.agent, "The user runs “{}” here. Ask them to stop it first.", look.command);
+    }
+    Ok(())
 }
 
 impl Hub {
@@ -335,14 +388,11 @@ impl Hub {
             crate::host::of(start.folder).is_none(),
             "This works only for folders on this computer."
         );
-        if start.agent
-            && let Some(look) = self.look(session).filter(|look| look.end.is_none())
-        {
-            ensure!(!look.taken, TAKEN);
-            ensure!(look.agent, "The user runs “{}” here. Ask them to stop it first.", look.command);
+        let before = self.look(session);
+        if start.agent {
+            gives_way(before.as_ref())?;
         }
-        let before = self.look(session).map(|look| look.light);
-        let light = start.light.or(before).unwrap_or_else(|| self.light.load(Ordering::Relaxed));
+        let light = start.light.or(before.map(|look| look.light)).unwrap_or_else(|| self.light.load(Ordering::Relaxed));
         let pty = pty::spawn(
             start.command,
             start.folder,
@@ -376,15 +426,22 @@ impl Hub {
             screen: screen.clone(),
             orders,
             pid: pty.id(),
-            master: pty.master.clone(),
+            master: Some(pty.master.clone()),
+            doubt: false,
             failed: false,
             drawn: Instant::now(),
             begun: false,
             line: Line::default(),
             _sandbox: start.sandbox.map(|sandbox| sandbox.beside(&[])),
         };
-        // Without its orders the one before ends by itself.
-        self.runs().insert(session.into(), run);
+        {
+            let mut runs = self.runs();
+            if start.agent {
+                gives_way(runs.get(session).map(|run| &run.look))?;
+            }
+            // Without its orders the one before ends by itself.
+            runs.insert(session.into(), run);
+        }
         let who = (session.to_owned(), number);
         tokio::spawn(pty::drive(self.clone(), who, pty, screen, shared, start.size, received, asked));
         self.change();
@@ -408,6 +465,7 @@ impl Hub {
     fn ended(&self, session: &str, number: u64, code: Option<i32>, signal: Option<i32>) {
         if let Some(run) = self.runs().get_mut(session).filter(|run| run.look.number == number) {
             run.failed = code != Some(0);
+            run.master = None;
             run.look.taken = false;
             run.look.end = Some(match (code, signal) {
                 (Some(127), _) => "Ended with code 127: the program was not found".into(),
@@ -431,6 +489,9 @@ impl Hub {
 
     /// What the person types.
     pub fn input(&self, session: &str, bytes: Vec<u8>) {
+        if let Some(run) = self.runs().get_mut(session) {
+            run.line = Line { text: String::new(), unsure: true };
+        }
         #[cfg(unix)]
         self.order(session, pty::Order::Input(bytes));
         #[cfg(not(unix))]
@@ -493,12 +554,10 @@ impl Hub {
         let mut rule = None;
         let mut reason = if types { TYPING } else { OURS };
         if !looks && action != "stop" {
-            ensure!(look.end.is_none(), "The program has ended. Use start.");
+            ensure!(look.end.is_none(), ENDED);
         }
-        if types {
-            if !self.refuse_shell(&spec.session)? {
-                rule = Some(Effect::Ask);
-            }
+        if types && !self.refuse_shell(&spec.session)? {
+            (rule, reason) = (Some(Effect::Ask), DOUBT);
         }
         if matches!(action, "keys" | "type") {
             let lines = typed_lines(&line, &strokes(args)?);
@@ -536,19 +595,37 @@ impl Hub {
         })
     }
 
-    /// Fails if a prompt would get the keys. `false` if nobody can tell.
+    /// Fails if a prompt would get the keys. `false` if nobody can tell, which is remembered.
     fn refuse_shell(&self, session: &str) -> Result<bool> {
         #[cfg(unix)]
         {
             let run = self.runs().get(session).map(|run| (run.master.clone(), run.pid));
-            let Some(all) = run.and_then(|(master, pid)| pty::readers(&master, pid?)) else {
-                return Ok(false);
-            };
-            ensure!(!all.iter().any(|words| runs_what_is_typed(words)), SHELL);
+            let known = no_prompt(run.and_then(|(master, pid)| pty::readers(&*master?, pid?)))?;
+            if let Some(run) = self.runs().get_mut(session) {
+                run.doubt = !known;
+            }
+            Ok(known)
         }
         #[cfg(not(unix))]
-        let _ = session;
-        Ok(true)
+        {
+            let _ = session;
+            Ok(true)
+        }
+    }
+
+    /// Looks again right before the keys: the person or the program may have changed something.
+    async fn may_type(&self, session: &str, number: u64) -> Result<()> {
+        self.still(session, number, false)?;
+        #[cfg(unix)]
+        {
+            let run = self.runs().get(session).map(|run| (run.master.clone(), run.pid, run.doubt));
+            let (master, pid, doubt) = run.context(NOTHING)?;
+            // It reads many files, and all agents share this thread.
+            let readers = tokio::task::spawn_blocking(move || pty::readers(&*master?, pid?)).await?;
+            ensure!(no_prompt(readers)? || doubt, "{DOUBT} Read the screen and try again: the user is asked.");
+            self.still(session, number, false)?;
+        }
+        Ok(())
     }
 
     /// The run an answer was about, if the agent may still use it.
@@ -556,20 +633,27 @@ impl Hub {
         let look = self.look(session).context(NOTHING)?;
         ensure!(look.number == number, "Another program was started meanwhile. Read the screen first.");
         ensure!(looks || !look.taken, TAKEN);
+        ensure!(looks || look.end.is_none(), ENDED);
         Ok(look)
     }
 
     /// Does what [`Hub::wish`] was about and answers with the screen.
     pub async fn act(&self, session: &str, number: u64, args: &Value) -> Result<String> {
         let action = args["action"].as_str().unwrap_or_default();
-        let look = self.still(session, number, only_looks(action))?;
+        let look = match action {
+            "stop" => self.still(session, number, true).and_then(|look| {
+                ensure!(!look.taken, TAKEN);
+                Ok(look)
+            })?,
+            _ => self.still(session, number, only_looks(action))?,
+        };
         if !only_looks(action)
             && let Some(run) = self.runs().get_mut(session)
         {
             run.look.used = true;
         }
         match action {
-            "read" => {}
+            "read" => return self.told(session),
             "wait" => {
                 let text = args["text"].as_str().filter(|text| !text.is_empty());
                 let text = text.context("say which text to wait for")?;
@@ -585,14 +669,17 @@ impl Hub {
                 });
             }
             "keys" | "type" => {
-                for stroke in strokes(args)? {
-                    self.still(session, number, false)?;
-                    self.refuse_shell(session)?;
+                for (index, stroke) in strokes(args)?.into_iter().enumerate() {
+                    // What came before may have opened a prompt, which gets a moment to appear.
+                    if index > 0 && stroke.enters() {
+                        self.settle(session).await;
+                    }
+                    self.may_type(session, number).await?;
                     self.strike(session, stroke);
                     tokio::time::sleep(BETWEEN).await;
                 }
             }
-            "click" => self.click(session, look.size, args).await?,
+            "click" => self.click(session, number, look.size, args).await?,
             "resize" => {
                 let size = size_of(args)?.context("say how many columns and rows")?;
                 self.resize(session, size);
@@ -635,7 +722,7 @@ impl Hub {
         let _ = bytes;
     }
 
-    async fn click(&self, session: &str, size: Size, args: &Value) -> Result<()> {
+    async fn click(&self, session: &str, number: u64, size: Size, args: &Value) -> Result<()> {
         let (column, row) = (args["column"].as_u64(), args["row"].as_u64());
         let (column, row) = column.zip(row).context("say which column and row, counted from 1")?;
         let inside = (1..=size.columns as u64).contains(&column) && (1..=size.rows as u64).contains(&row);
@@ -657,14 +744,13 @@ impl Hub {
         let sgr = mode.contains(TermMode::SGR_MOUSE);
         let (x, y) = (column as usize - 1, row as usize - 1);
         for _ in 0..args["count"].as_u64().unwrap_or(1).clamp(1, 20) {
-            self.refuse_shell(session)?;
+            self.may_type(session, number).await?;
             let mut bytes = keys::mouse_bytes(button, true, x, y, sgr);
             if !turns {
                 bytes.extend(keys::mouse_bytes(button, false, x, y, sgr));
             }
             if let Some(run) = self.runs().get_mut(session) {
                 run.drawn = Instant::now();
-                run.line.unsure = true;
             }
             self.input(session, bytes);
             tokio::time::sleep(BETWEEN).await;
@@ -830,7 +916,8 @@ pub fn definition(sandboxed: bool) -> Value {
     json!({ "type": "function", "function": {
         "name": NAME,
         "description": "Run a program with a text interface (TUI) on a screen the user also sees, to try out what \
-            you build. One program at a time. Every action answers with the screen as text, its rows numbered, \
+            you build. The user can start one there too: when they speak of what they have open or see, `read` shows \
+            it to you. One program at a time. Every action answers with the screen as text, its rows numbered, \
             and with its colours. Try small sizes and both backgrounds. Not for shells and plain commands. The \
             program keeps running between calls: stop it when you are done.",
         "parameters": { "type": "object", "properties": properties, "required": ["action"] }
