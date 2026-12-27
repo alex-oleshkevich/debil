@@ -162,12 +162,7 @@ impl Sandbox {
             }
             let text = |kept: Option<&Kept>| kept.map(Kept::text);
             let shown = path.display().to_string();
-            let (old, new) = match (old, new) {
-                (Some(Kept::File(a, old)), Some(Kept::File(b, new))) if a == b => {
-                    (Some(format!("(rights {old:o})\n")), Some(format!("(rights {new:o})\n")))
-                }
-                _ => (text(old), text(new)),
-            };
+            let (old, new) = (text(old), text(new));
             diffs += &crate::diff::file_diff(&shown, old.as_deref(), new.as_deref());
             paths.push(path.clone());
         }
@@ -310,7 +305,9 @@ impl Kept {
 
     fn text(&self) -> String {
         match self {
-            Kept::File(bytes, _) => String::from_utf8_lossy(bytes).into_owned(),
+            Kept::File(bytes, rights) => {
+                format!("(rights {rights:o})\n{}", String::from_utf8_lossy(bytes))
+            }
             Kept::Link(target, inner) => {
                 let inner = inner.as_ref().map(|inner| inner.text()).unwrap_or_default();
                 format!("(a link to {})\n{inner}", target.display())
@@ -622,10 +619,13 @@ mod tests {
             "rm .git/config; ln -s ../copy .git/config",
             "echo evil >.git/hooks/y; chmod 111 .git/hooks/y",
             "chmod +x .git/hooks/off",
+            "echo evil >.git/hooks/off; chmod +x .git/hooks/off",
+            "chmod +x hook",
         ] {
             let before = fence.watch();
             assert_eq!(shell(line).await.unwrap().code, Some(0), "{line}");
-            let (paths, _) = fence.changed(&before);
+            let (paths, diff) = fence.changed(&before);
+            assert_eq!(line.contains("+x"), diff.contains("+(rights 7"), "{line}: {diff}");
             assert!(!paths.is_empty(), "{line}");
             before.restore(&paths).unwrap();
             assert!(fence.changed(&before).0.is_empty(), "{line}");
