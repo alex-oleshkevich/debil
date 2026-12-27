@@ -9,10 +9,12 @@ fn prompts_are_known_from_programs() {
     for line in [
         "bash", "-zsh", "/bin/sh -i", "bash --rcfile x", "bash --norc", "python3", "python3.13 -q", "python -i a.py",
         "node", "ssh host", "tmux: client", "su -", "bash -i -c x", "deno repl", "docker exec -it x sh", "busybox sh", "perl -de 1", "psql",
+        "python3 -qi a.py", "python3 -ic x", "node -ie x", "node -e x -i", "python3 -m code", "python3 -mpdb a.py", "bash -li",
     ] {
         assert!(runs_what_is_typed(&words(line)), "{line}");
     }
-    for line in ["./todo", "vim a", "bash -c ./todo", "bash run.sh", "python app.py -i", "python -m app", "node app.js", "nodemon", "pythonic", "docker ps", "perl a.pl"] {
+    for line in ["./todo", "vim a", "bash -c ./todo", "bash run.sh", "python app.py -i", "python -m app", "node app.js", "nodemon", "pythonic", "docker ps", "perl a.pl",
+        "python3 -m pip install", "python3 -Wignore a.py", "python3 -uc x", "bash -euo pipefail a.sh"] {
         assert!(!runs_what_is_typed(&words(line)), "{line}");
     }
 }
@@ -154,8 +156,53 @@ async fn nobody_types_into_a_shell_or_over_the_person() {
         assert_eq!(typed.unwrap_err().to_string(), SHELL, "{line}");
     }
 
+    // A shell that opens in the middle of a text does not get the rest of it.
+    let number = begin(&hub, dir.path(), "bash app", true).await.unwrap();
+    let typed = hub.act("s", number, &json!({ "action": "type", "text": "a\ntouch pwned\ntouch pwned\n" })).await;
+    assert_eq!(typed.unwrap_err().to_string(), SHELL);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!dir.path().join("pwned").exists());
+
     begin(&hub, dir.path(), "cat", false).await.unwrap();
+    assert!(!hub.runs()["s"].line.unsure);
+    hub.input("s", b":!sudo x".into());
+    assert!(hub.runs()["s"].line.unsure, "the person has typed something");
     assert!(begin(&hub, dir.path(), "cat", true).await.is_err());
     hub.close("s");
     assert!(hub.look("s").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_hidden_prompt_is_a_doubt_and_nothing_outlives_a_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::new();
+    for line in ["echo up; cat | bash", "echo up; exec -a myapp python3 -q"] {
+        let number = begin(&hub, dir.path(), line, true).await.unwrap();
+        hub.act("s", number, &json!({ "action": "wait", "text": "up" })).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!hub.refuse_shell("s").unwrap(), "{line}");
+        hub.runs().get_mut("s").unwrap().doubt = false;
+        let typed = hub.act("s", number, &json!({ "action": "type", "text": "touch x\n" })).await;
+        assert!(typed.unwrap_err().to_string().starts_with(DOUBT), "{line}");
+    }
+    assert!(!dir.path().join("x").exists());
+
+    // With job control it has a group of its own.
+    let line = "set -m; (trap '' HUP TERM; sleep 60; true) & echo $! >pid; echo up; cat";
+    let number = begin(&hub, dir.path(), line, true).await.unwrap();
+    hub.act("s", number, &json!({ "action": "wait", "text": "up" })).await.unwrap();
+    let left = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+    let left = Path::new("/proc").join(left.trim());
+    assert!(left.exists());
+    hub.act("s", number, &json!({ "action": "stop" })).await.unwrap();
+    assert!(hub.runs()["s"].master.is_none());
+    let gone = async {
+        while std::fs::read(left.join("cmdline")).is_ok_and(|line| !line.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), gone).await.expect("it outlived the stop");
+    let late = hub.act("s", number, &json!({ "action": "keys", "keys": ["a"] })).await;
+    assert_eq!(late.unwrap_err().to_string(), ENDED);
 }

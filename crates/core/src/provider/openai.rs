@@ -2732,6 +2732,7 @@ impl Loop {
         let place = self.place(&command, args["outside_sandbox"] == true);
         if let Some(mut need) = self.need(&card, &access, place) {
             if need.free && place == Place::Inside {
+                need.risk = Risk::High;
                 need.free = false;
                 need.reason = "The sandbox is looked over when a command has ended, and this one stays open.".into();
             }
@@ -2741,7 +2742,12 @@ impl Loop {
                     self.show(&call.id, Body::Tool(card));
                     return Ok((refusal, false));
                 }
-                Ok(changed) => command = changed.unwrap_or(command),
+                Ok(None) => {}
+                Ok(Some(changed)) => {
+                    let mut args = args.clone();
+                    args["command"] = changed.as_str().into();
+                    (card, command) = (tui::card(&args), changed);
+                }
             }
         }
         let hidden = self.hidden().0;
@@ -2771,8 +2777,11 @@ impl Loop {
             Err(error) => return Ok((self.failed(call, card, error), false)),
         };
         if held && failure.as_ref().is_some_and(|shown| sandbox::looks_blocked(shown)) {
-            text += "\n[This ran in the sandbox, which may be why it failed. If so, start it again with \
-                outside_sandbox set to true.]";
+            text += match args["outside_sandbox"] == true {
+                true => "\n[This ran in the sandbox, which may be why it failed. A rule set by the user keeps it there.]",
+                false => "\n[This ran in the sandbox, which may be why it failed. If so, start it again with \
+                    outside_sandbox set to true.]",
+            };
         }
         if args["command"] != command.as_str() {
             text.insert_str(0, &format!("[the user changed the command to: {command}]\n"));
@@ -2812,7 +2821,7 @@ impl Loop {
                 let need = Need {
                     subject,
                     free: wish.free,
-                    risk: Risk::Unsure,
+                    risk: Risk::High,
                     title: wish.title.into(),
                     reason: wish.reason.into(),
                     kind: RequestKind::Other { subject: wish.subject, detail: wish.detail },

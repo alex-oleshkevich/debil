@@ -84,7 +84,9 @@ fn paint_stage(
     let area = size(cell.width * grid.columns as f32, cell.height * grid.rows as f32);
     let around = Bounds::new(origin, area).dilate(px(2.));
     window.paint_quad(outline(around, edge, BorderStyle::Solid));
-    for (line, columns) in marks {
+    // The other screen may be larger.
+    let seen = marks.iter().filter(|(line, _)| *line < grid.rows);
+    for (line, columns) in seen.map(|(line, all)| (line, all.start.min(grid.columns)..all.end.min(grid.columns))) {
         let corner = point(cell.width * columns.start as f32, cell.height * *line as f32);
         let area = size(cell.width * columns.len() as f32, cell.height);
         let place = Bounds::new(origin + corner, area);
@@ -317,6 +319,7 @@ impl Terminal {
             }
         });
         let mut this = Self::with(term, Some(sender), Task::ready(()), (dir, None), model, to_chat, cx);
+        this.grid = Grid { columns: look.size.columns, lines: look.size.rows };
         this.stage = Some(Stage {
             theme: crate::theme::with_light(look.light, cx),
             look,
@@ -330,6 +333,7 @@ impl Terminal {
     pub fn set_look(&mut self, look: tui::Look, cx: &mut Context<Self>) {
         if let Some(stage) = &mut self.stage {
             stage.theme = crate::theme::with_light(look.light, cx);
+            self.grid = Grid { columns: look.size.columns, lines: look.size.rows };
             stage.look = look;
         }
         cx.notify();
@@ -338,7 +342,7 @@ impl Terminal {
     /// Another run of the app, which can be compared with the same screen.
     pub fn go_on(&mut self, look: tui::Look, term: tui::Screen, cx: &mut Context<Self>) {
         self.term = term;
-        (self.reported, self.selecting) = (None, false);
+        (self.reported, self.selecting, self.held_down) = (None, false, false);
         self.set_look(look, cx);
     }
 
@@ -481,7 +485,7 @@ impl Terminal {
                 self.sender = Some(passing(shell.sender));
                 self._events = Self::follow(shell.events, cx);
                 (self.grid, self.exited, self.touched) = (START_GRID, false, false);
-                (self.waiting, self.held, self.reported) = (None, None, None);
+                (self.waiting, self.held, self.reported, self.held_down) = (None, None, None, false);
             }
             Err(error) => {
                 let text = format!("The shell did not start: {error}");
@@ -1421,7 +1425,9 @@ impl Render for Terminal {
             .on_mouse_up(MouseButton::Left, released.clone())
             .on_mouse_up(MouseButton::Middle, released.clone())
             .on_mouse_up(MouseButton::Right, released.clone())
-            .on_mouse_up_out(MouseButton::Left, released)
+            .on_mouse_up_out(MouseButton::Left, released.clone())
+            .on_mouse_up_out(MouseButton::Middle, released.clone())
+            .on_mouse_up_out(MouseButton::Right, released)
             .on_mouse_move(cx.listener(|this, event, _, cx| this.drag(event, cx)))
             .on_scroll(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
             .child(measure.absolute().size_full())
