@@ -146,6 +146,8 @@ pub struct SessionView {
     pub pane: Option<Entity<Pane>>,
     /// Pages the agent has open in the browser.
     pages: usize,
+    /// The run of the terminal app that was shown last.
+    app: u64,
     pub pane_open: bool,
     /// It opened by itself, so it must not cover the conversation.
     pane_offered: bool,
@@ -197,6 +199,7 @@ impl SessionView {
             cx.subscribe_in(&composer, window, Self::composed),
             cx.subscribe_in(&model, window, |this, _, event, window, cx| match event {
                 ModelEvent::Browser => this.show_page(window, cx),
+                ModelEvent::TerminalApp => this.show_app(window, cx),
                 ModelEvent::Transcript(id) if *id == this.id => this.sync(cx),
                 ModelEvent::Files(id) if *id == this.id => {
                     this.composer.update(cx, |c, _| c.forget_files());
@@ -249,6 +252,7 @@ impl SessionView {
             wrong: HashMap::new(),
             pane: None,
             pages: 0,
+            app: 0,
             pane_open: false,
             pane_offered: false,
             pane_full: false,
@@ -534,6 +538,19 @@ impl SessionView {
         let front = !self.pane_open && !self.tight() && self.narrow.is_none();
         self.pane(cx)
             .update(cx, |pane, cx| pane.offer_browser(front, window, cx));
+        self.pane_open |= front;
+        cx.notify();
+    }
+
+    /// The same for a terminal app that the agent started.
+    fn show_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let look = self.model.read(cx).tui.look(&self.id).filter(|look| look.agent);
+        let Some(number) = look.map(|look| look.number) else { return };
+        if number == std::mem::replace(&mut self.app, number) || self.side {
+            return;
+        }
+        let front = !self.pane_open && !self.tight() && self.narrow.is_none();
+        self.pane(cx).update(cx, |pane, cx| pane.offer_app(front, window, cx));
         self.pane_open |= front;
         cx.notify();
     }
