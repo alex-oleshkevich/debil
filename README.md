@@ -58,13 +58,14 @@ What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [doc
 - A terminal that turns a description into a command, files with pictures, Mermaid diagrams, PDF, tables and sound, progress.
 - An IDE view with search, inline edits (Ctrl+I) and Tab completion, also away from the cursor, which is off for files in `.gitignore`
   or `.debilignore`. Language servers add errors, completions, go to definition, rename, format and quick fixes; a missing one is
-  downloaded after you agree. A debugger for Python, Rust, C, C++ and JavaScript. What an agent changed can be accepted or rejected there.
+  downloaded after you agree. A debugger for Python, Rust, C, C++, Go and JavaScript, and a tab for tests with a tree, the output and "Fix".
+  What an agent changed can be accepted or rejected there.
 - Wiki and codemaps written from the project, automations on a schedule, plugins, skills, hooks, MCP servers and subagents in formats of
   its own and of Claude Code. Rules and skills of Cursor, Windsurf, Codex and others are read as well, and so are the MCP servers of Claude Code,
   Cursor, OpenCode and Zed and the hooks of Claude Code; `read_config_from` in `~/.config/debil/config.json` or in `.debil/config.json`
   of a project turns that off. Hooks run for API agents only, as Claude Code and Codex have their own.
 
-More pictures: [new session](docs/screenshots/home.png), [IDE view](docs/screenshots/editor.png), [browser](docs/screenshots/browser.png).
+More pictures: [new session](docs/screenshots/home.png), [IDE view](docs/screenshots/editor.png), [browser](docs/screenshots/browser.png), [dark theme](docs/screenshots/dark.png).
 
 ## Agents
 
@@ -174,6 +175,7 @@ In the editor:
 | Alt+Y, Ctrl+Alt+Z | Accept, reject a part |
 | F5, Shift+F5, F9 | Debug or go on, stop, breakpoint |
 | F10, F11, Shift+F11 | Next line, into the call, out of it |
+| Alt+Shift+T | Run the tests |
 
 In the browser Ctrl+F searches the page, Ctrl+P prints it into a file, and Ctrl with +, − and 0 changes its size. A right click on the back button shows the history.
 

@@ -5,6 +5,7 @@ mod dots;
 mod glue;
 mod panel;
 mod point;
+mod testing;
 mod values;
 
 pub use dots::{Beside, Dots, picture};
@@ -27,6 +28,7 @@ actions!(
         StepOut,
         TogglePoint,
         EditPoint,
-        SwitchPoint
+        SwitchPoint,
+        RunTests
     ]
 );

@@ -15,6 +15,7 @@ pub enum Kind {
     /// Rust, C and C++.
     Native,
     JavaScript,
+    Go,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +33,12 @@ pub enum What {
     },
     Program(String),
     Node(String),
+    /// The debugger makes the program itself, of a file or the folder of a package.
+    Go {
+        target: PathBuf,
+        test: bool,
+        flags: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +54,7 @@ impl Plan {
             What::Python { .. } => Kind::Python,
             What::Cargo { .. } | What::Program(_) => Kind::Native,
             What::Node(_) => Kind::JavaScript,
+            What::Go { .. } => Kind::Go,
         }
     }
 }
@@ -157,8 +165,13 @@ pub fn read(line: &str, folder: &Path) -> Result<Plan> {
             ensure!(name != "bun" && name != "deno", "only programs that run in Node.js can be debugged");
             What::Node(program)
         }
-        "sh" | "bash" | "make" | "go" | "java" | "ruby" | "php" | "dotnet" => {
-            bail!("there is no debugger here for `{name}`. Python, Rust, C, C++ and JavaScript work")
+        "go" => {
+            let (what, args) = read_go(rest, folder)?;
+            rest = args;
+            what
+        }
+        "sh" | "bash" | "make" | "java" | "ruby" | "php" | "dotnet" => {
+            bail!("there is no debugger here for `{name}`. Python, Rust, C, C++, Go and JavaScript work")
         }
         _ => {
             let own = folder.join(&program);
@@ -191,6 +204,45 @@ pub fn read(line: &str, folder: &Path) -> Result<Plan> {
         args: rest,
         env,
     })
+}
+
+fn read_go(words: Vec<String>, folder: &Path) -> Result<(What, Vec<String>)> {
+    const TAKE: &[&str] = &["run", "count", "timeout", "skip", "bench", "cpu", "parallel", "benchtime"];
+    const BUILD: &[&str] = &["tags", "ldflags", "gcflags", "asmflags", "mod", "modfile", "overlay", "p"];
+    let mut words = words.into_iter();
+    let test = match words.next().as_deref() {
+        Some("run") => false,
+        Some("test") => true,
+        _ => bail!("debil can debug `go run` and `go test`"),
+    };
+    let (mut packages, mut flags, mut args) = (Vec::new(), Vec::new(), Vec::new());
+    while let Some(word) = words.next() {
+        let Some(option) = word.strip_prefix('-') else {
+            packages.push(word);
+            // What follows belongs to the program.
+            if !test {
+                args.extend(words.by_ref());
+            }
+            continue;
+        };
+        if test && option == "args" {
+            args.extend(words.by_ref());
+            break;
+        }
+        let option = option.trim_start_matches('-');
+        let name = option.split('=').next().unwrap_or(option);
+        let own = test && (TAKE.contains(&name) || matches!(name, "v" | "short" | "failfast" | "shuffle"));
+        let list = if own { &mut args } else { &mut flags };
+        list.push(if own { format!("-test.{option}") } else { word.clone() });
+        if (TAKE.contains(&name) && own || BUILD.contains(&name)) && !option.contains('=') {
+            list.extend(words.next());
+        }
+    }
+    ensure!(packages.len() < 2 && !packages.iter().any(|name| name.ends_with("...")),
+        "the debugger takes one package at a time, such as ./{}", packages.first().map_or("", |p| p.trim_start_matches("./").trim_end_matches("/...")));
+    let target = folder.join(packages.first().map_or(".", String::as_str));
+    ensure!(target.exists(), "there is no {}", target.display());
+    Ok((What::Go { target, test, flags }, args))
 }
 
 /// The Python of the project if it has one of its own.
@@ -278,28 +330,103 @@ fn of_file(folder: &Path, path: &Path, text: &str, line: u32) -> Vec<Target> {
                 add(format!("Test {test}"), format!("cargo test -p {package} {unit} -- {all} --exact"));
             }
         }
-        "js" | "mjs" | "cjs" | "ts" | "mts" => {
-            let test = [".test.", ".spec."].iter().any(|part| shown.contains(part));
-            if test {
-                let command = match script_text(folder) {
-                    text if text.contains("vitest") => "npx vitest run --no-file-parallelism",
-                    text if text.contains("jest") => "npx jest --runInBand",
-                    _ => "node --test",
-                };
-                add(format!("Tests in {}", file_name(&shown)), format!("{command} {}", quoted(&shown)));
+        "js" | "mjs" | "cjs" | "ts" | "mts" | "jsx" | "tsx" => {
+            if [".test.", ".spec."].iter().any(|part| shown.contains(part)) {
+                add(format!("Tests in {}", file_name(&shown)), format!("{} {}", script_runner(folder), quoted(&shown)));
             } else {
                 add(format!("Run {}", file_name(&shown)), format!("node {}", quoted(&shown)));
             }
         }
+        "go" => {
+            let place = short.parent().unwrap_or(Path::new("")).to_string_lossy().into_owned();
+            let place = if place.is_empty() { ".".into() } else { quoted(&format!("./{place}")) };
+            if shown.ends_with("_test.go") {
+                add(format!("Tests in {place}"), format!("go test {place}"));
+            } else if text.contains("func main()") {
+                add(format!("Run {}", file_name(&shown)), format!("go run {place}"));
+            }
+        }
         _ => {}
     }
+    let marked = marked_tests(ending, text);
+    let next = marked.iter().rfind(|(at, _)| *at <= line);
+    if let Some((_, name)) = next
+        && let Some(command) = one_test(folder, ending, &shown, name)
+    {
+        found.insert(0, Target { name: format!("Test {name}"), command });
+    }
     found
+}
+
+fn script_runner(folder: &Path) -> &'static str {
+    match script_text(folder) {
+        text if text.contains("\"vitest\"") => "npx vitest run --no-file-parallelism",
+        text if text.contains("\"jest\"") => "npx jest --runInBand",
+        text if text.contains("\"@playwright/test\"") => "npx playwright test",
+        _ => "node --test",
+    }
+}
+
+fn one_test(folder: &Path, ending: &str, shown: &str, name: &str) -> Option<String> {
+    let file = quoted(shown);
+    let dir = Path::new(shown).parent()?.to_string_lossy();
+    let exact = quoted(&format!("^{}$", regex::escape(name)));
+    Some(match ending {
+        "go" if shown.ends_with("_test.go") => {
+            let place = if dir.is_empty() { ".".into() } else { quoted(&format!("./{dir}")) };
+            format!("go test -run {exact} {place}")
+        }
+        "js" | "mjs" | "cjs" | "ts" | "mts" | "jsx" | "tsx" => {
+            if ![".test.", ".spec."].iter().any(|part| shown.contains(part)) {
+                return None;
+            }
+            let runner = script_runner(folder);
+            let name = quoted(&regex::escape(name));
+            match runner {
+                "node --test" => format!("node --test --test-name-pattern={exact} {file}"),
+                "npx playwright test" => format!("{runner} -g {name} {file}"),
+                _ => format!("{runner} -t {name} {file}"),
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The tests that a pattern finds, each with its line. For the commands, Python and Rust are
+/// read with more care.
+pub fn marked_tests(ending: &str, text: &str) -> Vec<(u32, String)> {
+    let name = match ending {
+        "go" => r"(?m)^func ((?:Test|Example|Fuzz)\w*)\(",
+        "py" => r"(?m)^[ \t]*(?:async )?def (test\w*)\(",
+        "rs" => {
+            r"(?m)^[ \t]*#\[(?:\w+::)*test\b[^\n]*\n(?:[ \t]*(?:#\[|//)[^\n]*\n)*[ \t]*(?:pub )?(?:async )?fn (\w+)"
+        }
+        "js" | "mjs" | "cjs" | "ts" | "mts" | "jsx" | "tsx" => {
+            r#"(?m)^[ \t]*(?:it|test)(?:\.(?:only|skip|concurrent))?\(\s*(?:"([^"]+)"|'([^']+)'|`([^`$]+)`)"#
+        }
+        _ => return vec![],
+    };
+    let name = regex::Regex::new(name).expect("a fixed pattern");
+    let (mut line, mut done) = (1, 0);
+    let named = |found: regex::Captures| {
+        let name = found.iter().skip(1).flatten().next()?;
+        line += text[done..name.start()].matches('\n').count() as u32;
+        done = name.start();
+        Some((line, name.as_str().to_owned()))
+    };
+    name.captures_iter(text).filter_map(named).collect()
 }
 
 /// The command for the test at each of the lines, if there is one.
 pub fn tests(folder: &Path, path: &Path, lines: &[u32]) -> Vec<Option<String>> {
     let text = text_of(path);
+    let ending = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let marked = marked_tests(ending, &text);
     let test = |&line: &u32| {
+        // For these the function has to be a test itself, and not come after one.
+        if !matches!(ending, "py" | "rs") && !marked.iter().any(|(at, _)| *at == line) {
+            return None;
+        }
         let first = of_file(folder, path, &text, line).into_iter().next()?;
         first.name.starts_with("Test ").then_some(first.command)
     };
@@ -324,6 +451,20 @@ pub fn targets(folder: &Path, file: Option<(&Path, u32)>) -> Vec<Target> {
         for (package, kind, name) in rust_programs(folder) {
             let option = format!("-p {package} --{kind} {name}");
             add(format!("Run {name}"), format!("cargo run {option}"));
+        }
+    }
+    if folder.join("go.mod").is_file() {
+        let own = std::fs::read_dir(folder.join("cmd")).into_iter().flatten().flatten();
+        let mut own: Vec<_> = own
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| format!("./cmd/{}", entry.file_name().to_string_lossy()))
+            .collect();
+        own.sort();
+        if folder.join("main.go").is_file() {
+            own.insert(0, ".".into());
+        }
+        for place in own.into_iter().take(20) {
+            add(format!("Run {place}"), format!("go run {}", quoted(&place)));
         }
     }
     let scripts: Value = serde_json::from_str(&script_text(folder)).unwrap_or_default();
@@ -548,6 +689,13 @@ pub fn launch(plan: &Plan, program: &str, cwd: &Path, own_lldb: bool) -> Value {
             "console": "internalConsole", "outputCapture": "std",
             "skipFiles": ["<node_internals>/**", "**/node_modules/**"],
         }),
+        What::Go { target, test, flags } => json!({
+            "type": "go", "request": "launch", "name": "debil",
+            "mode": if *test { "test" } else { "debug" }, "program": target, "args": args,
+            "buildFlags": flags, "env": env, "outputMode": "remote",
+            // As `go test` does it.
+            "cwd": if *test { target.as_path() } else { cwd },
+        }),
         // CodeLLDB prints what the program prints only if it has no terminal of its own.
         _ if own_lldb => json!({
             "type": "lldb", "request": "launch", "name": "debil",
@@ -636,6 +784,47 @@ mod tests {
         assert_eq!(at(6).as_deref(), Some("TestA::test_one"));
         assert_eq!(at(9), None);
         assert_eq!(at(12).as_deref(), Some("test_two"));
+    }
+
+    #[test]
+    fn go_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tax")).unwrap();
+        let read = |line: &str| read(line, dir.path());
+        let plan = read("go test -run '^TestA$' -tags x -v ./tax").unwrap();
+        let target = dir.path().join("./tax");
+        assert_eq!(plan.what, What::Go { target, test: true, flags: words("-tags x") });
+        assert_eq!(plan.args, ["-test.run", "^TestA$", "-test.v"]);
+        let plan = read("go run . -v two").unwrap();
+        assert_eq!((plan.kind(), plan.args), (Kind::Go, words("-v two")));
+        assert!(read("go test ./...").is_err());
+        assert!(read("go build").is_err());
+    }
+
+    #[test]
+    fn tests_of_other_languages_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |name: &str, text: &str, line: u32| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            tests(dir.path(), &path, &[line]).remove(0)
+        };
+        let go = "package tax\n\nfunc TestA(t *testing.T) {\n}\n\nfunc help() {}\n";
+        assert_eq!(of("tax/a_test.go", go, 3).as_deref(), Some("go test -run '^TestA$' ./tax"));
+        assert_eq!(of("tax/a_test.go", go, 6), None, "a function that is no test");
+        let py = "class A:\n    def test_a(self):\n        pass\nasync def test_b(): pass\ndef x(): pass\n";
+        assert_eq!(marked_tests("py", py), [(2, "test_a".into()), (4, "test_b".into())]);
+        let rs = "#[tokio::test]\n#[ignore]\nasync fn a() {}\nfn b() {}\n    #[test]\n    fn c() {}\n";
+        assert_eq!(marked_tests("rs", rs), [(3, "a".into()), (6, "c".into())]);
+        let js = "describe('p', () => {\n  it('adds a+b', () => {})\n})\n";
+        let words = |command: Option<String>| shlex::split(&command.unwrap()).unwrap();
+        let node = ["node", "--test", r"--test-name-pattern=^adds a\+b$", "p.test.js"];
+        assert_eq!(words(of("p.test.js", js, 2)), node);
+        assert_eq!(of("p.js", js, 2), None);
+        std::fs::write(dir.path().join("package.json"), r#"{"devDependencies": {"vitest": "4"}}"#).unwrap();
+        let vitest = words(of("p.test.js", js, 2));
+        assert_eq!(vitest, ["npx", "vitest", "run", "--no-file-parallelism", "-t", r"adds a\+b", "p.test.js"]);
     }
 
     #[test]

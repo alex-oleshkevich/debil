@@ -1,5 +1,22 @@
 # Live test
 
+## Tests, Go and the list of pull requests, 27 December 2026
+
+The real window under Xvfb with a software renderer, debug builds, injected mouse and keyboard. **The agent was a scripted model and `gh` a
+stand-in**: neither a real model nor GitHub was used.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Tab "Tests" | `go test`, pytest, unittest and `node --test`: tree, output, filter, only the failed ones, again, to the line | foreign command, missing file, syntax error, a test that hangs and is stopped |
+| Run and Debug above a test | pytest without a language server, Go; the result beside it | |
+| Debugger for Go | by hand and by the agent: breakpoints, steps, variables | |
+| Debugger as a tool | Python, JavaScript, C, Go, Rust, pytest | crash, endless loop, wrong commands, a person who refuses |
+| Open pull requests | list, switch to the branch, diff, comment on a line, "Request changes" | not signed in, empty list, an answer that is no JSON, files that are not saved |
+
+**Not tried:** Vitest, Jest and Playwright in the window, GitHub with the real `gh`.
+
+The button "+" beside a line of the diff covers about 5 pixels of the code. It is drawn by the kit, which has no setting for it.
+
 ## Second plan, 26 December 2026
 
 The six stages of [PLAN-2.md](PLAN-2.md): the normal way and the ways each can fail, in the real window with screenshots. X11 (Xvfb with a software

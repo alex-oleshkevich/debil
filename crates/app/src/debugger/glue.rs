@@ -65,6 +65,11 @@ impl EditorView {
             Wish::Show(path, line) => self.open_file(path, Some(line), window, cx),
             Wish::Look => self.show_debugger(true, cx),
             Wish::Close => self.show_debugger(false, cx),
+            Wish::Test(command) => self.run_tests(command, false, window, cx),
+            Wish::Debug(command) => {
+                self.debug.update(cx, |panel, cx| panel.set_command(command, window, cx));
+                self.start_debug(window, cx);
+            }
         }
     }
 
@@ -82,9 +87,49 @@ impl EditorView {
         cx.notify();
     }
 
+    pub(crate) fn show_tests(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.debug.update(cx, |panel, cx| panel.show_tests(true, cx));
+        }
+        self.show_debugger(on, cx);
+    }
+
     /// Saves the files and runs what the panel names.
     pub(crate) fn start_debug(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_debugger(true, cx);
+        self.debug.update(cx, |panel, cx| panel.show_tests(false, cx));
+        self.once_saved(window, cx, |this, window, cx| {
+            let near = this.near(cx);
+            this.debug.update(cx, |panel, cx| panel.start(near, window, cx))
+        });
+    }
+
+    pub(crate) fn run_tests(
+        &mut self,
+        command: String,
+        shown: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_debugger(true, cx);
+        self.debug.update(cx, |panel, cx| panel.show_tests(true, cx));
+        self.once_saved(window, cx, move |this, window, cx| {
+            let tests = this.debug.read(cx).tests().clone();
+            tests.update(cx, |tests, cx| {
+                if shown {
+                    tests.set_command(command.clone(), window, cx);
+                }
+                tests.run(command, cx)
+            })
+        });
+    }
+
+    fn once_saved(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         self.save_all(window, cx);
         self._debug = cx.spawn_in(window, async move |this, cx| {
             while this.update(cx, |this, _| this.saving()).unwrap_or(false) {
@@ -95,13 +140,11 @@ impl EditorView {
                     let text = "Nothing was started, because not all files are saved.";
                     return this.say(Level::Warning, text, cx);
                 }
-                let (Some(root), near) = (this.root.clone(), this.near(cx)) else {
+                let Some(root) = this.root.clone() else {
                     return;
                 };
-                this.debug.update(cx, |panel, cx| {
-                    panel.set_folder(root, window, cx);
-                    panel.start(near, window, cx)
-                })
+                this.debug.update(cx, |panel, cx| panel.set_folder(root, window, cx));
+                then(this, window, cx);
             });
         });
         cx.notify();

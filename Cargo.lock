@@ -2038,6 +2038,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "rmcp",
+ "roxmltree",
  "rustls-native-certs",
  "serde",
  "serde-saphyr",

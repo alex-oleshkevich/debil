@@ -243,6 +243,7 @@ fn own_keys() -> Vec<KeyBinding> {
         KeyBinding::new("alt-shift-f12", FindUses, None),
         KeyBinding::new("shift-f12", FindUses, None),
         KeyBinding::new("f2", RenameSymbol, None),
+        KeyBinding::new("alt-shift-t", debugger::RunTests, Some("Files")),
         KeyBinding::new("f4", debugger::StartDebug, Some("Files")),
         KeyBinding::new("f5", debugger::StartDebug, Some("Files")),
         KeyBinding::new("shift-f5", debugger::StopDebug, Some("Files")),

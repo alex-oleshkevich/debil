@@ -1,5 +1,6 @@
 //! What to run, where the program stands, what its variables hold, and what it prints.
 
+use super::testing::TestPanel;
 use super::point::{about, edit_point};
 use super::values::{self, Found, Row};
 use super::{PauseDebug, RestartDebug, StartDebug, StepInto, StepOut, StepOver, StopDebug};
@@ -46,10 +47,14 @@ pub enum Wish {
     Stand(PathBuf, u32),
     Look,
     Close,
+    /// Runs the tests of this command, once the files are saved.
+    Test(String),
+    Debug(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Tests,
     Frames,
     Console,
 }
@@ -75,6 +80,7 @@ pub struct DebugPanel {
     /// The values of the stop before, to tell what is new.
     before: HashMap<String, String>,
     tab: Tab,
+    tests: Entity<TestPanel>,
     points_open: bool,
     /// Worked out once, and gone at the next stop.
     asked: Option<String>,
@@ -100,6 +106,11 @@ impl DebugPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let hub = model.read(cx).debugger.clone();
+        let ask: Ask = Rc::new(ask);
+        let tests = {
+            let (model, ask, to_chat) = (model.clone(), ask.clone(), to_chat.clone());
+            cx.new(|cx| TestPanel::new(model, ask, to_chat, window, cx))
+        };
         let mut line = |hint: &'static str| {
             cx.new(|cx| InputState::new(window, cx).placeholder(hint))
         };
@@ -107,6 +118,7 @@ impl DebugPanel {
         let watch = line("Evaluate an expression, or add a watch");
         let typed = line("Work out an expression");
         let subscriptions = vec![
+            cx.observe(&tests, |_, _, cx| cx.notify()),
             cx.subscribe_in(&command, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     (this.ask.clone())(Wish::Start, window, cx);
@@ -150,7 +162,7 @@ impl DebugPanel {
             hub,
             folder: None,
             looking: false,
-            ask: Rc::new(ask),
+            ask,
             command,
             targets: vec![],
             near: None,
@@ -160,6 +172,7 @@ impl DebugPanel {
             open: HashMap::new(),
             before: HashMap::new(),
             tab: Tab::Frames,
+            tests,
             points_open: true,
             asked: None,
             watch,
@@ -175,6 +188,19 @@ impl DebugPanel {
         }
     }
 
+    pub fn tests(&self) -> &Entity<TestPanel> {
+        &self.tests
+    }
+
+    pub fn shows_tests(&self) -> bool {
+        self.tab == Tab::Tests
+    }
+
+    pub fn show_tests(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.tab = if on { Tab::Tests } else { Tab::Frames };
+        cx.notify();
+    }
+
     pub fn look(&self) -> &Look {
         &self.look
     }
@@ -186,6 +212,7 @@ impl DebugPanel {
         let command = self.hub.command(&folder).unwrap_or_default();
         self.command
             .update(cx, |input, cx| input.set_value(command, window, cx));
+        self.tests.update(cx, |tests, cx| tests.set_folder(folder.clone(), window, cx));
         self.folder = Some(folder);
         (self.targets, self.near) = (vec![], None);
         (self.look, self.found) = (Look::default(), Found::default());
@@ -226,6 +253,7 @@ impl DebugPanel {
                     log::warn!("what can be run was not found: {error:#}");
                     vec![]
                 });
+                this.tests.update(cx, |tests, _| tests.set_targets(&this.targets));
                 cx.notify();
             });
         });
@@ -856,11 +884,14 @@ impl DebugPanel {
             0 | 1 => self.heading("Frames", cx).into_any_element(),
             _ => {
                 let (threads, on, view) = (look.threads.clone(), look.thread, cx.weak_entity());
+                let short: String = name.chars().take(28).collect();
+                let more = if short.len() < name.len() { "…" } else { "" };
                 self.heading("", cx)
+                    .overflow_hidden()
                     .child(
                         quiet("debug-thread", cx)
                             .xsmall()
-                            .label(name)
+                            .label(format!("{short}{more}"))
                             .dropdown_caret(true)
                             .tooltip("Thread")
                             .dropdown_menu(move |mut menu, _, _| {
@@ -1328,6 +1359,7 @@ impl DebugPanel {
     fn bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let place = self.folder.as_deref().and_then(host::of);
+        let on_tests = self.tab == Tab::Tests;
         let tab = |id: &'static str, tab: Tab, label: &'static str, cx: &mut Context<Self>| {
             let on = self.tab == tab;
             quiet(id, cx)
@@ -1352,21 +1384,31 @@ impl DebugPanel {
                     .flex_none()
                     .gap(px(2.))
                     .child(tab("debug-frames-tab", Tab::Frames, "Debugger", cx))
-                    .child(tab("debug-console-tab", Tab::Console, "Console", cx)),
+                    .child(tab("debug-console-tab", Tab::Console, "Console", cx))
+                    .child(tab("tests-tab", Tab::Tests, "Tests", cx)),
             )
-            .child(self.controls(cx))
+            .child(match on_tests {
+                true => self.tests.update(cx, |tests, cx| tests.controls(cx)),
+                false => self.controls(cx).into_any_element(),
+            })
             .child(
                 h_flex()
                     .flex_1()
                     .min_w(px(80.))
                     .overflow_hidden()
                     .justify_end()
-                    .children(self.state(cx))
+                    .children(match on_tests {
+                        true => self.tests.read(cx).state(cx),
+                        false => self.state(cx),
+                    })
                     .children(place.map(|there| {
                         div().pl_2().text_color(p.faint).child(format!("on {}", there.name()))
                     })),
             )
-            .child(self.what(cx))
+            .child(match on_tests {
+                true => self.tests.update(cx, |tests, cx| tests.what(cx)),
+                false => self.what(cx),
+            })
             .when(self.tab == Tab::Console, |this| {
                 this.child(
                     quiet("clear-console", cx)
@@ -1403,6 +1445,7 @@ impl Render for DebugPanel {
                 .child(child)
         };
         let body = match self.tab {
+            Tab::Tests => self.tests.clone().into_any_element(),
             Tab::Console => self.printed(cx),
             Tab::Frames => h_resizable("debug-columns")
                 .child(
@@ -1430,7 +1473,7 @@ impl Render for DebugPanel {
             .size_full()
             .bg(p.page)
             .child(self.bar(cx))
-            .children(self.status(cx))
+            .children(self.status(cx).filter(|_| self.tab != Tab::Tests))
             .child(div().flex_1().min_h_0().child(body))
     }
 }

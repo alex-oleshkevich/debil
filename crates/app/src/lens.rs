@@ -5,7 +5,9 @@ use crate::symbols::around;
 use crate::theme::{palette, scaled};
 use debil_core::event::Level;
 use gpui_kit::component::input::RopeExt as _;
-use gpui_kit::component::{ActiveTheme as _, h_flex};
+use debil_core::testing::Outcome;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::Position;
@@ -24,6 +26,9 @@ pub(crate) struct Lens {
     pub at: Position,
     /// What to run to debug it, for a test.
     pub test: Option<String>,
+    pub can_debug: bool,
+    /// Only a test, which the language server does not know as a function.
+    pub bare: bool,
 }
 
 /// The functions and types of a file, without those inside of functions.
@@ -43,6 +48,8 @@ fn lenses(symbols: &Value) -> Vec<Lens> {
                 row: first.line as usize,
                 at,
                 test: None,
+                can_debug: false,
+                bare: false,
             });
         }
         if !matches!(kind, 6 | 9 | 12) {
@@ -72,9 +79,27 @@ impl EditorView {
         self.open[index]._lenses = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let asked = this.update(cx, |this, cx| this.ask_symbols(&path, cx));
-            let Ok(Some(answer)) = asked else { return };
-            let Ok(symbols) = answer.await else { return };
+            // Tests of some languages are found without a server.
+            let symbols = match asked {
+                Ok(Some(answer)) => answer.await.ok(),
+                Ok(None) => Some(Value::Null),
+                Err(_) => None,
+            };
+            let Some(symbols) = symbols else { return };
             let mut found = lenses(&symbols);
+            let ending = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_owned();
+            let text = this.read_with(cx, |this, _| {
+                this.open.iter().find(|f| f.path == path).map(|f| f.seen.clone())
+            });
+            let text = text.ok().flatten().unwrap_or_default();
+            for (line, _) in debil_core::debug::plan::marked_tests(&ending, &text) {
+                if !found.iter().any(|lens| lens.at.line + 1 == line) {
+                    let row = line as usize - 1;
+                    let at = Position::new(line - 1, 0);
+                    found.push(Lens { row, at, test: None, can_debug: false, bare: true });
+                }
+            }
+            found.sort_by_key(|lens| lens.row);
             if found.len() > MOST {
                 found.clear();
             }
@@ -83,13 +108,17 @@ impl EditorView {
                 let places: Vec<u32> = places.collect();
                 async move {
                     let root = root.filter(|root| path.starts_with(root));
-                    let found = root.map(|root| debil_core::debug::tests(&root, &path, &places));
-                    found.and_then(Result::ok).unwrap_or_default()
+                    let Some(root) = root else { return vec![] };
+                    let found = debil_core::debug::tests(&root, &path, &places).unwrap_or_default();
+                    let can = |line: &String| debil_core::debug::plan::read(line, &root).is_ok();
+                    let found = found.into_iter().map(|test| (test.as_ref().is_some_and(can), test));
+                    found.collect()
                 }
             });
             for (lens, test) in found.iter_mut().zip(tests.await) {
-                lens.test = test;
+                (lens.can_debug, lens.test) = test;
             }
+            found.retain(|lens| !lens.bare || lens.test.is_some());
             let _ = this.update(cx, |this, cx| {
                 let index = this.open.iter().position(|f| f.path == path);
                 if let Some(index) = index.filter(|at| this.open[*at].lenses != found) {
@@ -138,7 +167,7 @@ impl EditorView {
 }
 
 /// The buttons, where the editor has the functions.
-pub(crate) fn buttons(file: &OpenFile, view: WeakEntity<EditorView>) -> impl IntoElement + use<> {
+pub(crate) fn buttons(file: &OpenFile, ends: Vec<Option<Outcome>>, view: WeakEntity<EditorView>) -> impl IntoElement + use<> {
     let (editor, lenses) = (file.editor.clone(), file.lenses.clone());
     let prepaint = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
         let state = editor.read(cx);
@@ -164,7 +193,7 @@ pub(crate) fn buttons(file: &OpenFile, view: WeakEntity<EditorView>) -> impl Int
         }
         let mut shown = Vec::new();
         for (index, at) in places {
-            let mut row = one(index, &lenses[index], height, &view, cx);
+            let mut row = one(index, &lenses[index], ends.get(index).copied().flatten(), height, &view, cx);
             row.layout_as_root(AvailableSpace::min_size(), window, cx);
             row.prepaint_at(at, window, cx);
             shown.push(row);
@@ -187,6 +216,7 @@ pub(crate) fn buttons(file: &OpenFile, view: WeakEntity<EditorView>) -> impl Int
 fn one(
     index: usize,
     lens: &Lens,
+    end: Option<Outcome>,
     height: Pixels,
     view: &WeakEntity<EditorView>,
     cx: &App,
@@ -215,7 +245,22 @@ fn one(
         .font_family(cx.theme().font_family.clone())
         .text_size(scaled(11.5))
         .text_color(p.faint)
+        .children(end.map(|end| {
+            let (icon, color) = match end {
+                Outcome::Failed => (IconName::CircleX, p.red),
+                Outcome::Passed => (IconName::CircleCheck, p.green),
+                Outcome::Skipped => (IconName::CircleMinus, p.faint),
+            };
+            Icon::new(icon).xsmall().text_color(color)
+        }))
         .when_some(lens.test.clone(), |this, command| {
+            let view = view.clone();
+            this.child(button("lens-run", "Run").on_click(move |_, window, cx| {
+                let command = command.clone();
+                let _ = view.update(cx, |this, cx| this.run_tests(command, true, window, cx));
+            }))
+        })
+        .when_some(lens.test.clone().filter(|_| lens.can_debug), |this, command| {
             let view = view.clone();
             this.child(button("lens-debug", "Debug").on_click(move |_, window, cx| {
                 let command = command.clone();
@@ -226,9 +271,11 @@ fn one(
                 });
             }))
         })
-        .child(act("lens-explain", "Explain", "explain"))
-        .child(act("lens-refactor", "Refactor", "refactor"))
-        .child(act("lens-comment", "Describe", "comment"))
+        .when(!lens.bare, |this| {
+            this.child(act("lens-explain", "Explain", "explain"))
+                .child(act("lens-refactor", "Refactor", "refactor"))
+                .child(act("lens-comment", "Describe", "comment"))
+        })
         .into_any_element()
 }
 
