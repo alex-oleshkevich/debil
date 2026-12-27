@@ -335,6 +335,7 @@ impl Watch {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        let is_hook = path.parent().is_some_and(|dir| dir.ends_with("hooks"));
         #[cfg(unix)]
         if let Kept::Link(target, inner) = old {
             std::os::unix::fs::symlink(target, path)?;
@@ -343,20 +344,34 @@ impl Watch {
             }
             let real = path.canonicalize().ok();
             let real = real.filter(|real| self.within.iter().any(|root| real.starts_with(root)));
-            let (Some(real), Some(Kept::File(bytes))) = (real, inner.as_deref()) else {
-                std::fs::remove_file(path)?;
-                bail!("{} leads to something else now", path.display());
+            let written = match (real, inner.as_deref()) {
+                (Some(real), Some(Kept::File(bytes))) => replace(&real, bytes, is_hook),
+                _ => Err(anyhow::anyhow!("it leads to something else now")),
             };
-            return Ok(std::fs::write(real, bytes)?);
+            return written.or_else(|error| {
+                std::fs::remove_file(path)?;
+                bail!("{} was removed: {error:#}", path.display())
+            });
         }
-        std::fs::write(path, old.bytes())?;
-        #[cfg(unix)]
-        if path.parent().is_some_and(|dir| dir.ends_with("hooks")) {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
-        }
-        Ok(())
+        replace(path, old.bytes(), is_hook)
     }
+}
+
+/// Puts a new file in the place of what is there, which is never opened: it may be a pipe, or
+/// another name of a file elsewhere.
+fn replace(path: &Path, bytes: &[u8], runs: bool) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(path))?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if runs { 0o755 } else { 0o644 };
+        file.as_file().set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = runs;
+    file.persist(path)?;
+    Ok(())
 }
 
 /// The git folder of a checkout itself. A worktree names it in a file.
@@ -573,6 +588,18 @@ mod tests {
             assert!(fence.changed(&before).0.is_empty(), "{line}");
         }
         assert_eq!(std::fs::read(plain.path().join("hook")).unwrap(), b"old\n");
+        // Each time the hook is there again, or is gone.
+        for line in ["rm hook; mkfifo hook", "rm hook; echo evil >hook; chmod 111 hook", "rm hook; ln copy hook"] {
+            let before = fence.watch();
+            shell(line).await.unwrap();
+            before.restore(&fence.changed(&before).0).unwrap();
+            assert_eq!(std::fs::read(plain.path().join(".git/hooks/x")).unwrap(), b"old\n", "{line}");
+        }
+        assert_ne!(std::fs::read(plain.path().join("copy")).unwrap(), b"old\n", "another name of the file");
+        let before = fence.watch();
+        shell("rm hook; mkdir hook").await.unwrap();
+        assert!(before.restore(&fence.changed(&before).0).is_err());
+        assert!(plain.path().join(".git/hooks/x").symlink_metadata().is_err());
         shell("ln -s ../../gone .git/hooks/z").await.unwrap();
         for line in ["echo evil >gone; chmod 111 gone", "rm -f gone; mkdir gone", "rmdir gone; mkfifo gone"] {
             let before = fence.watch();
