@@ -46,7 +46,7 @@ It uses [VideoToolbox, Media Foundation, or the system's FFmpeg/GStreamer](https
 **Can others use the gRPC service? Yes, with care.**
 
 - *Switching on:* `-grpc <port>`; it is [off by default and "experimental", for the same machine only](https://developer.android.com/studio/releases/emulator). Expo turns it on in a running emulator with [`adb emu grpc <port>`](https://unpkg.com/expo-device-hub@0.26.1/vendor/serve-emu/dist/emulator-grpc.js).
-- *Token:* with `-grpc-use-token` each call needs `authorization: Bearer <token>`. The token is `grpc.token` in `$XDG_RUNTIME_DIR/avd/running/pid_<pid>_info.ini` (`emulator -help-grpc-use-token`, SDK 37.3.10).
+- *Token:* with `-grpc-use-token` each call needs `authorization: Bearer <token>`. The token is `grpc.token` in `$XDG_RUNTIME_DIR/avd/running/pid_<pid>.ini`. The help text calls the file `pid_<pid>_info.ini`, which is wrong (both seen in SDK 37.3.10).
 - *JWT:* with `-grpc-use-jwt` we put our public key into the folder named by `grpc.jwks`. [`emulator_access.json`](https://android.googlesource.com/platform/prebuilts/android-emulator/+/refs/heads/main/linux-x86_64/lib/emulator_access.json) says what each issuer may call. Do not pretend to be `android-studio`; the plain token is enough.
 - *Without either flag* the port has no protection: the help text says JWT must be turned on explicitly.
 - *Licence:* the [proto](https://android.googlesource.com/platform/external/qemu/+/refs/heads/emu-master-dev/android/android-grpc/services/emulator-controller/proto/emulator_controller.proto) is Apache-2.0, so we may copy it.

@@ -155,6 +155,7 @@ impl Start {
             tuning: self.tuning,
             browser: None,
             debugger: None,
+            android: None,
             computer: None,
             logins,
             bridge: None,

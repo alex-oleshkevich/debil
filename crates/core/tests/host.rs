@@ -183,6 +183,7 @@ fn works_in_a_folder_on_another_computer() {
         memory_file: root.join("memory.md"),
         browser: None,
         debugger: None,
+        android: None,
         computer: None,
         logins: Logins::new().0,
         bridge: None,

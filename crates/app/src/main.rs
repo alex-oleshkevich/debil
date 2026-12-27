@@ -1,6 +1,7 @@
 //! debil: a desktop command center for coding agents.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod android_view;
 mod arena;
 mod automations;
 mod browser_view;
