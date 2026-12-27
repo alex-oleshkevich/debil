@@ -58,6 +58,21 @@ pub enum State {
     Closed,
 }
 
+/// One of the list of a project.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Brief {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub head: String,
+    pub url: String,
+    pub draft: bool,
+    /// In words, empty if nobody has to look.
+    pub review: String,
+    /// The day it was last touched.
+    pub day: String,
+}
+
 /// What the list of sessions shows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Badge {
@@ -218,6 +233,8 @@ pub struct New {
 /// What every service can do. The folder has been pushed where that is needed.
 trait Service {
     fn find(&self, branch: &str) -> Result<Option<Pull>>;
+    /// The open ones, those that were touched last first.
+    fn open(&self) -> Result<Vec<Brief>>;
     fn log_of(&self, check: &Check) -> Result<String>;
     fn default_branch(&self) -> Option<String>;
     fn create(&self, new: &New) -> Result<()>;
@@ -491,6 +508,18 @@ pub fn find(dir: &Path) -> Result<Option<Pull>> {
         unpushed: git::since(dir, &pull.commit).unwrap_or_default(),
         ..pull
     }))
+}
+
+/// The open pull requests of the project.
+pub fn open(dir: &Path) -> Result<Vec<Brief>> {
+    if let Some(host) = elsewhere(dir) {
+        return host.call("pull.open", (dir,));
+    }
+    with(dir, |service| service.open())
+}
+
+fn day(time: &serde_json::Value) -> String {
+    time.as_str().unwrap_or_default().chars().take(10).collect()
 }
 
 /// The end of what a failed check wrote.

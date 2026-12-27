@@ -310,6 +310,26 @@ impl Service for GitLab<'_> {
         Ok(None)
     }
 
+    fn open(&self) -> Result<Vec<Brief>> {
+        let query = vec![
+            ("state", "opened".to_owned()),
+            ("order_by", "updated_at".to_owned()),
+            ("per_page", "100".to_owned()),
+        ];
+        let list = self.get("merge_requests", query)?;
+        let brief = |value: &Value| Brief {
+            number: value["iid"].as_u64().unwrap_or_default(),
+            title: text(&value["title"]),
+            author: text(&value["author"]["username"]),
+            head: text(&value["source_branch"]),
+            url: text(&value["web_url"]),
+            draft: value["draft"] == true,
+            review: String::new(),
+            day: day(&value["updated_at"]),
+        };
+        Ok(list.as_array().into_iter().flatten().map(brief).collect())
+    }
+
     fn log_of(&self, check: &Check) -> Result<String> {
         let id = super::github::number_after(&check.url, "jobs").context("this check has no log")?;
         let log = self.ask(Method::GET, &format!("jobs/{id}/trace"), vec![], vec![])?;

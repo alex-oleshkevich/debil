@@ -332,6 +332,22 @@ impl Service for Gitea<'_> {
         self.read(&self.get(&format!("pulls/{number}"))?).map(Some)
     }
 
+    fn open(&self) -> Result<Vec<Brief>> {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let list = self.get("pulls?state=open&sort=recentupdate&limit=50")?;
+        let brief = |value: &Value| Brief {
+            number: value["number"].as_u64().unwrap_or_default(),
+            title: text(&value["title"]),
+            author: text(&value["user"]["login"]),
+            head: text(&value["head"]["ref"]),
+            url: text(&value["html_url"]),
+            draft: value["draft"] == true,
+            review: String::new(),
+            day: day(&value["updated_at"]),
+        };
+        Ok(list.as_array().into_iter().flatten().map(brief).collect())
+    }
+
     fn log_of(&self, _: &Check) -> Result<String> {
         bail!("this service does not hand out logs")
     }
