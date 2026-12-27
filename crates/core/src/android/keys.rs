@@ -40,10 +40,15 @@ pub(super) fn known(name: &str) -> Result<&'static str> {
     Ok(found.0)
 }
 
+/// Longer text goes over the clipboard: keys would take long, and some could get lost.
+const LONG: usize = 500;
+
 fn is_plain(text: &str) -> bool {
     // `input text` reads %s as a space.
-    text.bytes()
-        .all(|b| (b' '..=b'~').contains(&b) && b != b'%')
+    text.len() <= LONG
+        && text
+            .bytes()
+            .all(|b| (b' '..=b'~').contains(&b) && b != b'%')
 }
 
 pub(super) async fn enter(live: &Live, client: &wire::Client, inputs: Vec<Input>) -> Result<()> {
@@ -57,6 +62,7 @@ pub(super) async fn enter(live: &Live, client: &wire::Client, inputs: Vec<Input>
                     text.push_str(&more);
                 }
                 if is_plain(&text) && live.avd.keyboard {
+                    run(live, &mut script).await?;
                     client.text(&text).await?;
                 } else if is_plain(&text) {
                     script.push(format!("input text {}", shlex::try_quote(&text)?));
@@ -104,6 +110,7 @@ mod tests {
     fn only_simple_text_is_typed_letter_by_letter() {
         assert!(is_plain("it's $5; rm -rf"));
         assert!(!is_plain("50%s") && !is_plain("žuvis") && !is_plain("a\nb"));
+        assert!(!is_plain(&"a".repeat(LONG + 1)));
         assert!(known("back").is_ok() && known("BACK; reboot").is_err());
     }
 }

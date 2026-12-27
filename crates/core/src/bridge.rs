@@ -185,7 +185,7 @@ impl Bridge {
             call.site = hub.site(&self.session, &call.args);
         }
         if let (Some(hub), Use::Android) = (&self.android, call.what) {
-            call.args = hub.settle_on(&self.session, call.args);
+            call.args = hub.settle_on(&self.session, &self.folder, call.args);
         }
         let action = call.args["action"].as_str().unwrap_or_default();
         let (looks, free, subject, title, detail) = match call.what {
@@ -205,7 +205,7 @@ impl Bridge {
             ),
             Use::Android if let Some(hub) = &self.android => (
                 android::only_looks(action),
-                hub.is_free(&self.session, &call.args),
+                hub.is_free(&self.session, &spec.folders(), &call.args),
                 android::SUBJECT.to_owned(),
                 android::QUESTION.to_owned(),
                 android::told(&call.args),
@@ -305,7 +305,7 @@ impl Bridge {
                         Ok((text, None))
                     }
                     Use::Android if let Some(hub) = &android => {
-                        hub.act(&session, &folder, &args).await
+                        hub.act(&session, &args).await
                     }
                     _ => Err(anyhow::anyhow!("There is no such tool.")),
                 }

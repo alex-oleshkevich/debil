@@ -108,6 +108,7 @@ fn avd(place: &Path, file: &Path) -> Option<Avd> {
     let side = |key: &str, usual| {
         value(&config, key)
             .and_then(|n| n.parse().ok())
+            .filter(|n| *n > 0)
             .unwrap_or(usual)
     };
     Some(Avd {
@@ -131,10 +132,14 @@ pub fn running() -> Vec<Running> {
         .iter()
         .filter_map(|place| std::fs::read_dir(place).ok());
     let files = files.flatten().flatten().map(|file| file.path());
-    files
+    let mut running: Vec<Running> = files
         .filter_map(|file| tells(&file))
         .filter(|r| is_alive(r.pid))
-        .collect()
+        .collect();
+    // Two of the places can be the same folder.
+    running.sort_by_key(|r| r.pid);
+    running.dedup_by_key(|r| r.pid);
+    running
 }
 
 fn tells(file: &Path) -> Option<Running> {

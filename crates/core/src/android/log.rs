@@ -27,6 +27,8 @@ pub struct Line {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Crash {
+    /// Grows from one crash to the next.
+    pub number: usize,
     pub time: String,
     pub app: String,
     pub title: String,
@@ -46,7 +48,8 @@ pub(super) struct Log {
     /// All crashes ever, also those that were cleared away.
     pub total: usize,
     pub turn: u64,
-    apps: HashMap<u32, (String, bool)>,
+    /// Some apps share a number.
+    apps: HashMap<u32, Vec<(String, bool)>>,
 }
 
 /// `12-27 10:50:08.123 10145  1234  1250 I Tag     : text`
@@ -101,13 +104,14 @@ impl Log {
     }
 
     pub fn set_apps(&mut self, apps: Vec<App>) {
-        self.apps = apps
-            .into_iter()
-            .map(|(uid, name, mine)| (uid, (name, mine)))
-            .collect();
+        self.apps.clear();
+        for (uid, name, mine) in apps {
+            self.apps.entry(uid).or_default().push((name, mine));
+        }
+        self.turn += 1;
         let is_mine = |uid: Option<u32>| {
             uid.and_then(|uid| self.apps.get(&uid))
-                .is_some_and(|app| app.1)
+                .is_some_and(|apps| apps.iter().any(|app| app.1))
         };
         for line in &mut self.lines {
             if line.mine != is_mine(line.uid) {
@@ -118,6 +122,7 @@ impl Log {
         let names: Vec<&String> = self
             .apps
             .values()
+            .flatten()
             .filter(|app| app.1)
             .map(|app| &app.0)
             .collect();
@@ -129,7 +134,7 @@ impl Log {
     pub fn number_of(&self, name: &str) -> Option<u32> {
         self.apps
             .iter()
-            .find(|(_, app)| app.0 == name)
+            .find(|(_, apps)| apps.iter().any(|app| app.0 == name))
             .map(|(uid, _)| *uid)
     }
 
@@ -137,7 +142,7 @@ impl Log {
         line.mine = line
             .uid
             .and_then(|uid| self.apps.get(&uid))
-            .is_some_and(|app| app.1);
+            .is_some_and(|apps| apps.iter().any(|app| app.1));
         self.notice(&line);
         self.lines.push_back(Arc::new(line));
         if self.lines.len() > KEPT {
@@ -165,7 +170,9 @@ impl Log {
             let app = text
                 .strip_prefix("ANR in ")
                 .and_then(|rest| rest.split_whitespace().next());
+            self.total += 1;
             self.crashes.push(Crash {
+                number: self.total,
                 time: line.time.clone(),
                 title: app
                     .map(|_| "It does not respond.".into())
@@ -175,12 +182,14 @@ impl Log {
                 tag: line.tag.clone(),
                 ..Crash::default()
             });
-            self.total += 1;
             if self.crashes.len() > KEPT_CRASHES {
                 self.crashes.remove(0);
             }
         }
-        let own = |crash: &&mut Crash| crash.pid == line.pid && crash.tag == line.tag;
+        // The system goes on after an app that hangs, and has other things to say.
+        let own = |crash: &&mut Crash| {
+            crash.pid == line.pid && crash.tag == line.tag && matches!(line.level, 'E' | 'F')
+        };
         let Some(crash) = self.crashes.last_mut().filter(own) else {
             return;
         };
@@ -198,7 +207,11 @@ impl Log {
             crash.title = text.into();
         }
         let name = &crash.app;
-        crash.mine = self.apps.values().any(|app| app.1 && app.0 == *name);
+        crash.mine = self
+            .apps
+            .values()
+            .flatten()
+            .any(|app| app.1 && app.0 == *name);
     }
 }
 
@@ -217,13 +230,14 @@ mod tests {
             "12-27 09:41:14.001 10145  4242  4242 E AndroidRuntime: java.lang.NumberFormatException: For input string: \"\"",
             "12-27 09:41:14.001 10145  4242  4242 E AndroidRuntime: \tat com.parcels.ParcelForm.save(ParcelForm.kt:48)",
             "12-27 09:41:15.000 system  600   700 E ActivityManager: ANR in com.other (com.other/.Main)",
+            "12-27 09:41:15.100 system  600   700 I ActivityManager: Start proc 77:com.third",
             "--------- beginning of crash",
         ] {
             if let Some(line) = parse(line) {
                 log.add(line);
             }
         }
-        assert_eq!(log.lines.len(), 6);
+        assert_eq!(log.lines.len(), 7);
         assert_eq!(
             (log.lines[0].tag.as_str(), log.lines[0].text.as_str()),
             ("ParcelStore", "loaded: 3 parcels")
@@ -236,6 +250,7 @@ mod tests {
         assert!(first.mine && first.title.starts_with("java.lang.NumberFormatException"));
         assert_eq!(first.lines.len(), 4);
         assert_eq!((second.app.as_str(), second.mine), ("com.other", false));
+        assert_eq!((second.lines.len(), second.number), (1, 2));
     }
 
     #[test]
