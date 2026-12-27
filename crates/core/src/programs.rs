@@ -20,6 +20,8 @@ enum From {
     Npm(&'static str, &'static [(&'static str, &'static str)]),
     /// A wheel for every Python.
     Python(&'static str),
+    /// Go makes it here and checks its sums. The module, and the program in it.
+    Go(&'static str, &'static str),
 }
 
 pub struct Program {
@@ -120,6 +122,13 @@ const PROGRAMS: &[Program] = &[
         ),
         file: "js-debug/src/dapDebugServer.js",
         needs: Some("node"),
+    },
+    Program {
+        id: "delve",
+        name: "Delve",
+        from: From::Go("github.com/go-delve/delve", "cmd/dlv"),
+        file: "dlv",
+        needs: Some("go"),
     },
 ];
 
@@ -316,6 +325,13 @@ pub fn offer(id: &str) -> Result<Offer> {
             let sum = file["digests"]["sha256"].as_str();
             offer.checksum = sum.map(|sum| format!("sha256:{sum}"));
         }
+        From::Go(module, _) => {
+            let about = ask(&client, &format!("https://proxy.golang.org/{module}/@latest"))?;
+            offer.version = text(&about["Version"]);
+            ensure!(!offer.version.is_empty(), "{}", missing());
+            offer.source = (*module).into();
+            offer.url = format!("https://proxy.golang.org/{module}/@v/{}.zip", offer.version);
+        }
     }
     ensure!(!offer.url.is_empty(), "{}", missing());
     Ok(offer)
@@ -387,6 +403,11 @@ fn fetch_into(
     std::fs::create_dir_all(folder)?;
     // Next to the place it goes to, so that a move is enough.
     let part = tempfile::Builder::new().prefix(".part-").tempdir_in(folder)?;
+    if let From::Go(module, inner) = &program.from {
+        make_with_go(&format!("{module}/{inner}@{}", offer.version), part.path(), &mut tell)?;
+        ensure!(tell(0), "stopped");
+        return keep(folder, program, offer, part.path());
+    }
     let mut answer = client()?.get(&offer.url).send()?.error_for_status()?;
     let mut check = Check::new(offer.checksum.as_deref())?;
     let archive = part.path().join("archive");
@@ -410,6 +431,47 @@ fn fetch_into(
     let place = part.path().join("files");
     std::fs::create_dir(&place)?;
     unpack(&offer.url, &archive, &place, program.file).context("the file cannot be unpacked")?;
+    ensure!(tell(count), "stopped");
+    keep(folder, program, offer, part.path())
+}
+
+fn make_with_go(what: &str, part: &Path, tell: &mut impl FnMut(u64) -> bool) -> Result<()> {
+    let (place, errors) = (part.join("files"), part.join("errors"));
+    std::fs::create_dir(&place)?;
+    let go = find_program("go").context("Go is not installed")?;
+    let mut order = std::process::Command::new(go);
+    order
+        .args(["install", what])
+        // In a project its files could change what is made.
+        .current_dir(part)
+        .env("PATH", crate::config::search_path())
+        .env("GOBIN", &place)
+        .env("GOFLAGS", "")
+        .env("GOWORK", "off")
+        .env("CGO_ENABLED", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&errors)?);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut order, 0);
+    let mut child = order.spawn()?;
+    let guard = crate::process::GroupGuard(Some(child.id()));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        ensure!(tell(0), "stopped");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    drop(guard);
+    let said = std::fs::read_to_string(&errors).unwrap_or_default();
+    ensure!(status.success(), "Go could not make it: {}", crate::process::ends_of(said.trim(), 2000));
+    Ok(())
+}
+
+/// Puts what is ready in the place of the old one.
+fn keep(folder: &Path, program: &Program, offer: &Offer, part: &Path) -> Result<PathBuf> {
+    let place = part.join("files");
     let pattern = place.join(program.file);
     let found = glob::glob(&pattern.to_string_lossy())?.next();
     let found = found.with_context(|| format!("{} is not in the download", program.file))??;
@@ -425,8 +487,7 @@ fn fetch_into(
         file: found.strip_prefix(&place)?.to_owned(),
     };
     std::fs::write(place.join(NOTE), serde_json::to_vec_pretty(&fetched)?)?;
-    ensure!(tell(count), "stopped");
-    let (end, old) = (folder.join(program.id), part.path().join("old"));
+    let (end, old) = (folder.join(program.id), part.join("old"));
     if end.exists() {
         std::fs::rename(&end, &old)?;
     }

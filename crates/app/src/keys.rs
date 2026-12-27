@@ -135,6 +135,7 @@ pub const LIST: [(&str, &[(&str, Keys)]); 7] = [
     (
         "Debugger",
         &[
+            ("Run the tests", Fixed("Alt+Shift+T")),
             ("Start, or go on", Fixed("F4, F5")),
             ("Stop", Fixed("Shift+F5")),
             ("Start again", Fixed("Ctrl+Shift+F5")),

@@ -351,6 +351,7 @@ pub struct Model {
     pub programs: Vec<String>,
     /// Breakpoints, and the programs that are debugged.
     pub debugger: Arc<debil_core::debug::Hub>,
+    pub tests: Arc<debil_core::testing::Hub>,
     /// What voice input works with, once somebody wanted it.
     pub speech: Option<&'static SpeechModel>,
     speech_load: Option<SpeechLoad>,
@@ -476,6 +477,7 @@ impl Model {
             copying: HashSet::new(),
             computer,
             debugger,
+            tests: debil_core::testing::Hub::new(),
             speech: speech::installed(),
             speech_load: None,
             looking: Some(looking),
@@ -3649,6 +3651,7 @@ impl Model {
                 session.flush(&self.store);
             }
         }
+        self.tests.kill_all();
         self.runtime.shutdown();
     }
 }

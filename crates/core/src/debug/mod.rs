@@ -45,7 +45,7 @@ pub struct Placed {
 pub fn takes_points(file: &std::path::Path) -> bool {
     let ending = file.extension().and_then(|e| e.to_str()).unwrap_or_default();
     [
-        "py", "pyw", "rs", "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "js", "mjs", "cjs",
+        "py", "pyw", "rs", "go", "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "js", "mjs", "cjs",
         "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte",
     ]
     .contains(&ending)

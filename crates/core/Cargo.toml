@@ -43,6 +43,7 @@ agent-client-protocol = "5.10"
 uuid = { version = "1", features = ["v4"] }
 jsonc-parser = { version = "0.34", features = ["cst", "serde", "serde_json"] }
 serde-saphyr = "1"
+roxmltree = "0.21"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

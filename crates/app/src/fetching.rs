@@ -34,6 +34,9 @@ fn about(offer: &Offer, place: Option<&str>) -> String {
     let size = size.unwrap_or_else(|| "of unknown size".into());
     let check = match offer.checksum {
         Some(_) => "The file is compared with the checksum its source has published.",
+        None if offer.url.starts_with("https://proxy.golang.org/") => {
+            "Go compares it with its public list of checksums and builds it here."
+        }
         None => "Its source has published no checksum, so the file cannot be compared with one.",
     };
     let to = match place {
@@ -188,6 +191,8 @@ mod tests {
         assert!(text.contains("22.1.0, 31.4 MB, from github.com/clangd/clangd"));
         assert!(text.contains("https://github.com/clangd/clangd/releases/x.zip"));
         assert!(text.contains("no checksum"));
+        let url = "https://proxy.golang.org/x/@v/v1.zip".to_owned();
+        assert!(about(&Offer { url, ..offer.clone() }, None).contains("list of checksums"));
         assert!(about(&offer, Some("box")).contains("box, in the folder of debil there"));
     }
 }

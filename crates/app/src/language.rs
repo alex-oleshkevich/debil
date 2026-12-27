@@ -998,7 +998,7 @@ impl EditorView {
             return;
         }
         let Ok(root) = self.language_folder(&path, cx) else {
-            return;
+            return self.read_lenses(&path, Duration::ZERO, cx);
         };
         self.open[index].helped = true;
         let text = self.open[index].editor.read(cx).value().to_string();

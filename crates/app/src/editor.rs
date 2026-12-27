@@ -1973,11 +1973,22 @@ impl EditorView {
                     )
             }))
             .child(
-                small(quiet("ide-debugger", cx), self.debug_open)
+                small(quiet("ide-tests", cx), self.debug_open && self.debug.read(cx).shows_tests())
+                    .icon(IconName::FlaskConical)
+                    .tooltip_with_action("Tests", &debugger::RunTests, None)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let shown = this.debug_open && this.debug.read(cx).shows_tests();
+                        this.show_tests(!shown, cx)
+                    })),
+            )
+            .child(
+                small(quiet("ide-debugger", cx), self.debug_open && !self.debug.read(cx).shows_tests())
                     .icon(IconName::Bug)
                     .tooltip_with_action("Debugger", &ShowDebugger, None)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_debugger(!this.debug_open, cx)
+                        let shown = this.debug_open && !this.debug.read(cx).shows_tests();
+                        this.debug.update(cx, |panel, cx| panel.show_tests(false, cx));
+                        this.show_debugger(!shown, cx)
                     })),
             )
             .child(
@@ -2606,7 +2617,11 @@ impl EditorView {
                         }))
                         .child(overlay(file, self.next_note(cx)))
                         .when(!file.lenses.is_empty(), |this| {
-                            this.child(lens::buttons(file, cx.weak_entity()))
+                            {
+                                let tests = self.debug.read(cx).tests().read(cx);
+                                let ends = file.lenses.iter().map(|lens| tests.last(lens.test.as_ref()?));
+                                this.child(lens::buttons(file, ends.collect(), cx.weak_entity()))
+                            }
                         })
                         .when(self.can_decide_parts(cx), |this| {
                             this.child(part_buttons(file, cx.weak_entity()))
@@ -2808,6 +2823,11 @@ impl Render for EditorView {
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &AddToChat, window, cx| this.add_to_chat(window, cx)))
             .on_action(cx.listener(Self::start_or_go_on))
+            .on_action(cx.listener(|this, _: &debugger::RunTests, window, cx| {
+                this.show_tests(true, cx);
+                let tests = this.debug.read(cx).tests().clone();
+                tests.update(cx, |tests, cx| tests.start(window, cx));
+            }))
             .on_action(cx.listener(|this, _: &debugger::StopDebug, _, cx| {
                 this.debug.update(cx, |panel, cx| panel.stop(cx))
             }))

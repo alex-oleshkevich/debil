@@ -333,6 +333,14 @@ fn adapter(plan: &Plan, folder: &Path) -> Result<Adapter> {
             launch.args = vec![text(server), "0".into(), "127.0.0.1".into()];
             port = true;
         }
+        Kind::Go => {
+            let own = programs::installed("delve").or_else(|| crate::config::find_program("dlv"));
+            launch.program = text(own.ok_or_else(|| missing("delve"))?);
+            launch.args = ["dap", "--listen=127.0.0.1:0"].map(String::from).into();
+            // It starts go itself.
+            launch.env.insert("PATH".into(), crate::config::search_path());
+            port = true;
+        }
     }
     Ok(Adapter {
         launch,
@@ -368,8 +376,8 @@ impl Adapter {
         let read = async {
             while let Some(line) = lines.next_line().await? {
                 // Such as "Debug server listening at 127.0.0.1:4000".
-                if let Some((_, address)) = line.split_once("listening at ") {
-                    return Ok(address.trim().to_owned());
+                if let Some((_, address)) = line.split_once("listening at") {
+                    return Ok(address.trim_start_matches(':').trim().to_owned());
                 }
             }
             bail!("the debugger ended at once")
