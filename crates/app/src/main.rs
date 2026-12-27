@@ -58,6 +58,7 @@ mod symbols;
 mod terminal;
 mod theme;
 mod tray;
+mod tui_view;
 mod ui;
 mod voice;
 mod wiki;

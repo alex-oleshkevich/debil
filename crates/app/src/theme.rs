@@ -2,7 +2,7 @@
 
 use debil_core::config::{Appearance, Settings};
 use gpui_kit::component::highlighter::SyntaxColors;
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, oklch};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, oklch};
 use gpui_kit::*;
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
@@ -158,6 +158,26 @@ static DARK: LazyLock<Palette> = LazyLock::new(|| {
 
 pub fn palette(cx: &App) -> Palette {
     if cx.theme().is_dark() { *DARK } else { *LIGHT }
+}
+
+/// The theme with the colours a terminal takes from it, on the background that is wanted.
+pub fn with_light(light: bool, cx: &App) -> Theme {
+    let mut theme = cx.theme().clone();
+    if theme.is_dark() != light {
+        return theme;
+    }
+    let (mode, colours, p) = match light {
+        true => (ThemeMode::Light, ThemeColor::light(), &*LIGHT),
+        false => (ThemeMode::Dark, ThemeColor::dark(), &*DARK),
+    };
+    theme.mode = mode;
+    theme.colors = *colours;
+    theme.background = p.page;
+    theme.foreground = p.text;
+    theme.muted = p.fill;
+    theme.muted_foreground = p.soft;
+    theme.selection = p.blue.opacity(0.22);
+    theme
 }
 
 fn code_colours(p: &Palette) -> SyntaxColors {

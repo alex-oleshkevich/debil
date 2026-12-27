@@ -38,6 +38,7 @@ pub mod single;
 pub mod speech;
 pub mod store;
 pub mod tools;
+pub mod tui;
 pub mod undo;
 pub mod testing;
 mod wire;

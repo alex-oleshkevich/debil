@@ -12,6 +12,7 @@ use crate::customize::{McpConfig, McpServer, Scope};
 use crate::event::*;
 use crate::provider::SessionSpec;
 use crate::rules::{Effect, Subject};
+use crate::tui;
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -40,6 +41,7 @@ pub fn card(tool: &str, args: &Value) -> Tool {
     match tool {
         computer::NAME => computer::card(args),
         debug::NAME => debug::card(args),
+        tui::NAME => tui::card(args),
         _ => browser::card(args, ""),
     }
 }
@@ -49,6 +51,7 @@ enum Use {
     Browser,
     Computer,
     Debugger,
+    TerminalApp,
 }
 
 impl Use {
@@ -57,6 +60,7 @@ impl Use {
             "browser" => Some(Use::Browser),
             computer::NAME => Some(Use::Computer),
             debug::NAME => Some(Use::Debugger),
+            tui::NAME => Some(Use::TerminalApp),
             _ => None,
         }
     }
@@ -67,6 +71,8 @@ pub struct Call {
     args: Value,
     /// Where in the browser it does something.
     site: String,
+    /// The run of a terminal app it is about.
+    number: u64,
     reply: Reply,
 }
 
@@ -80,6 +86,9 @@ pub struct Bridge {
     hub: Option<Arc<Hub>>,
     computer: Option<Arc<Computer>>,
     debugger: Option<Arc<debug::Hub>>,
+    terminal_app: Option<Arc<tui::Hub>>,
+    /// The key of the agent, which is not for programs.
+    key: Option<String>,
     folder: PathBuf,
     session: String,
     counter: usize,
@@ -89,8 +98,10 @@ pub struct Bridge {
 impl Bridge {
     /// `None` for an agent that needs none, or if there is nothing to offer.
     pub async fn open(spec: &SessionSpec) -> Option<Self> {
-        let nothing =
-            spec.browser.is_none() && spec.computer.is_none() && spec.debugger.is_none();
+        let nothing = spec.browser.is_none()
+            && spec.computer.is_none()
+            && spec.debugger.is_none()
+            && spec.terminal_app.is_none();
         if nothing || spec.agent.backend == Backend::OpenAi {
             return None;
         }
@@ -107,6 +118,7 @@ impl Bridge {
         let tools = [
             spec.browser.as_ref().map(|_| browser::definition()),
             spec.debugger.as_ref().map(|_| debug::definition()),
+            spec.terminal_app.as_ref().map(|_| tui::definition(false)),
             spec.computer.as_ref().map(|_| computer::definition()),
         ];
         let tools: Vec<Value> = tools.into_iter().flatten().map(offer).collect();
@@ -149,6 +161,8 @@ impl Bridge {
             hub: spec.browser.clone(),
             computer: spec.computer.clone(),
             debugger: spec.debugger.clone(),
+            terminal_app: spec.terminal_app.clone(),
+            key: Some(spec.agent.key_env.clone()).filter(|key| !key.is_empty()),
             folder: spec.cwd.clone(),
             session: spec.session.clone(),
             counter: 0,
@@ -176,6 +190,9 @@ impl Bridge {
         if let (Some(hub), Use::Browser) = (&self.hub, call.what) {
             call.args = hub.settle_on(&self.session, call.args);
             call.site = hub.site(&self.session, &call.args);
+        }
+        if call.what == Use::TerminalApp {
+            return self.handle_app(call, spec, events);
         }
         let action = call.args["action"].as_str().unwrap_or_default();
         let (looks, free, subject, title, detail) = match call.what {
@@ -208,11 +225,7 @@ impl Bridge {
                 return;
             }
         };
-        // ACP agents have modes of their own, which say nothing here.
-        let mode = match spec.agent.backend {
-            Backend::Acp => Mode::Code,
-            _ => spec.mode,
-        };
+        let mode = mode_of(spec);
         if matches!(mode, Mode::Ask | Mode::Plan) && !looks {
             let _ = call
                 .reply
@@ -243,12 +256,79 @@ impl Bridge {
         }
     }
 
+    /// The same for a terminal app, where starting one is running a command.
+    fn handle_app(&mut self, mut call: Call, spec: &SessionSpec, events: &UnboundedSender<Event>) {
+        let refuse = |call: Call, text: String| drop(call.reply.send(Err(text)));
+        let Some(hub) = self.terminal_app.clone() else {
+            return refuse(call, "There is no such tool.".into());
+        };
+        let action = call.args["action"].as_str().unwrap_or_default();
+        let mode = mode_of(spec);
+        if matches!(mode, Mode::Ask | Mode::Plan) && !tui::only_looks(action) {
+            return refuse(call, "Not allowed: you can only read right now.".into());
+        }
+        let bypass = mode == Mode::Bypass;
+        const FORBIDDEN: &str = "A rule set by the user forbids this.";
+        if action == "start" {
+            let command = call.args["command"].as_str().unwrap_or_default().trim().to_owned();
+            if command.is_empty() {
+                return refuse(call, "Say what to run.".into());
+            }
+            return match spec.rule(&Subject::Exec(command.clone())) {
+                Some(Effect::Deny) => refuse(call, FORBIDDEN.into()),
+                Some(Effect::Allow) => self.run(call),
+                None if bypass => self.run(call),
+                _ => {
+                    let title = "Run this command?".to_owned();
+                    let reason = "It runs in the tab for terminal apps, outside any sandbox of the agent.";
+                    let kind = RequestKind::Command {
+                        command,
+                        cwd: self.folder.display().to_string(),
+                        editable: false,
+                    };
+                    self.put(call, title, reason.into(), kind, events)
+                }
+            };
+        }
+        let wish = match hub.wish(spec, &call.args) {
+            Ok(wish) => wish,
+            Err(error) => return refuse(call, format!("{error:#}")),
+        };
+        call.number = wish.number;
+        let rule = spec.rule(&Subject::Tool(wish.subject.clone()));
+        // Without a subject no rule for the app itself answers in place of the person.
+        let subject = match wish.rule {
+            Some(_) => String::new(),
+            None => wish.subject,
+        };
+        match wish.rule.max(rule) {
+            Some(Effect::Deny) => refuse(call, FORBIDDEN.into()),
+            Some(Effect::Allow) => self.run(call),
+            None if wish.free || bypass => self.run(call),
+            _ => {
+                let kind = RequestKind::Other { subject, detail: wish.detail };
+                self.put(call, wish.title.into(), wish.reason.into(), kind, events)
+            }
+        }
+    }
+
     fn ask(
         &mut self,
         call: Call,
         title: String,
         subject: String,
         detail: String,
+        events: &UnboundedSender<Event>,
+    ) {
+        self.put(call, title, String::new(), RequestKind::Other { subject, detail }, events)
+    }
+
+    fn put(
+        &mut self,
+        call: Call,
+        title: String,
+        reason: String,
+        kind: RequestKind,
         events: &UnboundedSender<Event>,
     ) {
         self.counter += 1;
@@ -258,8 +338,8 @@ impl Bridge {
             id: id.clone(),
             item: None,
             title,
-            reason: String::new(),
-            kind: RequestKind::Other { subject, detail },
+            reason,
+            kind,
             options: vec![],
         }));
         self.asking = Some((id, call, again));
@@ -268,12 +348,14 @@ impl Bridge {
     fn run(&mut self, call: Call) {
         let (hub, computer) = (self.hub.clone(), self.computer.clone());
         let (debugger, folder) = (self.debugger.clone(), self.folder.clone());
+        let (terminal_app, key) = (self.terminal_app.clone(), self.key.clone());
         let session = self.session.clone();
         self.running.spawn(async move {
             let Call {
                 what,
                 args,
                 site,
+                number,
                 mut reply,
             } = call;
             let work = async {
@@ -285,6 +367,22 @@ impl Bridge {
                     Use::Debugger if let Some(debugger) = &debugger => {
                         let text = debugger.act(&folder, &session, &args).await?;
                         Ok((text, None))
+                    }
+                    Use::TerminalApp if let Some(hub) = &terminal_app => {
+                        if args["action"] != "start" {
+                            return Ok((hub.act(&session, number, &args).await?, None));
+                        }
+                        hub.start(&session, tui::Start {
+                            command: args["command"].as_str().unwrap_or_default(),
+                            folder: &folder,
+                            size: tui::size_of(&args)?.unwrap_or_default(),
+                            light: args["light"].as_bool(),
+                            agent: true,
+                            remove_env: key.as_slice(),
+                            sandbox: None,
+                        })?;
+                        hub.settle(&session).await;
+                        Ok((hub.told(&session)?, None))
                     }
                     _ => Err(anyhow::anyhow!("There is no such tool.")),
                 }
@@ -329,6 +427,14 @@ impl Bridge {
         if let Some((id, ..)) = self.asking.take() {
             let _ = events.send(Event::RequestClosed { id });
         }
+    }
+}
+
+/// ACP agents have modes of their own, which say nothing here.
+fn mode_of(spec: &SessionSpec) -> Mode {
+    match spec.agent.backend {
+        Backend::Acp => Mode::Code,
+        _ => spec.mode,
     }
 }
 
@@ -377,6 +483,7 @@ async fn serve(stream: TcpStream, secret: String, tools: Arc<Value>, calls: Unbo
                     what,
                     args: params["arguments"].clone(),
                     site: String::new(),
+                    number: 0,
                     reply,
                 });
                 let (answers, key) = (answers.clone(), id.to_string());

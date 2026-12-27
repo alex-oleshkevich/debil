@@ -42,6 +42,14 @@ const SESSION_VARS: &[&str] = &[
 ];
 
 pub fn command(launch: &Launch) -> tokio::process::Command {
+    let mut cmd = in_our_group(launch);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+/// The same for a child that starts a session of its own, which the leader of a group cannot.
+pub(crate) fn in_our_group(launch: &Launch) -> tokio::process::Command {
     let program = crate::config::find_program(&launch.program)
         .unwrap_or_else(|| launch.program.clone().into());
     let mut cmd = tokio::process::Command::new(program);
@@ -52,8 +60,6 @@ pub fn command(launch: &Launch) -> tokio::process::Command {
         cmd.env_remove(var);
     }
     cmd.envs(&launch.env);
-    #[cfg(unix)]
-    cmd.process_group(0);
     #[cfg(target_os = "linux")]
     unsafe {
         let parent = libc::getpid();
