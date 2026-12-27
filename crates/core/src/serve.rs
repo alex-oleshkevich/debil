@@ -227,7 +227,7 @@ pub fn run() -> Result<()> {
     open_only_to_us(&data_dir())?;
     std::thread::spawn(|| forget_pictures(&data_dir().join("pictures")));
     println!("{READY}");
-    let mut runtime = Runtime::new();
+    let runtime = Runtime::new();
     let mut sessions: HashMap<u64, Running> = HashMap::new();
     for line in std::io::stdin().lock().lines() {
         let message = match serde_json::from_str(&line?) {

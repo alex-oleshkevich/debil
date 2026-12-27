@@ -17,6 +17,7 @@ use debil_core::event::Level;
 use debil_core::git;
 use debil_core::pull::{self, Pull, Remark, Verdict};
 use debil_core::review::{Anchor as At, Draft, DraftId, LineSide, Reviews, Saved};
+use debil_core::server::Do;
 use debil_core::session::workspace_name;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
@@ -691,7 +692,7 @@ impl Changes {
                 let (id, dir) = (self.id.clone(), self.shown.dir.clone());
                 let what = Back::Part(dir, part);
                 self.model
-                    .update(cx, |model, cx| model.put_back(&id, what, cx));
+                    .read(cx).to(&id, Do::PutBack(what));
             }
             Act::Seen(part) => self.accept(Taken::Part(part), cx),
             Act::StageFile(path, on) => {
@@ -1010,7 +1011,7 @@ impl Changes {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.committing = false;
                 let id = this.id.clone();
-                this.model.update(cx, |model, cx| model.count(&id, cx));
+                this.model.read(cx).to(&id, Do::Count);
                 match result {
                     Ok(hash) => {
                         if this.message.read(cx).value().trim() == written {
@@ -1174,7 +1175,7 @@ impl Changes {
         self.since = Since::Seen;
         let (id, dir) = (self.id.clone(), self.shown.dir.clone());
         self.model
-            .update(cx, |model, cx| model.accept_some(&id, &dir, what, cx));
+            .read(cx).to(&id, Do::AcceptSome(dir, what));
         cx.notify();
     }
 
@@ -1261,7 +1262,7 @@ impl Changes {
                     shown: shown.tree.clone(),
                     paths: paths.clone(),
                 };
-                model.update(cx, |model, cx| model.put_back(&id, what, cx))
+                model.read(cx).to(&id, Do::PutBack(what))
             },
         );
     }
@@ -1693,11 +1694,8 @@ impl Render for Changes {
                                                 }
                                                 let (id, shown) =
                                                     (this.id.clone(), this.shown.clone());
-                                                this.model.update(cx, |model, cx| {
-                                                    model.accept_shown(
-                                                        &id, &shown.dir, shown.tree, cx,
-                                                    )
-                                                });
+                                                let what = Do::AcceptShown(shown.dir, shown.tree);
+                                                this.model.read(cx).to(&id, what);
                                             })),
                                     )
                                     .child(div().flex_1())

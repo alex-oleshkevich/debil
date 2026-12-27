@@ -10,6 +10,7 @@ use debil_core::assist;
 use debil_core::event::{Level, Prompt};
 use debil_core::git;
 use debil_core::pull::{self, Brief, Check, Kind, Login, Outcome, Pull, Remark, Site, State};
+use debil_core::server::Do;
 use debil_core::session::{When, slug, slug_with};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
@@ -504,7 +505,7 @@ impl PullView {
                         this.another = false;
                         this.others = None;
                         let id = this.id.clone();
-                        this.model.update(cx, |model, cx| model.count(&id, cx));
+                        this.model.read(cx).to(&id, Do::Count);
                     }
                     Err(error) => this.failed = Some(format!("{error:#}")),
                 }

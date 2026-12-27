@@ -7,6 +7,7 @@ use crate::provider::SessionSpec;
 use crate::rules::{Effect, Rule, RuleStore, Subject, decide_in};
 use crate::runtime::{Handle, Runtime};
 use crate::store::{LastTurn, SessionMeta, Store, Team, Tuning, now};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,7 +47,8 @@ impl State {
 }
 
 /// How long an answer counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Remember {
     Once,
     Session,
@@ -61,7 +63,8 @@ pub enum Remember {
 }
 
 /// What happens to a message written while the agent works.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum When {
     /// It joins the running turn, if the agent can do that.
     Now,
@@ -515,7 +518,7 @@ impl Session {
         if let Some(hub) = &spec.browser {
             hub.belongs(&self.meta.id, &self.meta.cwd);
         }
-        spec.computer = runtime.computer.clone();
+        spec.computer = runtime.computer.clone().filter(|c| c.is_on());
         spec.debugger = runtime.debugger.clone();
         spec.terminal_app = runtime.terminal_app.clone();
         spec.android = runtime.android.clone().filter(|hub| hub.available());

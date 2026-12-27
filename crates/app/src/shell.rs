@@ -21,6 +21,7 @@ use crate::*;
 use debil_core::config::{Appearance, Backend, Grouping};
 use debil_core::container::{self, Build};
 use debil_core::event::Level;
+use debil_core::server::{Ask, Do};
 use debil_core::{host, store};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -389,9 +390,9 @@ impl Shell {
                         .label("Undo")
                         .on_click(cx.listener(move |note, _, window, cx| {
                             note.dismiss(window, cx);
-                            model.update(cx, |model, cx| {
+                            model.update(cx, |model, _| {
                                 for id in &ids {
-                                    model.set_done(id, false, cx);
+                                    model.to(id, Do::Done(false));
                                 }
                             });
                         }))
@@ -432,7 +433,7 @@ impl Shell {
                             .on_click(cx.listener(move |note, _, window, cx| {
                                 note.dismiss(window, cx);
                                 let what = Back::Undo(undo.clone());
-                                model.update(cx, |model, cx| model.put_back(&id, what, cx));
+                                model.read(cx).to(&id, Do::PutBack(what));
                             }))
                     }),
                 };
@@ -468,7 +469,7 @@ impl Shell {
                     })
                 });
                 if beside {
-                    self.model.update(cx, |model, cx| model.mark_read(id, cx));
+                    self.model.read(cx).mark_read(id);
                 }
                 let model = self.model.read(cx);
                 // What is on screen needs no notice, and without a window in front the system shows it.
@@ -740,14 +741,9 @@ impl Shell {
         for view in ids.iter().filter_map(|id| self.sessions.get(id)) {
             view.update(cx, |view, cx| view.set_narrow(ide, cx));
         }
-        self.model.update(cx, |model, cx| {
-            model.visible.insert(
-                window.window_handle().window_id(),
-                ids.iter().cloned().collect(),
-            );
-            for id in &ids {
-                model.mark_read(id, cx);
-            }
+        self.model.update(cx, |model, _| {
+            let window = window.window_handle().window_id();
+            model.shows(window, Some(ids.iter().cloned().collect()));
         });
         if self.ide {
             self.point_editor(cx);
@@ -1114,7 +1110,7 @@ impl Shell {
                         window.remove_notification1::<Undoable>(key, cx);
                         let what = Back::Undo(undo);
                         this.model
-                            .update(cx, |model, cx| model.put_back(id, what, cx));
+                            .read(cx).to(id, Do::PutBack(what));
                     },
                 ))
             })
@@ -1184,9 +1180,7 @@ impl Shell {
             window,
             cx,
             move |text, _, cx| {
-                model.update(cx, |model, cx| {
-                    model.with(&id, cx, |s, store| s.rename(text, store))
-                });
+                model.read(cx).to(&id, Do::Rename(text));
             },
         );
     }
@@ -1200,7 +1194,7 @@ impl Shell {
             String::new(),
             window,
             cx,
-            move |text, _, cx| model.update(cx, |model, cx| model.checkpoint(&id, text, cx)),
+            move |text, _, cx| model.read(cx).to(&id, Do::Checkpoint(text)),
         );
     }
 
@@ -1246,12 +1240,7 @@ impl Shell {
                             .icon(IconName::Trash)
                             .tooltip("Remove from this list")
                             .on_click(move |_, _, cx| {
-                                forget.update(cx, |model, cx| {
-                                    model.with(&own, cx, |s, store| {
-                                        s.meta.checkpoints.retain(|c| *c != gone);
-                                        s.save_meta(store);
-                                    })
-                                });
+                                forget.read(cx).to(&own, Do::ForgetCheckpoint(gone.clone()));
                             }),
                     )
             });
@@ -1287,10 +1276,7 @@ impl Shell {
     /// Puts a session into a folder of the list, or into none.
     pub fn put_into(&mut self, id: &str, folder: Option<String>, cx: &mut Context<Self>) {
         self.model.update(cx, |model, cx| {
-            model.with(id, cx, |s, store| {
-                s.meta.folder = folder;
-                s.save_meta(store);
-            });
+            model.to(id, Do::Folder(folder));
             // Folders are only visible when the list is grouped by them.
             let grouping = &mut model.settings.sidebar.grouping;
             if *grouping != Grouping::Folder {
@@ -1318,16 +1304,21 @@ impl Shell {
             window,
             cx,
             move |text, _, cx| {
-                model.update(cx, |model, cx| model.rename_space(&id, text, cx));
+                model.read(cx).tell(Ask::RenameSpace(id.clone(), text));
             },
         );
     }
 
     pub fn duplicate(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(copy) = self.model.update(cx, |model, cx| model.duplicate(id, cx)) {
-            self.new_tab(Page::Sessions(vec![copy]), window, cx);
-            window.push_notification(Notification::info("The copy works in the same folder as the original, so both see each other's file changes."), cx);
-        }
+        let copy = self.model.update(cx, |model, cx| model.new_from(id, Do::Duplicate, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(copy) = copy.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.new_tab(Page::Sessions(vec![copy]), window, cx);
+                window.push_notification(Notification::info("The copy works in the same folder as the original, so both see each other's file changes."), cx);
+            });
+        })
+        .detach();
     }
 
     /// A new session that works in the same place and is listed below this one.
@@ -1337,16 +1328,18 @@ impl Shell {
     }
 
     fn copy_text(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.model.update(cx, |model, cx| {
-            model.with(id, cx, |s, store| {
-                s.load(store);
-                crate::model::transcript(s)
-            })
-        });
-        if let Some(text) = text {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            window.push_notification(Notification::info("The conversation was copied."), cx);
-        }
+        let there = self.model.update(cx, |model, cx| model.new_from(id, Do::Open, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(id) = there.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let session = this.model.read(cx).session(&id);
+                if let Some(text) = session.map(crate::model::transcript) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    window.push_notification(Notification::info("The conversation was copied."), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn copy_link(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1357,18 +1350,16 @@ impl Shell {
 
     fn toggle_unread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         window.remove_notification1::<Waiting>(SharedString::from(id.to_owned()), cx);
-        self.model.update(cx, |model, cx| {
-            model.with(id, cx, |s, store| {
-                s.meta.unread = !s.meta.unread;
-                s.save_meta(store);
-            });
-        });
+        let model = self.model.read(cx);
+        if let Some(session) = model.session(id) {
+            model.to(id, Do::Unread(!session.meta.unread));
+        }
     }
 
     pub fn toggle_done(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let done = self.model.update(cx, |model, cx| {
+        let done = self.model.update(cx, |model, _| {
             let done = !model.session(id)?.meta.archived;
-            model.set_done(id, done, cx);
+            model.to(id, Do::Done(done));
             Some(done)
         });
         if done == Some(true) {
@@ -1395,7 +1386,11 @@ impl Shell {
     fn remove_worktree(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (model, id) = (self.model.clone(), id.to_owned());
         ask_removal(window, cx, move |_, cx| {
-            model.update(cx, |model, cx| model.remove_worktree(&id, cx))
+            let model = model.read(cx);
+            let tree = model.session(&id).and_then(|s| s.meta.worktree.clone());
+            if let Some(tree) = tree {
+                model.tell(Ask::TakeWorktree(tree, None, false));
+            }
         });
     }
 
@@ -1463,7 +1458,7 @@ impl Shell {
             move |window, cx| {
                 let _ = shell.update(cx, |this, cx| {
                     for id in &ids {
-                        this.model.update(cx, |model, cx| model.delete(id, cx));
+                        this.model.read(cx).to(id, Do::Delete);
                         this.sessions.remove(id);
                     }
                     // Earlier pages may still point at them.
@@ -2105,7 +2100,7 @@ pub fn add_space(model: Entity<Model>, window: &mut Window, cx: &mut App) {
         .ask(window, cx, move |text, _, cx| {
             model.update(cx, |model, cx| {
                 if let Ok(dir) = typed_path(&text).canonicalize() {
-                    model.space_for(&dir);
+                    model.tell(Ask::AddSpace(dir.clone()));
                     cx.notify();
                 }
             })

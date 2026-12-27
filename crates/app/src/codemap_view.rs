@@ -4,6 +4,7 @@ use crate::model::{Fetch, Model, ago, slug_of};
 use crate::theme::palette;
 use crate::ui::*;
 use debil_core::assist::Codemap;
+use debil_core::server::Ask;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -100,7 +101,7 @@ impl CodemapView {
             self.awaited = None;
         }
         self.model.update(cx, |model, _| {
-            model.space_for(&dir);
+            model.tell(Ask::AddSpace(dir.clone()));
             model.load_codemaps(&dir);
         });
         self.dir = Some(dir);

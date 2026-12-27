@@ -11,7 +11,7 @@ use crate::oauth::{Change, Logins};
 use crate::provider::{self, Io, SessionSpec};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
@@ -61,13 +61,13 @@ pub struct Runtime {
     pub debugger: Option<Arc<crate::debug::Hub>>,
     pub terminal_app: Option<Arc<crate::tui::Hub>>,
     pub android: Option<Arc<crate::android::Hub>>,
-    /// Given to sessions if the person lets agents use this computer.
+    /// Given to sessions while the person lets agents use this computer.
     pub computer: Option<Arc<Computer>>,
     pub logins: Arc<Logins>,
     /// Sign-ins that were renewed or are of no use any more, for whoever stores them.
     pub renewed: Option<UnboundedReceiver<Change>>,
-    jobs: Option<UnboundedSender<Job>>,
-    done: std::sync::mpsc::Receiver<()>,
+    jobs: Mutex<Option<UnboundedSender<Job>>>,
+    done: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 /// A running session. Dropping `commands` ends it.
@@ -118,13 +118,13 @@ impl Runtime {
             computer: None,
             logins,
             renewed: Some(renewed),
-            jobs: Some(jobs),
-            done,
+            jobs: Mutex::new(Some(jobs)),
+            done: Mutex::new(done),
         }
     }
 
     fn submit(&self, job: Job) {
-        if let Some(jobs) = &self.jobs {
+        if let Some(jobs) = &*self.jobs.lock().expect("not poisoned") {
             let _ = jobs.send(job);
         }
     }
@@ -189,9 +189,12 @@ impl Runtime {
     }
 
     /// Ends every agent. Blocks for up to about four seconds.
-    pub fn shutdown(&mut self) {
-        if self.jobs.take().is_some() {
-            let _ = self.done.recv_timeout(EXIT_GRACE + Duration::from_secs(1));
+    pub fn shutdown(&self) {
+        let jobs = self.jobs.lock().expect("not poisoned").take();
+        if jobs.is_some() {
+            drop(jobs);
+            let done = self.done.lock().expect("not poisoned");
+            let _ = done.recv_timeout(EXIT_GRACE + Duration::from_secs(1));
         }
     }
 }

@@ -6,6 +6,7 @@ use crate::session_view::{SessionView, doing_now};
 use crate::theme::palette;
 use crate::ui::*;
 use debil_core::event::*;
+use debil_core::server::Do;
 use debil_core::session::{Session, State, millis, workspace_name};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -86,8 +87,8 @@ impl Overview {
                                 PopupMenuItem::new(limit_name(choice))
                                     .checked(choice == limit)
                                     .on_click(move |_, _, cx| {
-                                        model.update(cx, |model, cx| {
-                                            model.raise_limit(&id, choice, cx)
+                                        model.update(cx, |model, _| {
+                                            model.to(&id, Do::Limit(choice))
                                         });
                                     }),
                             );
