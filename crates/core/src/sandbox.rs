@@ -113,14 +113,8 @@ impl Sandbox {
         }
         let read = |path: PathBuf| {
             let kept = match std::fs::read_link(&path) {
-                Ok(target) => Kept::Link(target, std::fs::read(&path).ok()),
-                Err(_) => match std::fs::read(&path) {
-                    Ok(bytes) => Kept::File(bytes),
-                    Err(_) => {
-                        let data = path.symlink_metadata().ok().filter(|data| !data.is_dir())?;
-                        Kept::Closed(data.modified().ok(), data.len())
-                    }
-                },
+                Ok(target) => Kept::Link(target, Kept::at(&path).map(Box::new)),
+                Err(_) => Kept::at(&path).filter(|kept| *kept != Kept::Folder)?,
             };
             Some((path, kept))
         };
@@ -268,30 +262,51 @@ pub struct Watch {
     within: Vec<PathBuf>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Kept {
     File(Vec<u8>),
-    /// With what it led to, if that was a file.
-    Link(PathBuf, Option<Vec<u8>>),
-    /// There, but nobody may read it.
-    Closed(Option<std::time::SystemTime>, u64),
+    /// With what it led to, if there was anything.
+    Link(PathBuf, Option<Box<Kept>>),
+    /// There, but nobody may read it. A command cannot choose the time of the last change.
+    Closed(String),
+    Folder,
 }
 
 impl Kept {
+    fn at(path: &Path) -> Option<Self> {
+        let data = path.metadata().ok()?;
+        if data.is_dir() {
+            return Some(Kept::Folder);
+        }
+        // Reading a pipe would wait for ever.
+        let bytes = data.is_file().then(|| std::fs::read(path).ok()).flatten();
+        #[cfg(unix)]
+        let stamp = {
+            use std::os::unix::fs::MetadataExt as _;
+            format!("{} {} {}", data.ino(), data.ctime(), data.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let stamp = format!("{:?} {}", data.modified().ok(), data.len());
+        Some(bytes.map_or(Kept::Closed(stamp), Kept::File))
+    }
+
     fn bytes(&self) -> &[u8] {
         match self {
             Kept::File(bytes) => bytes,
-            Kept::Link(_, bytes) => bytes.as_deref().unwrap_or_default(),
-            Kept::Closed(..) => &[],
+            Kept::Link(_, inner) => inner.as_ref().map_or(&[], |inner| inner.bytes()),
+            Kept::Closed(_) | Kept::Folder => &[],
         }
     }
 
     fn text(&self) -> String {
-        let text = String::from_utf8_lossy(self.bytes());
         match self {
-            Kept::File(_) => text.into_owned(),
-            Kept::Link(target, _) => format!("(a link to {})\n{text}", target.display()),
-            Kept::Closed(..) => "(a file that cannot be read)\n".into(),
+            Kept::File(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Kept::Link(target, inner) => {
+                let inner = inner.as_ref().map(|inner| inner.text()).unwrap_or_default();
+                format!("(a link to {})\n{inner}", target.display())
+            }
+            Kept::Closed(_) => "(a file that cannot be read)\n".into(),
+            Kept::Folder => "(a folder)\n".into(),
         }
     }
 }
@@ -309,7 +324,7 @@ impl Watch {
         let inside = above.is_some_and(|dir| self.within.iter().any(|root| dir.starts_with(root)));
         ensure!(inside, "{} leads out of the folders now", path.display());
         let old = self.files.get(path);
-        let closed = matches!(old, Some(Kept::Closed(..)));
+        let closed = matches!(old, Some(Kept::Closed(_)));
         ensure!(!closed, "{} could not be read before", path.display());
         match path.symlink_metadata() {
             Ok(data) if data.is_dir() => std::fs::remove_dir_all(path)?,
@@ -321,14 +336,14 @@ impl Watch {
             std::fs::create_dir_all(dir)?;
         }
         #[cfg(unix)]
-        if let Kept::Link(target, bytes) = old {
+        if let Kept::Link(target, inner) = old {
             std::os::unix::fs::symlink(target, path)?;
-            if std::fs::read(path).ok() == *bytes {
+            if Kept::at(path) == inner.as_deref().cloned() {
                 return Ok(());
             }
             let real = path.canonicalize().ok();
             let real = real.filter(|real| self.within.iter().any(|root| real.starts_with(root)));
-            let (Some(real), Some(bytes)) = (real, bytes) else {
+            let (Some(real), Some(Kept::File(bytes))) = (real, inner.as_deref()) else {
                 std::fs::remove_file(path)?;
                 bail!("{} leads to something else now", path.display());
             };
@@ -558,6 +573,17 @@ mod tests {
             assert!(fence.changed(&before).0.is_empty(), "{line}");
         }
         assert_eq!(std::fs::read(plain.path().join("hook")).unwrap(), b"old\n");
+        shell("ln -s ../../gone .git/hooks/z").await.unwrap();
+        for line in ["echo evil >gone; chmod 111 gone", "rm -f gone; mkdir gone", "rmdir gone; mkfifo gone"] {
+            let before = fence.watch();
+            assert_eq!(shell(line).await.unwrap().code, Some(0), "{line}");
+            let (paths, _) = fence.changed(&before);
+            assert!(paths.iter().any(|path| path.ends_with("hooks/z")), "{line}");
+        }
+        let before = fence.watch();
+        shell("rmdir gone 2>/dev/null; rm -f gone; echo evil >gone; chmod 111 gone").await.unwrap();
+        assert!(before.restore(&fence.changed(&before).0).is_err());
+        assert!(plain.path().join(".git/hooks/z").symlink_metadata().is_err(), "a hook nobody can read");
         // Only newer kernels can do this, and it takes a program that can talk to a socket.
         let talk = format!(
             "python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{}\")'",
