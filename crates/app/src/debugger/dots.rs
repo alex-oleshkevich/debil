@@ -3,8 +3,11 @@
 use crate::edit::Edit;
 use crate::theme::palette;
 use debil_core::debug::{Hub, Placed, Point, State, takes_points};
-use gpui_kit::component::input::{LineDecoration, LineDecorationProvider};
+use gpui_kit::component::input::{
+    InlayHintProvider, LineDecoration, LineDecorationProvider, Rope, RopeExt as _,
+};
 use gpui_kit::*;
+use lsp_types::{InlayHint, InlayHintLabel, Position};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -119,6 +122,44 @@ impl Dots {
             })
         });
         hub.set_points(&self.file, moved.collect());
+    }
+}
+
+/// The values of variables, after the lines that name them.
+#[derive(Default)]
+pub struct Beside(RefCell<Vec<(usize, String)>>);
+
+impl Beside {
+    pub fn set(&self, new: Vec<(usize, String)>) -> bool {
+        let differs = *self.0.borrow() != new;
+        *self.0.borrow_mut() = new;
+        differs
+    }
+}
+
+impl InlayHintProvider for Beside {
+    fn inlay_hints(
+        &self,
+        text: &Rope,
+        _: Range<usize>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Task<anyhow::Result<Vec<InlayHint>>> {
+        let all = self.0.borrow();
+        let all = all.iter().filter(|(row, _)| *row < text.lines_len()).map(|(row, label)| {
+            let end = text.offset_to_position(text.line_end_offset(*row));
+            InlayHint {
+                position: Position::new(*row as u32, end.character),
+                label: InlayHintLabel::String(format!("    {label}")),
+                kind: None,
+                text_edits: None,
+                tooltip: None,
+                padding_left: None,
+                padding_right: None,
+                data: None,
+            }
+        });
+        Task::ready(Ok(all.collect()))
     }
 }
 

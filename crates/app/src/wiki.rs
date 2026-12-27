@@ -144,7 +144,7 @@ impl Render for WikiView {
                         .test_support()
                         .px_3()
                         .py(px(5.))
-                        .rounded(px(8.))
+                        .rounded(px(6.))
                         .truncate()
                         .when(n == self.page, |this| this.bg(p.fill_hover))
                         .hover(|style| style.bg(p.fill))

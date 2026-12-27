@@ -18,6 +18,7 @@ use debil_core::assist;
 use debil_core::event::Level;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -613,6 +614,8 @@ impl Terminal {
             if let Some(button) = button_code(event.button) {
                 self.report(button, true, event.position, event.modifiers);
             }
+            // The program has a use for the right button of its own.
+            cx.stop_propagation();
             return;
         }
         if event.button != MouseButton::Left {
@@ -1179,7 +1182,7 @@ impl Render for Terminal {
             .absolute()
             .top(px(4.))
             .right(px(8.))
-            .rounded(px(8.))
+            .rounded(px(6.))
             .font_family(cx.theme().font_family.clone())
             .text_sm()
             // Clicks here must not start a selection below.
@@ -1228,11 +1231,11 @@ impl Render for Terminal {
                     )
                     .into_any_element()
             });
-        let view = cx.weak_entity();
+        let (view, menu_of) = (cx.weak_entity(), cx.weak_entity());
         let released = move |event: &MouseUpEvent, _: &mut Window, cx: &mut App| {
             let _ = view.update(cx, |this, _| this.release(event));
         };
-        div()
+        let terminal = div()
             .id("terminal")
             .group("terminal")
             .role(Role::Terminal)
@@ -1321,7 +1324,24 @@ impl Render for Terminal {
                         ),
                 )
             })
-            .child(buttons)
+            .child(buttons);
+        // The menu takes the letters of what it is on.
+        div()
+            .id("terminal-place")
+            .size_full()
+            .font_family(cx.theme().font_family.clone())
+            .child(terminal)
+            .context_menu(move |menu, _, cx| {
+                let Some(this) = menu_of.upgrade().map(|view| view.read(cx)) else {
+                    return menu;
+                };
+                let (chosen, still) = (this.selected().is_some(), this.sender.is_none());
+                menu.menu_with_disabled("Copy", Box::new(CopyText), !chosen)
+                    .menu_with_disabled("Paste", Box::new(PasteText), still)
+                    .separator()
+                    .menu_with_disabled("Add to the message", Box::new(AddToChat), !chosen)
+                    .menu_with_disabled("Describe a command…", Box::new(InlineCommand), still)
+            })
     }
 }
 

@@ -6,24 +6,27 @@ use super::{PauseDebug, RestartDebug, StartDebug, StepInto, StepOut, StepOver, S
 use crate::model::Model;
 use crate::question::prompt_text;
 use crate::terminal::{Terminal, ToChat};
-use crate::theme::{palette, scaled};
-use crate::ui::{busy, quiet, solid, tip, visible};
+use crate::theme::{HEADER, palette, scaled};
+use crate::ui::{busy, quiet, tip, visible};
 use debil_core::debug::plan::Target;
-use debil_core::debug::{Frame, Hub, Look, Points, State, Step, Variable, Voice, targets};
+use debil_core::debug::{
+    Frame, Hub, Look, Points, State, Step, Variable, Voice, is_block, targets,
+};
 use debil_core::event::Level;
 use debil_core::host;
-use debil_core::session::workspace_name;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    h_flex, v_flex,
 };
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -39,6 +42,15 @@ pub enum Wish {
     /// Files are saved first.
     Start,
     Show(PathBuf, u32),
+    /// The program stands there now.
+    Stand(PathBuf, u32),
+    Look,
+    Close,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Frames,
     Console,
 }
 
@@ -62,7 +74,10 @@ pub struct DebugPanel {
     open: HashMap<String, bool>,
     /// The values of the stop before, to tell what is new.
     before: HashMap<String, String>,
-    shut: HashSet<&'static str>,
+    tab: Tab,
+    points_open: bool,
+    /// Worked out once, and gone at the next stop.
+    asked: Option<String>,
     watch: Entity<InputState>,
     console: Entity<Terminal>,
     seen: (u64, u64),
@@ -89,7 +104,7 @@ impl DebugPanel {
             cx.new(|cx| InputState::new(window, cx).placeholder(hint))
         };
         let command = line("Such as python app.py, or cargo run");
-        let watch = line("Add an expression to watch");
+        let watch = line("Evaluate an expression, or add a watch");
         let typed = line("Work out an expression");
         let subscriptions = vec![
             cx.subscribe_in(&command, window, |this, _, event, window, cx| {
@@ -100,6 +115,10 @@ impl DebugPanel {
             cx.subscribe_in(&watch, window, |this, input, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let text = input.read(cx).value().trim().to_owned();
+                    if this.look.state == State::Paused && !text.is_empty() {
+                        this.asked = Some(text);
+                        return this.read(cx);
+                    }
                     input.update(cx, |input, cx| input.set_value("", window, cx));
                     this.watch_for(text, cx);
                 }
@@ -140,7 +159,9 @@ impl DebugPanel {
             found: Found::default(),
             open: HashMap::new(),
             before: HashMap::new(),
-            shut: HashSet::new(),
+            tab: Tab::Frames,
+            points_open: true,
+            asked: None,
             watch,
             console,
             seen: (0, 0),
@@ -236,20 +257,30 @@ impl DebugPanel {
         }
         let at = |look: &Look| (look.state == State::Paused, look.stops, look.frame);
         let (was, is) = (at(&self.look), at(&look));
+        let began = look.is_on() && !self.look.is_on();
+        let failed = look.error.is_some() && self.look.error != look.error;
+        let ended = !look.is_on() && self.look.is_on() && look.error.is_none();
         self.look = look;
+        if began || failed {
+            self.tab = Tab::Frames;
+            (self.ask.clone())(Wish::Look, window, cx);
+        } else if ended {
+            self.tab = Tab::Console;
+        }
         if was != is {
             if is.0 {
                 if was.1 != is.1 {
                     let all = self.found.rows.iter().chain(&self.found.watched);
                     let values = all.map(|r| (r.key.clone(), r.variable.value.clone()));
                     self.before = values.collect();
+                    self.asked = None;
                 }
                 self.read(cx);
                 if let Some(frame) = self.frame()
                     && let Some(path) = frame.path.clone()
                 {
                     let line = frame.line;
-                    (self.ask.clone())(Wish::Show(path, line), window, cx);
+                    (self.ask.clone())(Wish::Stand(path, line), window, cx);
                 }
             } else {
                 self._read = cx.spawn(async move |this, cx| {
@@ -269,13 +300,35 @@ impl DebugPanel {
         self.look.frames.iter().find(|frame| frame.id == id)
     }
 
+    /// What to show at the ends of the lines of a file.
+    pub fn beside(&self, path: &Path, text: &str) -> Vec<(usize, String)> {
+        let frame = self.frame().filter(|_| self.look.state == State::Paused);
+        let Some(frame) = frame.filter(|frame| frame.path.as_deref() == Some(path)) else {
+            return vec![];
+        };
+        let mut inner = true;
+        let local = self.found.rows.iter().take_while(|row| {
+            let here = inner;
+            inner &= !row.group || is_block(&row.variable.name);
+            here || !row.group
+        });
+        let local = local.filter(|row| row.depth == 1 && !row.group && !row.wrong);
+        let local: Vec<_> =
+            local.map(|row| (&*row.variable.name, &*row.variable.value)).collect();
+        values::beside(text, frame.line as usize, &local)
+    }
+
     /// Reads the variables of the call that is looked at.
     fn read(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self.folder.clone().filter(|_| self.look.state == State::Paused) else {
             return;
         };
         let (hub, open) = (self.hub.clone(), self.open.clone());
-        let watched = hub.watched(&folder);
+        let mut watched = hub.watched(&folder);
+        if let Some(asked) = &self.asked {
+            watched.retain(|text| text != asked);
+            watched.insert(0, asked.clone());
+        }
         let runtime = &self.model.read(cx).runtime;
         let found = runtime
             .run(move || async move { values::read(hub, &folder, open, watched).await });
@@ -292,12 +345,14 @@ impl DebugPanel {
         let Some(folder) = self.folder.clone().filter(|_| !text.is_empty()) else {
             return;
         };
+        if self.asked.as_ref() == Some(&text) {
+            self.asked = None;
+        }
         let mut watched = self.hub.watched(&folder);
         if !watched.contains(&text) {
             watched.push(text);
             self.hub.watch_for(&folder, watched);
         }
-        self.shut.remove("Watch");
         self.read(cx);
         cx.notify();
     }
@@ -306,6 +361,10 @@ impl DebugPanel {
         let Some(folder) = &self.folder else {
             return;
         };
+        if self.asked.as_deref() == Some(text) {
+            self.asked = None;
+            return self.read(cx);
+        }
         let mut watched = self.hub.watched(folder);
         watched.retain(|w| w != text);
         self.hub.watch_for(folder, watched);
@@ -352,6 +411,13 @@ impl DebugPanel {
             .update(cx, |model, cx| model.message(Level::Warning, text, cx));
     }
 
+    /// To start again is about the program that runs, which an agent may have chosen.
+    pub fn keep_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.look.is_on() {
+            self.set_command(self.look.command.clone(), window, cx);
+        }
+    }
+
     /// Runs what the line says. Files are saved by now.
     pub fn start(
         &mut self,
@@ -362,7 +428,7 @@ impl DebugPanel {
         let Some(folder) = self.folder.clone() else {
             return;
         };
-        if self.look.is_on() || self.looking {
+        if self.looking {
             return;
         }
         let command = self.command.read(cx).value().trim().to_owned();
@@ -483,41 +549,20 @@ impl DebugPanel {
 
     // ---- How it looks ----
 
-    fn heading(
-        &self,
-        name: &'static str,
-        buttons: Vec<AnyElement>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn heading(&self, name: &'static str, cx: &App) -> Div {
         let p = palette(cx);
-        let shut = self.shut.contains(name);
-        let icon = if shut { IconName::ChevronRight } else { IconName::ChevronDown };
         h_flex()
-            .id(name)
-            .group("heading")
             .flex_none()
             .w_full()
             .h(px(28.))
             .px_2()
             .gap_1()
-            .border_t_1()
+            .border_b_1()
             .border_color(p.line)
             .text_size(scaled(12.))
             .font_medium()
             .text_color(p.soft)
-            .cursor_pointer()
-            .role(Role::Button)
-            .aria_label(name)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.shut.remove(name) {
-                    this.shut.insert(name);
-                }
-                cx.notify();
-            }))
-            .child(Icon::new(icon).xsmall())
-            .child(div().flex_1().child(name))
-            .children(buttons)
-            .into_any_element()
+            .child(div().flex_1().min_w_0().truncate().child(name))
     }
 
     fn note(&self, text: impl Into<SharedString>, cx: &App) -> AnyElement {
@@ -592,6 +637,9 @@ impl DebugPanel {
                     .when(!row.group, |this| this.text_color(p.blue))
                     .child(name),
             )
+            .when(!row.group && !value.is_empty() && !row.variable.name.is_empty(), |this| {
+                this.child(div().flex_none().text_color(p.faint).child("="))
+            })
             .child(
                 div()
                     .flex_1()
@@ -655,27 +703,10 @@ impl DebugPanel {
         .into_any_element()
     }
 
-    fn variables(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut all = vec![self.heading("Variables", vec![], cx)];
-        if self.shut.contains("Variables") {
-            return all;
-        }
-        if self.look.state != State::Paused && self.found.rows.is_empty() {
-            all.push(self.note("They appear when the program stops.", cx));
-        }
-        if let Some(error) = &self.found.error {
-            all.push(self.note(visible(error), cx));
-        }
-        let rows = self.found.rows.iter().enumerate();
-        all.extend(rows.map(|(index, row)| self.variable(index, "variables", row, cx)));
-        all
-    }
-
-    fn watches(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut all = vec![self.heading("Watch", vec![], cx)];
-        if self.shut.contains("Watch") {
-            return all;
-        }
+    fn variables(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let paused = self.look.state == State::Paused;
+        let mut rows = Vec::new();
         if self.found.watched.is_empty() {
             let names = self.folder.as_ref().map(|f| self.hub.watched(f)).unwrap_or_default();
             // Without a value until the program stops.
@@ -695,23 +726,67 @@ impl DebugPanel {
                         path: None,
                     },
                 };
-                all.push(self.variable(index, "watched", &row, cx));
+                rows.push(self.variable(index, "watched", &row, cx));
             }
         }
-        let rows = self.found.watched.iter().enumerate();
-        all.extend(rows.map(|(index, row)| self.variable(index, "watched", row, cx)));
-        all.push(
-            div()
-                .px_2()
-                .py_1()
-                .child(
-                    Input::new(&self.watch)
-                        .xsmall()
-                        .aria_label("Add an expression to watch"),
-                )
-                .into_any_element(),
-        );
-        all
+        let watched = self.found.watched.iter().enumerate();
+        rows.extend(watched.map(|(index, row)| self.variable(index, "watched", row, cx)));
+        if let Some(error) = &self.found.error {
+            rows.push(self.note(visible(error), cx));
+        }
+        let found = self.found.rows.iter().enumerate();
+        rows.extend(found.map(|(index, row)| self.variable(index, "variables", row, cx)));
+        if rows.is_empty() {
+            rows.push(self.note(
+                match self.look.is_on() {
+                    true => "The variables appear when the program stops at a breakpoint.",
+                    false => "Nothing is being debugged.",
+                },
+                cx,
+            ));
+        }
+        let add = quiet("add-watch", cx)
+            .xsmall()
+            .icon(IconName::Plus)
+            .tooltip("Watch it: work it out at every stop")
+            .on_click(cx.listener(|this, _, window, cx| {
+                let text = this.watch.read(cx).value().trim().to_owned();
+                this.watch.update(cx, |input, cx| input.set_value("", window, cx));
+                this.watch_for(text, cx);
+            }));
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h(px(28.))
+                    .px_1()
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        Input::new(&self.watch)
+                            .xsmall()
+                            .appearance(false)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .prefix(
+                                Icon::new(IconName::Calculator)
+                                    .xsmall()
+                                    .text_color(if paused { p.soft } else { p.faint }),
+                            )
+                            .suffix(add)
+                            .aria_label("Evaluate an expression, or add a watch"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("debug-variables")
+                    .flex_1()
+                    .min_h_0()
+                    .py_1()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .into_any_element()
     }
 
     fn call(&self, index: usize, frame: &Frame, cx: &mut Context<Self>) -> AnyElement {
@@ -722,6 +797,7 @@ impl DebugPanel {
         let place = visible(&place.unwrap_or_default());
         let (id, path, line) = (frame.id, frame.path.clone(), frame.line);
         let name = visible(&frame.name);
+        let (one, frames) = (format!("{name} {place}"), self.look.frames.clone());
         h_flex()
             .id(("call", index))
             .flex_none()
@@ -730,7 +806,7 @@ impl DebugPanel {
             .px_3()
             .gap_2()
             .text_size(scaled(12.))
-            .when(on, |this| this.bg(p.fill).font_medium())
+            .when(on, |this| this.bg(p.chosen))
             .hover(|style| style.bg(p.fill))
             .text_color(if frame.dim { p.faint } else { p.text })
             .role(Role::ListItem)
@@ -750,57 +826,80 @@ impl DebugPanel {
                     None => this.say("There is no source for this call.", cx),
                 }
             }))
+            .context_menu(move |menu, _, _| {
+                let (one, frames) = (one.clone(), frames.clone());
+                menu.item(PopupMenuItem::new("Copy this frame").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(one.clone()))
+                }))
+                .item(PopupMenuItem::new("Copy all frames").on_click(move |_, _, cx| {
+                    let lines = frames.iter().map(|frame| match &frame.path {
+                        Some(path) => format!("{} {}:{}", frame.name, host::shown(path), frame.line),
+                        None => frame.name.clone(),
+                    });
+                    let text = lines.collect::<Vec<_>>().join("\n");
+                    cx.write_to_clipboard(ClipboardItem::new_string(text))
+                }))
+            })
             .into_any_element()
     }
 
-    fn calls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut all = vec![self.heading("Calls", vec![], cx)];
-        if self.shut.contains("Calls") {
-            return all;
+    fn calls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let look = &self.look;
+        let name = look.threads.iter().find(|(id, _)| Some(*id) == look.thread);
+        let name = name.map(|(_, name)| visible(name)).unwrap_or_default();
+        let frames = look.frames.iter().enumerate();
+        let mut rows: Vec<_> = frames.map(|(index, frame)| self.call(index, frame, cx)).collect();
+        if rows.is_empty() {
+            rows.push(self.note("Which function called which.", cx));
         }
-        let p = palette(cx);
-        let several = self.look.threads.len() > 1;
-        if !several {
-            let frames = self.look.frames.iter().enumerate();
-            all.extend(frames.map(|(index, frame)| self.call(index, frame, cx)));
-        }
-        for (index, (id, name)) in self.look.threads.iter().enumerate().filter(|_| several) {
-            let (id, on) = (*id, self.look.thread == Some(*id));
-            let icon = if on { IconName::ChevronDown } else { IconName::ChevronRight };
-            all.push(
-                h_flex()
-                    .id(("thread", index))
-                    .flex_none()
-                    .w_full()
-                    .h(px(22.))
-                    .px_2()
-                    .gap_1()
-                    .text_size(scaled(12.))
-                    .text_color(p.soft)
-                    .hover(|style| style.bg(p.fill))
-                    .child(Icon::new(icon).xsmall())
-                    .child(div().min_w_0().truncate().child(visible(name)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(folder) = &this.folder
-                            && let Err(error) = this.hub.thread(folder, id)
-                        {
-                            this.say(format!("{error:#}"), cx);
-                        }
-                    }))
-                    .into_any_element(),
-            );
-            if on {
-                let frames = self.look.frames.iter().enumerate();
-                all.extend(frames.map(|(index, frame)| self.call(index, frame, cx)));
+        let head = match look.threads.len() {
+            0 | 1 => self.heading("Frames", cx).into_any_element(),
+            _ => {
+                let (threads, on, view) = (look.threads.clone(), look.thread, cx.weak_entity());
+                self.heading("", cx)
+                    .child(
+                        quiet("debug-thread", cx)
+                            .xsmall()
+                            .label(name)
+                            .dropdown_caret(true)
+                            .tooltip("Thread")
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for (id, name) in &threads {
+                                    let (id, view) = (*id, view.clone());
+                                    let item = PopupMenuItem::new(visible(name));
+                                    menu = menu.item(item.checked(Some(id) == on).on_click(
+                                        move |_, _, cx| {
+                                            let _ = view.update(cx, |this, cx| {
+                                                let Some(folder) = &this.folder else { return };
+                                                if let Err(error) = this.hub.thread(folder, id) {
+                                                    this.say(format!("{error:#}"), cx);
+                                                }
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu.scrollable(true).max_h(px(420.))
+                            }),
+                    )
+                    .into_any_element()
             }
-        }
-        if all.len() == 1 {
-            all.push(self.note("Which function called which, when the program stops.", cx));
-        }
-        all
+        };
+        v_flex()
+            .size_full()
+            .child(head)
+            .child(
+                v_flex()
+                    .id("debug-frames")
+                    .flex_1()
+                    .min_h_0()
+                    .py_1()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .into_any_element()
     }
 
-    fn breakpoints(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn breakpoints(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let mut buttons = Vec::new();
         if !self.points.is_empty() {
@@ -809,8 +908,7 @@ impl DebugPanel {
                     .xsmall()
                     .icon(IconName::ListX)
                     .tooltip("Remove all")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
+                    .on_click(cx.listener(|this, _, _, _| {
                         for file in this.points.keys() {
                             this.hub.set_points(file, vec![]);
                         }
@@ -818,10 +916,7 @@ impl DebugPanel {
                     .into_any_element(),
             );
         }
-        let mut all = vec![self.heading("Breakpoints", buttons, cx)];
-        if self.shut.contains("Breakpoints") {
-            return all;
-        }
+        let mut all = Vec::new();
         for (index, trap) in self.look.traps.iter().enumerate() {
             let id = trap.id.clone();
             let choice = Checkbox::new(("trap", index))
@@ -926,62 +1021,120 @@ impl DebugPanel {
                     .into_any_element(),
             );
         }
-        if all.len() == 1 {
+        if self.points.is_empty() {
             let text = format!(
                 "Click beside a line number, or press {} in the line.",
                 crate::keys::shown("debil::TogglePoint", cx)
             );
             all.push(self.note(text, cx));
         }
-        all
+        v_flex()
+            .size_full()
+            .child(self.heading("Breakpoints", cx).children(buttons))
+            .child(
+                v_flex()
+                    .id("debug-points")
+                    .flex_1()
+                    .min_h_0()
+                    .py_1()
+                    .overflow_y_scroll()
+                    .children(all),
+            )
+            .into_any_element()
     }
 
-    /// The buttons that move the program.
+    /// Whether all points are off, and a click turns them on.
+    fn muted(&self) -> bool {
+        let mut points = self.points.values().flatten().peekable();
+        points.peek().is_some() && points.all(|point| point.off)
+    }
+
+    fn mute(&mut self) {
+        let off = !self.muted();
+        for (file, mut points) in self.points.clone() {
+            points.iter_mut().for_each(|point| point.off = off);
+            self.hub.set_points(&file, points);
+        }
+    }
+
     fn controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        let paused = self.look.state == State::Paused;
+        let p = palette(cx);
+        let (on, paused) = (self.look.is_on(), self.look.state == State::Paused);
         let running = self.look.state == State::Running;
-        let small = |id: &'static str, icon: IconName, cx: &App| quiet(id, cx).small().icon(icon);
+        let small = |id: &'static str, icon: IconName, color: Hsla, cx: &App| {
+            quiet(id, cx).small().icon(Icon::new(icon).text_color(color))
+        };
+        let live = |on: bool, color: Hsla| if on { color } else { p.faint };
+        let gap = || div().flex_none().w(px(1.)).h(px(16.)).mx_1().bg(p.line);
         h_flex()
+            .flex_none()
             .gap(px(2.))
-            .child(if paused {
-                small("continue", IconName::Play, cx)
+            .child(
+                small("restart", if on { IconName::RotateCw } else { IconName::BugPlay }, p.green, cx)
+                    .tooltip_with_action(
+                        if on { "Start again" } else { "Start debugging" },
+                        &RestartDebug,
+                        None,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.keep_command(window, cx);
+                        (this.ask.clone())(Wish::Start, window, cx)
+                    })),
+            )
+            .child(
+                small("stop", IconName::Square, live(on, p.red), cx)
+                    .tooltip_with_action("Stop", &StopDebug, None)
+                    .disabled(!on)
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+            )
+            .child(gap())
+            .child(
+                small("continue", IconName::StepForward, live(paused, p.green), cx)
                     .tooltip_with_action("Go on", &StartDebug, None)
-                    .on_click(cx.listener(|this, _, _, cx| this.step(Step::Continue, cx)))
-            } else {
-                small("pause", IconName::Pause, cx)
+                    .disabled(!paused)
+                    .on_click(cx.listener(|this, _, _, cx| this.step(Step::Continue, cx))),
+            )
+            .child(
+                small("pause", IconName::Pause, live(running, p.soft), cx)
                     .tooltip_with_action("Pause", &PauseDebug, None)
                     .disabled(!running)
-                    .on_click(cx.listener(|this, _, _, cx| this.step(Step::Pause, cx)))
-            })
+                    .on_click(cx.listener(|this, _, _, cx| this.step(Step::Pause, cx))),
+            )
+            .child(gap())
             .child(
-                small("over", IconName::RedoDot, cx)
+                small("over", IconName::RedoDot, live(paused, p.blue), cx)
                     .tooltip_with_action("Next line", &StepOver, None)
                     .disabled(!paused)
                     .on_click(cx.listener(|this, _, _, cx| this.step(Step::Over, cx))),
             )
             .child(
-                small("into", IconName::ArrowDownToDot, cx)
+                small("into", IconName::ArrowDownToDot, live(paused, p.blue), cx)
                     .tooltip_with_action("Into the call", &StepInto, None)
                     .disabled(!paused)
                     .on_click(cx.listener(|this, _, _, cx| this.step(Step::Into, cx))),
             )
             .child(
-                small("out", IconName::ArrowUpFromDot, cx)
+                small("out", IconName::ArrowUpFromDot, live(paused, p.blue), cx)
                     .tooltip_with_action("Out of the function", &StepOut, None)
                     .disabled(!paused)
                     .on_click(cx.listener(|this, _, _, cx| this.step(Step::Out, cx))),
             )
+            .child(gap())
             .child(
-                small("restart", IconName::RotateCcw, cx)
-                    .tooltip_with_action("Start again", &RestartDebug, None)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        (this.ask.clone())(Wish::Start, window, cx)
-                    })),
+                small("mute", IconName::CircleSlash, p.soft, cx)
+                    .tooltip("Turn all breakpoints off or on")
+                    .selected(self.muted())
+                    .disabled(self.points.is_empty())
+                    .on_click(cx.listener(|this, _, _, _| this.mute())),
             )
             .child(
-                small("stop", IconName::Square, cx)
-                    .tooltip_with_action("Stop", &StopDebug, None)
-                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                small("points", IconName::ListTree, p.soft, cx)
+                    .tooltip("Show or hide the breakpoints")
+                    .selected(self.points_open)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.points_open = !this.points_open;
+                        cx.notify();
+                    })),
             )
             .into_any_element()
     }
@@ -1009,20 +1162,19 @@ impl DebugPanel {
         if let Some(error) = self.look.error.as_deref().map(crate::model::sentence) {
             let missing = self.look.missing.clone();
             return Some(
-                v_flex()
-                    .mx_2()
-                    .mb_2()
-                    .p_2()
+                h_flex()
+                    .flex_none()
+                    .px_3()
+                    .py_1()
                     .gap_2()
-                    .rounded(px(6.))
                     .bg(p.removed)
                     .text_size(scaled(12.))
                     .id("debug-error")
                     .role(Role::Alert)
                     .aria_label(visible(&error))
-                    .child(div().child(visible(&error)))
+                    .child(div().flex_1().min_w_0().child(visible(&error)))
                     .children(missing.map(|id| {
-                        h_flex().child(
+                        h_flex().flex_none().child(
                             Button::new("fetch-debugger")
                                 .xsmall()
                                 .outline()
@@ -1058,6 +1210,11 @@ impl DebugPanel {
                     .into_any_element(),
             );
         }
+        None
+    }
+
+    fn state(&self, cx: &App) -> Option<AnyElement> {
+        let p = palette(cx);
         let text = self.state_text()?;
         let turning = matches!(self.look.state, State::Building | State::Starting);
         let color = match self.look.state {
@@ -1069,15 +1226,14 @@ impl DebugPanel {
         Some(
             h_flex()
                 .id("debug-state")
-                .px_3()
-                .pb_2()
+                .min_w_0()
                 .gap_2()
                 .text_size(scaled(12.))
                 .text_color(color)
                 .role(Role::Status)
                 .aria_label(visible(&text))
                 .when(turning, |this| this.child(busy(px(12.), color)))
-                .child(div().min_w_0().child(visible(&text)))
+                .child(div().min_w_0().truncate().child(visible(&text)))
                 .into_any_element(),
         )
     }
@@ -1090,7 +1246,7 @@ impl DebugPanel {
             .small()
             .icon(IconName::ChevronDown)
             .tooltip("What can be run here")
-            .disabled(targets.is_empty() || on)
+            .disabled(targets.is_empty())
             .dropdown_menu(move |mut menu, _, _| {
                 for target in &targets {
                     let (view, command) = (view.clone(), target.command.clone());
@@ -1108,118 +1264,55 @@ impl DebugPanel {
                 }
                 menu.scrollable(true).max_h(px(420.))
             });
-        v_flex()
-            .flex_none()
-            .p_2()
-            .gap_2()
+        if on {
+            let command = visible(&self.look.command);
+            return div()
+                .id("debug-command")
+                .min_w(px(60.))
+                .max_w(px(280.))
+                .truncate()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(scaled(12.))
+                .text_color(palette(cx).soft)
+                .tooltip(tip(command.clone()))
+                .child(command)
+                .into_any_element();
+        }
+        h_flex()
+            .flex_shrink(1.)
+            .w(px(280.))
+            .min_w(px(90.))
+            .gap(px(2.))
             .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.command)
-                                .small()
-                                .disabled(on)
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .aria_label("What to run"),
-                        ),
-                    )
-                    .child(picks)
-                    .child(
-                        quiet("debug-console", cx)
-                            .small()
-                            .icon(IconName::SquareTerminal)
-                            .tooltip("Show or hide the debug console")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                (this.ask.clone())(Wish::Console, window, cx)
-                            })),
-                    ),
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.command)
+                        .xsmall()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .aria_label("What to run"),
+                ),
             )
-            .child(if on {
-                self.controls(cx)
-            } else {
-                solid("start-debug", cx)
-                    .icon(IconName::Play)
-                    .label("Start debugging")
-                    .tooltip_with_action("Start", &StartDebug, None)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        (this.ask.clone())(Wish::Start, window, cx)
-                    }))
-                    .into_any_element()
-            })
+            .child(picks)
             .into_any_element()
     }
 
-    /// What the program printed, and a line to work out expressions.
-    pub fn console(&self, this: &Entity<Self>, cx: &App) -> AnyElement {
+    fn printed(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
-        let place = self.folder.as_deref().map(workspace_name).unwrap_or_default();
-        let place = match self.folder.as_deref().and_then(host::of) {
-            Some(there) => format!("{place} on {}", there.name()),
-            None => place,
-        };
-        let state = self.state_text().unwrap_or_default();
-        let (clear, close) = (this.clone(), this.clone());
-        let (up, down) = (this.clone(), this.clone());
         v_flex()
             .size_full()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .h(px(28.))
-                    .px_3()
-                    .gap_2()
-                    .text_size(scaled(12.))
-                    .text_color(p.soft)
-                    .child(div().flex_none().font_medium().child("Debug console"))
-                    .child(div().max_w_1_2().truncate().text_color(p.faint).child(visible(&place)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_right()
-                            .text_color(p.faint)
-                            .child(visible(&state)),
-                    )
-                    .child(
-                        quiet("clear-console", cx)
-                            .xsmall()
-                            .icon(IconName::Eraser)
-                            .tooltip("Clear")
-                            .on_click(move |_, _, cx| {
-                                clear.update(cx, |this, _| {
-                                    if let Some(folder) = &this.folder {
-                                        this.hub.clear(folder);
-                                    }
-                                })
-                            }),
-                    )
-                    .child(
-                        quiet("close-console", cx)
-                            .xsmall()
-                            .icon(IconName::X)
-                            .tooltip("Close")
-                            .on_click(move |_, window, cx| {
-                                let ask = close.read(cx).ask.clone();
-                                ask(Wish::Console, window, cx);
-                            }),
-                    ),
-            )
             .child(div().flex_1().min_h_0().child(self.console.clone()))
             .child(
                 h_flex()
                     .flex_none()
                     .px_2()
                     .pb_1()
-                    .capture_action(move |_: &MoveUp, window, cx| {
+                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
                         cx.stop_propagation();
-                        up.update(cx, |this, cx| this.recall(true, window, cx));
-                    })
-                    .capture_action(move |_: &MoveDown, window, cx| {
+                        this.recall(true, window, cx);
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
                         cx.stop_propagation();
-                        down.update(cx, |this, cx| this.recall(false, window, cx));
-                    })
+                        this.recall(false, window, cx);
+                    }))
                     .child(
                         Input::new(&self.line)
                             .small()
@@ -1231,31 +1324,113 @@ impl DebugPanel {
             )
             .into_any_element()
     }
+
+    fn bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let place = self.folder.as_deref().and_then(host::of);
+        let tab = |id: &'static str, tab: Tab, label: &'static str, cx: &mut Context<Self>| {
+            let on = self.tab == tab;
+            quiet(id, cx)
+                .small()
+                .label(label)
+                .selected(on)
+                .when(on, |this| this.font_medium().text_color(p.text))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.tab = tab;
+                    cx.notify();
+                }))
+        };
+        h_flex()
+            .flex_none()
+            .h(HEADER)
+            .px_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(px(2.))
+                    .child(tab("debug-frames-tab", Tab::Frames, "Debugger", cx))
+                    .child(tab("debug-console-tab", Tab::Console, "Console", cx)),
+            )
+            .child(self.controls(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(80.))
+                    .overflow_hidden()
+                    .justify_end()
+                    .children(self.state(cx))
+                    .children(place.map(|there| {
+                        div().pl_2().text_color(p.faint).child(format!("on {}", there.name()))
+                    })),
+            )
+            .child(self.what(cx))
+            .when(self.tab == Tab::Console, |this| {
+                this.child(
+                    quiet("clear-console", cx)
+                        .small()
+                        .icon(IconName::Eraser)
+                        .tooltip("Clear")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            if let Some(folder) = &this.folder {
+                                this.hub.clear(folder);
+                            }
+                        })),
+                )
+            })
+            .child(
+                quiet("close-debugger", cx)
+                    .small()
+                    .icon(IconName::X)
+                    .tooltip("Hide")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        (this.ask.clone())(Wish::Close, window, cx)
+                    })),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for DebugPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut parts = Vec::new();
-        if self.look.is_on() {
-            parts.extend(self.variables(cx));
-        }
-        parts.extend(self.watches(cx));
-        if self.look.is_on() {
-            parts.extend(self.calls(cx));
-        }
-        parts.extend(self.breakpoints(cx));
+        let p = palette(cx);
+        let part = |child: AnyElement, line: bool| {
+            div()
+                .size_full()
+                .when(line, |this| this.border_l_1().border_color(p.line))
+                .child(child)
+        };
+        let body = match self.tab {
+            Tab::Console => self.printed(cx),
+            Tab::Frames => h_resizable("debug-columns")
+                .child(
+                    resizable_panel()
+                        .size(px(220.))
+                        .size_range(px(140.)..px(600.))
+                        .child(part(self.calls(cx), false)),
+                )
+                .child(
+                    resizable_panel()
+                        .size_range(px(160.)..px(4000.))
+                        .child(part(self.variables(cx), true)),
+                )
+                .when(self.points_open, |this| {
+                    this.child(
+                        resizable_panel()
+                            .size(px(220.))
+                            .size_range(px(140.)..px(600.))
+                            .child(part(self.breakpoints(cx), true)),
+                    )
+                })
+                .into_any_element(),
+        };
         v_flex()
             .size_full()
-            .child(self.what(cx))
+            .bg(p.page)
+            .child(self.bar(cx))
             .children(self.status(cx))
-            .child(
-                v_flex()
-                    .id("debug-parts")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(parts),
-            )
+            .child(div().flex_1().min_h_0().child(body))
     }
 }
-

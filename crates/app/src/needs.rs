@@ -138,7 +138,7 @@ impl Shell {
                 .mb(px(6.))
                 .p(px(10.))
                 .gap(px(6.))
-                .rounded(px(8.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(if on { p.orange } else { p.line })
                 .bg(p.card)

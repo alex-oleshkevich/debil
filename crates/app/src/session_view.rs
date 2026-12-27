@@ -330,7 +330,7 @@ impl SessionView {
         let button = div()
             .keep_text_selection("quote-area")
             .occlude()
-            .rounded(px(8.))
+            .rounded(px(6.))
             .border_1()
             .border_color(p.line)
             .bg(p.page)
@@ -741,7 +741,7 @@ impl SessionView {
         match self.blocks.get(index).cloned() {
             Some(Block::Item(item)) if self.marked == Some(index) => div()
                 .w_full()
-                .rounded(px(8.))
+                .rounded(px(6.))
                 .bg(palette(cx).blue.opacity(0.12))
                 .child(self.message(item, cx))
                 .into_any_element(),
@@ -920,7 +920,7 @@ impl SessionView {
                                 let image = img(path.clone())
                                     .max_w(px(220.))
                                     .max_h(px(160.))
-                                    .rounded(px(8.))
+                                    .rounded(px(6.))
                                     .border_1()
                                     .border_color(p.line);
                                 let id = SharedString::from(format!("picture-{index}-{id}"));
@@ -934,7 +934,7 @@ impl SessionView {
                                 .max_w(relative(0.82))
                                 .px(px(14.))
                                 .py(px(8.))
-                                .rounded(px(8.))
+                                .rounded(px(6.))
                                 .bg(p.fill)
                                 .child(SharedString::from(visible(&prompt.text))),
                         )
@@ -1528,7 +1528,7 @@ impl SessionView {
             .id("request")
             .role(Role::Group)
             .aria_label(request.title.clone())
-            .rounded(px(8.))
+            .rounded(px(6.))
             .border_color(p.orange.opacity(0.55))
             .p_4()
             .gap_3()
@@ -1714,7 +1714,7 @@ impl SessionView {
                     let (view, menu_id) = (cx.weak_entity(), id.clone());
                     let more = solid("allow-more", cx)
                         .icon(IconName::ChevronDown)
-                        .rounded(px(8.))
+                        .rounded(px(6.))
                         .accessibility_label("More ways to allow")
                         .dropdown_menu(move |mut menu, _, _| {
                             let item = |label: String, remember| {
@@ -2770,6 +2770,8 @@ impl SessionView {
             .w_full()
             .flex_none()
             .h(HEADER)
+            .border_b_1()
+            .border_color(p.line)
             .pl_4()
             .pr_2()
             .gap_2()
@@ -3348,7 +3350,7 @@ fn findings(view: &WeakEntity<SessionView>, text: &str, cx: &App) -> AnyElement 
     });
     v_flex()
         .w_full()
-        .rounded(px(8.))
+        .rounded(px(6.))
         .border_1()
         .border_color(p.line)
         .children(rows)
@@ -3512,7 +3514,7 @@ impl Render for SessionView {
                 self.composer.clone().into_any_element()
             } else {
                 v_flex()
-                    .rounded(px(8.))
+                    .rounded(px(6.))
                     .bg(p.fill)
                     .p_px()
                     .child(v_flex().py(px(3.)).children(tray))

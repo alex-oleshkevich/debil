@@ -3,7 +3,7 @@
 use crate::keys::{self, Keys};
 use crate::model::{Fetch, Model};
 use crate::shell::{Page, Shell, confirm};
-use crate::theme::palette;
+use crate::theme::{HEADER, palette};
 use crate::ui::*;
 use crate::voice;
 use debil_core::config::{self, Agent, Appearance, Backend, Pace, Settings};
@@ -120,14 +120,10 @@ fn heading(title: &'static str, text: impl Into<SharedString>, cx: &App) -> Div 
         })
 }
 
-/// A card whose rows are divided by lines.
 fn rows(list: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {
     let line = palette(cx).line;
-    card(cx).children(list.into_iter().enumerate().map(|(n, row)| {
-        div()
-            .when(n > 0, |this| this.border_t_1().border_color(line))
-            .child(row)
-    }))
+    let rows = list.into_iter().map(|row| div().border_t_1().border_color(line).child(row));
+    v_flex().w_full().children(rows)
 }
 
 /// Label and explanation on the left, control on the right.
@@ -140,7 +136,6 @@ fn row(
     let detail = detail.into();
     h_flex()
         .w_full()
-        .px_4()
         .py_3()
         .gap_4()
         .child(
@@ -171,8 +166,6 @@ fn short_row(
     h_flex()
         .w_full()
         .min_h(px(40.))
-        .pl_4()
-        .pr_3()
         .py_1()
         .gap_4()
         .child(
@@ -1087,7 +1080,6 @@ impl SettingsView {
                 let (toggle, edit) = (agent.clone(), agent.clone());
                 let (remove, name) = (agent.id.clone(), agent.name.clone());
                 h_flex()
-                    .px_4()
                     .py_3()
                     .gap_3()
                     .child(Icon::new(agent_icon(Some(agent.backend))).text_color(theme.muted_foreground))
@@ -1372,7 +1364,6 @@ impl SettingsView {
         };
         let name = agent.name.clone();
         h_flex()
-            .px_4()
             .py_3()
             .gap_3()
             .child(
@@ -1484,7 +1475,6 @@ impl SettingsView {
         };
         let (words, rest) = in_words(&rule.pattern);
         h_flex()
-            .px_4()
             .py_2()
             .gap_3()
             .child(
@@ -1900,14 +1890,14 @@ impl Render for SettingsView {
                 .tab_index(0)
                 .focus_visible(move |style| style.bg(p.blue.opacity(0.16)))
                 .aria_label(label)
-                .h(px(32.))
-                .px(px(10.))
-                .gap(px(10.))
-                .rounded(px(8.))
-                .when(section == self.section && !finding, |this| {
-                    this.bg(p.fill_hover)
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(8.))
+                .rounded(px(4.))
+                .map(|this| match section == self.section && !finding {
+                    true => this.bg(p.chosen),
+                    false => this.hover(|style| style.bg(p.fill)),
                 })
-                .hover(|style| style.bg(p.fill_hover))
                 .child(Icon::new(icon).small().text_color(p.soft))
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1923,10 +1913,9 @@ impl Render for SettingsView {
             .child(
                 v_flex()
                     .flex_none()
-                    .w(px(280.))
+                    .w(px(240.))
                     .h_full()
                     .p_2()
-                    .gap_px()
                     .bg(p.bar)
                     .border_r_1()
                     .border_color(p.line)
@@ -1959,7 +1948,9 @@ impl Render for SettingsView {
                     .child(
                         h_flex()
                             .flex_none()
-                            .h(px(44.))
+                            .h(HEADER)
+                            .border_b_1()
+                            .border_color(p.line)
                             .px_4()
                             .gap_2()
                             .child(div().text_color(p.soft).child("Settings"))

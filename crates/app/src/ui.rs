@@ -52,12 +52,12 @@ pub fn quiet(id: impl Into<ElementId>, cx: &App) -> Button {
         .hover(p.fill)
         .hover_foreground(p.text)
         .active(p.fill_hover);
-    Button::new(id).custom(look).rounded(px(6.))
+    Button::new(id).small().custom(look).rounded(px(4.))
 }
 
 /// The main button.
 pub fn solid(id: impl Into<ElementId>, _: &App) -> Button {
-    Button::new(id).primary().h(px(28.)).rounded(px(6.))
+    Button::new(id).primary().h(px(28.)).rounded(px(5.))
 }
 
 /// Blue words that do something.
@@ -78,7 +78,7 @@ pub fn link(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) 
 }
 
 /// A key as it is drawn inside a sentence.
-pub fn cap(text: &'static str, cx: &App) -> Div {
+pub fn cap(text: impl Into<SharedString>, cx: &App) -> Div {
     let p = palette(cx);
     div()
         .flex_none()
@@ -88,7 +88,7 @@ pub fn cap(text: &'static str, cx: &App) -> Div {
         .rounded(px(4.))
         .bg(p.fill)
         .text_size(crate::theme::scaled(11.5))
-        .child(text)
+        .child(text.into())
 }
 
 pub fn dot(color: Hsla) -> Div {
@@ -140,7 +140,7 @@ pub fn card(cx: &App) -> Div {
     let p = palette(cx);
     v_flex()
         .w_full()
-        .rounded(px(8.))
+        .rounded(px(6.))
         .border_1()
         .border_color(p.line)
         .bg(p.card)
@@ -384,7 +384,13 @@ pub fn visible_lines(text: &str) -> String {
 
 pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
-    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+    move |window, cx| {
+        // It would cover the menu of what is under the pointer.
+        if window.context_stack().iter().any(|context| context.contains("PopupMenu")) {
+            return cx.new(|_| Empty).into();
+        }
+        Tooltip::new(text.clone()).build(window, cx)
+    }
 }
 
 /// A picture on this computer that text in `cwd` refers to.

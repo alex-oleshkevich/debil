@@ -113,7 +113,7 @@ impl Render for StopWindow {
             .pl_3()
             .pr_2()
             .gap_2()
-            .rounded(px(10.))
+            .rounded(px(6.))
             .border_1()
             .border_color(p.line)
             .bg(p.card)

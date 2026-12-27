@@ -361,6 +361,7 @@ fn answer(name: &str, args: Value) -> Result<Value> {
             host::write(&p, STANDARD.decode(text)?)
         }),
         "create" => tried(args, |(p,): One| host::create(&p)),
+        "create_dir" => tried(args, |(p,): One| host::create_dir(&p)),
         "rename" => tried(args, |(p, to): (PathBuf, PathBuf)| host::rename(&p, &to)),
         "remove" => tried(args, |(p,): One| host::remove(&p)),
         "size" => tried(args, |(p,): One| host::size(&p)),

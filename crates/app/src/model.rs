@@ -2673,6 +2673,7 @@ impl Model {
         }
         let id = id.to_owned();
         let undoing = matches!(what, Back::Undo(_));
+        let part = matches!(what, Back::Part(..));
         let work = cx.background_spawn(async move { what.run() });
         cx.spawn(async move |this, cx| {
             let results = work.await;
@@ -2708,6 +2709,7 @@ impl Model {
                 let what = match (undoing, count) {
                     (true, _) => "Undone.".to_owned(),
                     (_, 0) => "Nothing was put back.".into(),
+                    _ if part => "The part was put back.".into(),
                     (_, 1) => "1 file was put back.".into(),
                     (_, n) => format!("{n} files were put back."),
                 };

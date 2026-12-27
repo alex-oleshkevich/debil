@@ -1579,17 +1579,17 @@ impl Shell {
                     .focus_visible(move |style| style.bg(p.blue.opacity(0.16)))
                     .aria_label(title.clone())
                     .aria_selected(on)
-                    .h(px(28.))
+                    .h(px(24.))
                     .min_w(px(60.))
                     .max_w(px(200.))
                     .pl_3()
                     .pr_1()
                     .gap_1()
-                    .rounded(px(8.))
+                    .rounded(px(4.))
                     .text_size(crate::theme::scaled(13.))
                     .map(|this| {
                         if on {
-                            this.bg(p.card).border_1().border_color(p.line)
+                            this.bg(p.fill_hover)
                         } else {
                             this.text_color(p.soft)
                                 .hover(|style| style.bg(p.fill_hover))
@@ -1659,11 +1659,6 @@ impl Shell {
     /// Search for commands, sessions and files, in the middle of the title bar.
     fn search_field(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = colors(cx);
-        let command = if cfg!(target_os = "macos") {
-            "⌘"
-        } else {
-            "Ctrl"
-        };
         h_flex()
             .id("search")
             .role(Role::Button)
@@ -1671,10 +1666,10 @@ impl Shell {
             .w(px(if narrow { 200. } else { 380. }))
             .flex_shrink(1.)
             .min_w(px(90.))
-            .h(px(26.))
-            .px(px(9.))
+            .h(px(24.))
+            .px(px(8.))
             .gap(px(7.))
-            .rounded(px(6.))
+            .rounded(px(5.))
             .border_1()
             .border_color(p.line)
             .bg(p.bar)
@@ -1689,12 +1684,19 @@ impl Shell {
                     .truncate()
                     .child("Search or run a command"),
             )
-            .child(cap(command, cx))
-            .child(cap("K", cx))
+            .child(cap(crate::keys::shown("debil::OpenPalette", cx), cx))
             // The title bar would take it for a drag of the window.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenPalette), cx))
             .test_support()
+    }
+
+    fn show_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ide {
+            self.set_ide(true, window, cx);
+        }
+        self.editor
+            .update(cx, |editor, cx| editor.show_side(side, window, cx));
     }
 
     fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2262,12 +2264,20 @@ impl Render for Shell {
                 }
                 this.show_beside(Kind::Browser, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &FindInFiles, window, cx| {
+            .on_action(cx.listener(|this, _: &ShowExplorer, window, cx| {
+                this.show_side(Side::Explorer, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowDebugger, window, cx| {
+                let on = !this.ide || !this.editor.read(cx).debug_open;
                 if !this.ide {
                     this.set_ide(true, window, cx);
                 }
-                this.editor
-                    .update(cx, |editor, cx| editor.show_side(Side::Search, window, cx));
+                this.editor.update(cx, |editor, cx| {
+                    editor.show_debugger(on, cx)
+                })
+            }))
+            .on_action(cx.listener(|this, _: &FindInFiles, window, cx| {
+                this.show_side(Side::Search, window, cx)
             }))
             // The keyboard may be elsewhere, such as when these come from a menu.
             .on_action(cx.listener(|this, _: &GoToLine, window, cx| {

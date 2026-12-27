@@ -120,34 +120,36 @@ cargo clippy --all-targets -- -D warnings
 
 ## Keys
 
-All of them can be changed under Settings, Keyboard shortcuts. Use Cmd instead of Ctrl on macOS.
+They follow Zed. All of them can be changed under Settings, Keyboard shortcuts. Use Cmd instead of Ctrl on macOS.
 
 | Key | Action |
 |---|---|
-| Ctrl+K, Ctrl+Shift+P | Search commands, sessions and messages |
+| Ctrl+Shift+P, F1, Ctrl+K | Search commands, sessions and messages |
 | Ctrl+N | New session |
 | Ctrl+T, Ctrl+W | New tab, close tab |
 | Ctrl+P | Open a file by name |
+| Ctrl+Alt+O | Open a folder |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next, previous tab |
 | Ctrl+Shift+N | New window |
-| Alt+Left, Alt+Right, or Ctrl+[ and Ctrl+] | Back, forward |
+| Ctrl+Alt+-, Ctrl+Alt+Shift+-, or Alt+Left and Alt+Right | Back, forward |
 | Ctrl+1 to Ctrl+7 | Agents, Editor, Wiki and the rest of the bar on the left |
 | Alt+J | Next session that waits for you |
-| Ctrl+G | Switch between agents and IDE |
-| Ctrl+Shift+D | Changes |
-| Ctrl+J | Terminal |
+| Ctrl+? | Switch between agents and IDE |
+| Ctrl+Shift+E, Ctrl+Shift+F | Files, find in files |
+| Ctrl+Shift+G | Changes |
+| Ctrl+Shift+D | Debugger |
+| Ctrl+`, Ctrl+J | Terminal |
 | Ctrl+Alt+B | Right side |
 | Ctrl+B | Sidebar |
-| Ctrl+L | Add the selected text to the message |
+| Ctrl+>, Ctrl+L | Add the selected text to the message |
 | Ctrl+I | Describe code or a command |
-| Ctrl+Shift+L | Copy a link to the session |
+| Ctrl+Alt+L | Copy a link to the session |
 | Ctrl+. | Next mode |
-| Ctrl+/ | Models |
-| Alt+Enter, Alt+Shift+Enter, Alt+Backspace | Allow, always allow, reject |
+| Ctrl+Alt+/ | Models |
+| Alt+Shift+A, Alt+Shift+Q, Alt+Shift+X | Allow, always allow, reject |
 | Ctrl+Shift+Backspace | Stop the agent |
-| Ctrl+Shift+E | Mark as done |
+| Ctrl+Alt+D | Mark as done |
 | Alt+Up, Alt+Down | Previous, next session |
-| Ctrl+Shift+F | Find in files |
 | Ctrl+, | Settings |
 
 In the editor:
@@ -155,14 +157,21 @@ In the editor:
 | Key | Action |
 |---|---|
 | Tab, Ctrl+Right | Take the suggestion, or its next word |
-| F12, Shift+F12 | Go to the definition, find uses |
+| F12, Alt+Shift+F12 | Go to the definition, find uses |
 | F2 | Rename |
-| Alt+O, Alt+G | Go to a symbol, go to a line |
+| Ctrl+Shift+O, Ctrl+G | Go to a symbol, go to a line |
 | Ctrl+Alt+V | Paste, fitted to the file |
-| Shift+Alt+F | Format |
+| Ctrl+Shift+I | Format |
+| Ctrl+/ | Turn lines into comments and back |
+| Alt+Up, Alt+Down | Move lines |
+| Ctrl+Alt+Shift+Up, Ctrl+Alt+Shift+Down | Copy lines |
+| Ctrl+Shift+K | Delete lines |
+| F8, Shift+F8 | Next, previous problem |
 | Ctrl+. | Quick fixes on a problem |
 | Ctrl+[, Ctrl+] | Indent less, more |
 | Alt+H, Alt+L | Previous, next file the agent changed |
+| Alt+., Alt+, | Next, previous part of the changes |
+| Alt+Y, Ctrl+Alt+Z | Accept, reject a part |
 | F5, Shift+F5, F9 | Debug or go on, stop, breakpoint |
 | F10, F11, Shift+F11 | Next line, into the call, out of it |
 
@@ -176,7 +185,7 @@ In the terminal most of these go to the shell. Ctrl+I, and Ctrl+L with a selecti
 debil ~/projects/app            # a new session in this folder
 debil me@server:/home/me/app    # on a server
 debil docker:NAME:/work/app     # in a running container
-debil debil://session/ID        # a session, from Ctrl+Shift+L
+debil debil://session/ID        # a session, from Ctrl+Alt+L
 ```
 
 If a window is open, it is used. `debil --mcp` is for agents: the app starts it to hand them its browser and other tools.

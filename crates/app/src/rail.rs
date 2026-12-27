@@ -101,8 +101,8 @@ impl Shell {
             let badge = (place == Place::Agents && waiting > 0).then(|| {
                 div()
                     .absolute()
-                    .top(px(-5.))
-                    .right(px(-11.))
+                    .top(px(-8.))
+                    .right(px(-9.))
                     .min_w(px(16.))
                     .h(px(16.))
                     .px(px(4.))
@@ -119,40 +119,26 @@ impl Shell {
                 n if n > 0 && place == Place::Agents => format!("{label}, {n} waiting for you"),
                 _ => label.to_owned(),
             };
-            v_flex()
+            h_flex()
                 .id(label)
                 .role(Role::Tab)
                 .tab_index(0)
                 .focus_visible(move |style| style.bg(p.blue.opacity(0.16)))
                 .aria_label(name)
                 .aria_selected(on)
-                .w(RAIL - px(12.))
-                .h(px(48.))
-                .items_center()
+                .size(px(32.))
                 .justify_center()
-                .gap(px(3.))
-                .rounded(px(8.))
-                .text_size(px(11.))
-                .line_height(px(14.))
+                .rounded(px(5.))
                 .text_color(if on { p.text } else { p.soft })
-                .map(|this| {
-                    if on {
-                        this.bg(p.page).font_medium()
-                    } else {
-                        this.hover(|style| style.bg(p.fill_hover).text_color(p.text))
-                    }
-                })
+                .when(on, |this| this.bg(p.fill_hover))
+                .hover(|style| style.bg(p.fill_hover).text_color(p.text))
+                .tooltip(tip(label))
                 .child(
                     div()
                         .relative()
-                        .child(
-                            Icon::new(icon)
-                                .size(px(18.))
-                                .when(on, |i| i.text_color(p.blue)),
-                        )
+                        .child(Icon::new(icon).size(px(16.)))
                         .children(badge),
                 )
-                .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.go(place, window, cx)))
                 .test_support()
         };
@@ -165,7 +151,7 @@ impl Shell {
             .h_full()
             .items_center()
             .py(px(6.))
-            .gap(px(2.))
+            .gap(px(4.))
             .bg(p.chrome)
             .border_r_1()
             .border_color(p.line)
@@ -224,17 +210,13 @@ impl Shell {
             .border_color(p.line)
             .text_size(crate::theme::scaled(12.))
             .text_color(p.soft)
-            .child(
+            .children(server.map(|(icon, name)| {
                 h_flex()
                     .px(px(7.))
                     .gap(px(5.))
-                    .child(Icon::new(server.as_ref().map_or(IconName::Laptop, |s| s.0)).xsmall())
-                    .child(
-                        server
-                            .map(|s| s.1)
-                            .map_or("This computer".into(), |name| visible(&name)),
-                    ),
-            )
+                    .child(Icon::new(icon).xsmall())
+                    .child(visible(&name))
+            }))
             .children(left)
             .children(branch.map(|branch| {
                 h_flex()
@@ -272,11 +254,12 @@ impl Shell {
                         .test_support(),
                 )
             })
-            .child(h_flex().px(px(7.)).gap(px(5.)).child(match working {
-                0 => "No agent is working".to_owned(),
-                1 => "1 agent working".to_owned(),
-                n => format!("{n} agents working"),
-            }))
+            .when(working > 0, |this| {
+                this.child(h_flex().px(px(7.)).child(match working {
+                    1 => "1 agent working".to_owned(),
+                    n => format!("{n} agents working"),
+                }))
+            })
             .children(usage.map(|usage| {
                 let text = match usage.window {
                     0 => format!("{} tokens", tokens(usage.context)),
