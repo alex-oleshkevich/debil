@@ -153,6 +153,7 @@ pub struct Shell {
     /// The session in front has to be brought into view in the sidebar.
     pub reveal: bool,
     pub list_scroll: ScrollHandle,
+    tabs_scroll: ScrollHandle,
     sidebar_open: bool,
     /// Groups of the sidebar that are folded.
     pub folded: HashSet<String>,
@@ -211,6 +212,7 @@ impl Shell {
             keeps_tabs: crate::windows::none_open(cx),
             reveal: true,
             list_scroll: ScrollHandle::new(),
+            tabs_scroll: ScrollHandle::new(),
             ide,
             last_work: Page::Home,
             menu_bar: AppMenuBar::new(cx),
@@ -702,6 +704,7 @@ impl Shell {
 
     /// Prepares the current page: loads its views, marks them read and moves the focus.
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs_scroll.scroll_to_item(self.tab);
         if self.ide && !matches!(self.page(), Page::Sessions(_) | Page::Home) {
             self.ide = false;
         }
@@ -1580,7 +1583,8 @@ impl Shell {
                     .aria_label(title.clone())
                     .aria_selected(on)
                     .h(px(24.))
-                    .min_w(px(60.))
+                    .flex_shrink(1.)
+                    .min_w(px(110.))
                     .max_w(px(200.))
                     .pl_3()
                     .pr_1()
@@ -1709,9 +1713,10 @@ impl Shell {
         // Its own cross would close the window without asking.
         #[cfg(not(target_os = "macos"))]
         let bar = bar.on_close_window(|_, window, cx| window.dispatch_action(Box::new(Quit), cx));
-        bar.child(
-            h_flex()
-                .size_full()
+        // Out of the flow, or many tabs would make the bar wider than the window.
+        let row = h_flex()
+                .absolute()
+                .inset_0()
                 .pr_2()
                 .gap(px(2.))
                 .when(!cfg!(target_os = "macos"), |this| {
@@ -1752,6 +1757,7 @@ impl Shell {
                         .pl_2()
                         .gap_1()
                         .overflow_x_scroll()
+                        .track_scroll(&self.tabs_scroll)
                         .children(self.window_tabs(cx)),
                 )
                 .child(self.search_field(narrow, cx))
@@ -1759,8 +1765,8 @@ impl Shell {
                 .child(div().map(|this| match self.tabs.len() {
                     1 => this.flex_1(),
                     _ => this.flex_none().w(px(48.)),
-                })),
-        )
+                }));
+        bar.child(div().relative().size_full().child(row))
     }
 
     #[cfg(unix)]
