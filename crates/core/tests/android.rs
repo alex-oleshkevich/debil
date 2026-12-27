@@ -134,6 +134,9 @@ fn picture(tick: u32, png: bool) -> Vec<u8> {
         false => pixels.into_raw(),
     };
     let (mut format, mut image) = (vec![], vec![]);
+    if is("turned") {
+        bytes(&mut format, 2, &[8, 1]);
+    }
     number(&mut format, 3, width.into());
     number(&mut format, 4, height.into());
     bytes(&mut image, 1, &format);
@@ -188,6 +191,14 @@ async fn serve(
                 3,
                 (started.elapsed() > Duration::from_millis(1500)).into(),
             );
+            let mut settings = vec![];
+            for (key, side) in [("hw.lcd.width", SIZE.0), ("hw.lcd.height", SIZE.1)] {
+                let mut setting = vec![];
+                bytes(&mut setting, 1, key.as_bytes());
+                bytes(&mut setting, 2, side.to_string().as_bytes());
+                bytes(&mut settings, 1, &setting);
+            }
+            bytes(&mut status, 5, &settings);
             send(status)?;
         }
         "getScreenshot" => send(picture(0, true))?,
@@ -312,7 +323,8 @@ fn tests() {
     }
     std::fs::create_dir(dir.join("small.avd")).unwrap();
     std::fs::write(dir.join("small.ini"), "target=android-36\n").unwrap();
-    let config = "hw.keyboard=no\nhw.lcd.width=300\nhw.lcd.height=600\n";
+    // The settings can be wrong about the screen. The emulator itself knows.
+    let config = "hw.keyboard=no\nhw.lcd.width=150\nhw.lcd.height=150\n";
     std::fs::write(dir.join("small.avd/config.ini"), config).unwrap();
     std::fs::write(dir.join("app.apk"), "").unwrap();
     std::fs::write(
@@ -338,7 +350,7 @@ fn small() -> Avd {
         id: "small".into(),
         name: "small".into(),
         version: "API 36".into(),
-        size: SIZE,
+        size: (150, 150),
         keyboard: false,
     }
 }
@@ -401,8 +413,21 @@ async fn what_goes_wrong_is_told(dir: &Path) {
     .await;
     assert!(failure(&hub).await.contains("without a token"));
     std::fs::remove_file(place("no-token")).unwrap();
-    hub.stop("small");
-    stopped().await;
+    // Nobody can use this one, so it does not go on.
+    let file = std::fs::read_dir(running()).unwrap().next().unwrap();
+    let file = file.unwrap().path();
+    let number = number_in(&file);
+    until("it is ended", || {
+        (unsafe { libc::kill(number, 0) } != 0).then_some(())
+    })
+    .await;
+    std::fs::remove_file(file).unwrap();
+}
+
+/// The process that a file is about.
+fn number_in(file: &Path) -> i32 {
+    let name = file.file_stem().unwrap().to_string_lossy();
+    name.trim_start_matches("pid_").parse().unwrap()
 }
 
 async fn an_agent_and_a_person_share_a_device(dir: &Path) {
@@ -410,20 +435,32 @@ async fn an_agent_and_a_person_share_a_device(dir: &Path) {
     let act = |args: Value| {
         let hub: Arc<Hub> = hub.clone();
         async move {
-            let args = hub.settle_on("s", args);
-            hub.act("s", dir, &args).await.map_err(|e| format!("{e:#}"))
+            let args = hub.settle_on("s", dir, args);
+            hub.act("s", &args).await.map_err(|e| format!("{e:#}"))
         }
     };
+    let folders = [dir.to_owned()];
+    let is_free = |session: &str, args: &Value| hub.is_free(session, &folders, args);
     let calls = || std::fs::read_to_string(place("calls")).unwrap_or_default();
 
     // Asked once for a device in a session, and again after the tab was closed.
-    let open = hub.settle_on("s", json!({ "action": "open" }));
+    let open = hub.settle_on("s", dir, json!({ "action": "open" }));
     assert_eq!(open["device"], "small");
-    assert!(!hub.is_free("s", &open) && hub.is_free("s", &json!({ "action": "list" })));
-    hub.allow("s", &hub.settle_on("s", json!({ "action": "list" })));
-    assert!(!hub.is_free("s", &open));
+    assert!(!is_free("s", &open) && is_free("s", &json!({ "action": "list" })));
+    hub.allow("s", &hub.settle_on("s", dir, json!({ "action": "list" })));
+    assert!(!is_free("s", &open));
     hub.allow("s", &open);
-    assert!(hub.is_free("s", &open) && !hub.is_free("other", &open));
+    assert!(is_free("s", &open) && !is_free("other", &open));
+    // A file from somewhere else is another question, also behind a link.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("other.apk"), "").unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), dir.join("link")).unwrap();
+    let install =
+        |path: &str| hub.settle_on("s", dir, json!({ "action": "install", "path": path }));
+    assert!(is_free("s", &install("app.apk")));
+    for path in ["../other.apk", "/tmp/other.apk", "link/other.apk"] {
+        assert!(!is_free("s", &install(path)), "{path}");
+    }
 
     assert!(
         act(json!({ "action": "look" }))
@@ -442,6 +479,7 @@ async fn an_agent_and_a_person_share_a_device(dir: &Path) {
     std::fs::remove_file(place("dark")).unwrap();
     let frame = until("a picture", || hub.screen("s")?.frame).await;
     assert_eq!((frame.width, frame.data.len()), (300, 300 * 600 * 3));
+    assert_eq!(hub.screen("s").unwrap().avd.size, SIZE);
 
     let (text, picture) = act(json!({ "action": "screenshot" })).await.unwrap();
     assert!(
@@ -512,6 +550,38 @@ async fn an_agent_and_a_person_share_a_device(dir: &Path) {
             .contains("There is:")
     );
 
+    // No tab shows it, so only the emulator knows that it was turned.
+    hub.view("s", 1, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(place("turned"), "").unwrap();
+    act(json!({ "action": "swipe", "direction": "up" }))
+        .await
+        .unwrap();
+    std::fs::remove_file(place("turned")).unwrap();
+    assert!(
+        calls().ends_with("sendTouch 10 10 8 234 1 16 172 2 24 1 32 0\n"),
+        "{}",
+        calls()
+    );
+
+    // What one agent does makes the numbers of another one old.
+    hub.open("other", small());
+    let other = |args: Value| {
+        let args = hub.settle_on("other", dir, args);
+        let hub = hub.clone();
+        async move { hub.act("other", &args).await.map_err(|e| format!("{e:#}")) }
+    };
+    other(json!({ "action": "look" })).await.unwrap();
+    act(json!({ "action": "press", "element": 3 }))
+        .await
+        .unwrap();
+    let old = other(json!({ "action": "press", "element": 3 })).await;
+    assert!(old.unwrap_err().contains("Use look again"));
+    act(json!({ "action": "press", "element": 3 }))
+        .await
+        .unwrap();
+    hub.leave("other");
+
     // While a finger of the person is down, the agent waits.
     hub.input(
         "s",
@@ -545,12 +615,24 @@ async fn an_agent_and_a_person_share_a_device(dir: &Path) {
         "the button does not have to wait"
     );
     assert!(!hub.screen("s").unwrap().waiting);
+    let touch = |down| {
+        let (x, y) = (0.5, 0.5);
+        hub.input("s", Input::Touch { x, y, down });
+    };
+    touch(true);
     hub.input("s", Input::Key("back"));
     until("the key", || calls().contains("sendKey").then_some(())).await;
 
-    // Closing the tab leaves the device alone, but the agent has to ask again.
+    // Closing the tab lifts the finger and leaves the device alone, but the agent has to ask
+    // again.
+    let lifted = || calls().matches("8 150 1 16 172 2 24 0 32 0\n").count();
+    let before = lifted();
     hub.leave("s");
-    assert!(hub.screen("s").is_none() && !hub.is_free("s", &open));
+    until("the finger is lifted", || {
+        (lifted() == before + 1).then_some(())
+    })
+    .await;
+    assert!(hub.screen("s").is_none() && !is_free("s", &open));
     assert!(act(json!({ "action": "look" })).await.is_err());
     hub.open("s", small());
     assert!(hub.screen("s").unwrap().phase == Phase::Ready);
@@ -562,13 +644,7 @@ async fn an_agent_and_a_person_share_a_device(dir: &Path) {
         .next()
         .context("it runs")
         .unwrap();
-    let name = pid.file_name().to_string_lossy().into_owned();
-    let number = name
-        .trim_start_matches("pid_")
-        .trim_end_matches(".ini")
-        .parse()
-        .unwrap();
-    unsafe { libc::kill(number, libc::SIGKILL) };
+    unsafe { libc::kill(number_in(&pid.path()), libc::SIGKILL) };
     assert_eq!(failure(&hub).await, "The emulator ended by itself.");
     std::fs::remove_file(pid.path()).unwrap();
     hub.open("s", small());
@@ -577,8 +653,9 @@ async fn an_agent_and_a_person_share_a_device(dir: &Path) {
     })
     .await;
     hub.stop("small");
+    assert!(hub.is_ending("small") && hub.screen("s").unwrap().phase == Phase::Stopping);
     until("the tab is empty", || {
-        hub.screen("s").is_none().then_some(())
+        (hub.screen("s").is_none() && !hub.is_ending("small")).then_some(())
     })
     .await;
     stopped().await;

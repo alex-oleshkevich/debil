@@ -125,6 +125,46 @@ fn frame(message: &[u8]) -> Result<Frame> {
     Ok(frame)
 }
 
+#[derive(Debug, PartialEq)]
+pub struct Status {
+    pub booted: bool,
+    /// The upright screen, in pixels.
+    pub size: Option<(u32, u32)>,
+}
+
+fn status(message: &[u8]) -> Result<Status> {
+    let (mut booted, mut width, mut height) = (false, None, None);
+    for (field, value) in fields(message)? {
+        match (field, value) {
+            (3, Field::Number(n)) => booted = n == 1,
+            (5, Field::Bytes(settings)) => {
+                for (_, setting) in fields(settings)? {
+                    let Field::Bytes(setting) = setting else {
+                        continue;
+                    };
+                    if let [(1, Field::Bytes(key)), (2, Field::Bytes(value))] = fields(setting)?[..]
+                    {
+                        let side = || {
+                            let n: u32 = std::str::from_utf8(value).ok()?.parse().ok()?;
+                            (n > 0).then_some(n)
+                        };
+                        match key {
+                            b"hw.lcd.width" => width = side(),
+                            b"hw.lcd.height" => height = side(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Status {
+        booted,
+        size: width.zip(height),
+    })
+}
+
 #[derive(Clone)]
 pub struct Client {
     requests: h2::client::SendRequest<Cursor<Vec<u8>>>,
@@ -170,6 +210,7 @@ impl Answers {
                     self.buffer.extend_from_slice(&chunk);
                 }
                 None => {
+                    ensure!(self.buffer.is_empty(), "the emulator cut off a message");
                     if let Some(end) = self.body.trailers().await? {
                         check(&end)?;
                     }
@@ -251,9 +292,8 @@ impl Client {
         .await
     }
 
-    pub async fn is_booted(&self) -> Result<bool> {
-        let status = self.call("getStatus", Message::default()).await?;
-        Ok(fields(&status)?.contains(&(3, Field::Number(1))))
+    pub async fn status(&self) -> Result<Status> {
+        status(&self.call("getStatus", Message::default()).await?)
     }
 
     /// A picture whenever the screen changes, no larger than this. Until Android has drawn the
@@ -326,5 +366,29 @@ mod tests {
         assert_eq!(read.data, [7; 1800]);
         assert!(frame(&image.0[..900]).is_err());
         assert!(fields(&[0xff; 12]).is_err());
+    }
+
+    #[test]
+    fn the_size_of_the_screen_is_among_the_settings() {
+        let settings = [
+            ("hw.lcd.height", "480"),
+            ("hw.ramSize", "2G"),
+            ("hw.lcd.width", "320"),
+        ];
+        let settings = settings
+            .iter()
+            .fold(Message::default(), |all, (key, value)| {
+                let one = Message::default()
+                    .bytes(1, key.as_bytes())
+                    .bytes(2, value.as_bytes());
+                all.bytes(1, &one.0)
+            });
+        let told = Message::default().number(3, 1).bytes(5, &settings.0);
+        let expected = Status {
+            booted: true,
+            size: Some((320, 480)),
+        };
+        assert_eq!(status(&told.0).unwrap(), expected);
+        assert_eq!(status(&[]).unwrap().size, None);
     }
 }

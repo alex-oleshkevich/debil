@@ -89,7 +89,6 @@ pub struct Screen {
     pub mark: Option<Mark>,
     /// Grows with the log.
     pub lines: u64,
-    pub crashes: usize,
 }
 
 pub enum Input {
@@ -112,6 +111,8 @@ struct State {
     offered: HashMap<String, usize>,
     allowed: HashSet<(String, String)>,
     live: HashMap<String, Arc<Live>>,
+    /// Devices that are told to stop.
+    ending: HashSet<String>,
     news: Vec<String>,
 }
 
@@ -123,6 +124,8 @@ pub struct Hub {
 
 struct Now {
     phase: Phase,
+    /// The upright screen, in pixels.
+    size: (u32, u32),
     since: Instant,
     client: Option<wire::Client>,
     adb: Option<Adb>,
@@ -131,11 +134,13 @@ struct Now {
     log: log::Log,
     /// When the person last touched it. A finger that is still down has no end.
     touched: Option<Instant>,
-    held: bool,
+    /// The session whose person has a finger down, and where.
+    held: Option<(String, (f32, f32))>,
     waiting: usize,
-    elements: Vec<tree::Element>,
-    /// The size of the last picture an agent got, for the places it names.
-    picture: Option<(u32, u32, u8)>,
+    /// The newest list that the agent of each session got.
+    elements: HashMap<String, Vec<tree::Element>>,
+    /// The size of the last picture it got, for the places it names.
+    pictures: HashMap<String, (u32, u32, u8)>,
     mark: Option<Mark>,
     ours: bool,
 }
@@ -154,6 +159,15 @@ struct Live {
 impl Live {
     fn now(&self) -> MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lifts the finger of a person who cannot do it any more.
+    fn let_go(&self, session: &str) {
+        let mut now = self.now();
+        if let Some((_, (x, y))) = now.held.take_if(|(who, _)| who == session) {
+            now.touched = Some(Instant::now());
+            let _ = self.person.send(Input::Touch { x, y, down: false });
+        }
     }
 
     fn is_given_up(&self) -> bool {
@@ -186,7 +200,7 @@ impl Live {
         at: (f32, f32),
         down: bool,
     ) -> Result<()> {
-        let (width, height) = self.avd.size;
+        let (width, height) = self.now().size;
         let place = |part: f32, side: u32| {
             ((part.clamp(0., 1.) * side as f32).round() as u32).min(side - 1)
         };
@@ -204,7 +218,8 @@ impl Live {
                 self.0.changed.send_replace(());
             }
         }
-        let busy = |now: &Now| now.held || now.touched.is_some_and(|at| at.elapsed() < QUIET);
+        let busy =
+            |now: &Now| now.held.is_some() || now.touched.is_some_and(|at| at.elapsed() < QUIET);
         let mut waiting = None;
         let started = Instant::now();
         loop {
@@ -260,6 +275,7 @@ impl Hub {
                 offered: HashMap::new(),
                 allowed: HashSet::new(),
                 live: HashMap::new(),
+                ending: HashSet::new(),
                 news: vec![],
             }),
             changed: watch::channel(0).0,
@@ -336,7 +352,10 @@ impl Hub {
         let live = self.live(session)?;
         let now = live.now();
         Some(Screen {
-            avd: live.avd.clone(),
+            avd: Avd {
+                size: now.size,
+                ..live.avd.clone()
+            },
             phase: now.phase.clone(),
             since: now.since,
             frame: now.frame.clone(),
@@ -344,7 +363,6 @@ impl Hub {
             waiting: now.waiting > 0,
             mark: now.mark.clone(),
             lines: now.log.turn,
-            crashes: now.log.crashes.len(),
         })
     }
 
@@ -379,7 +397,12 @@ impl Hub {
 
     fn begin(self: &Arc<Self>, session: &str, avd: Avd) -> Arc<Live> {
         let mut state = self.state();
-        state.chosen.insert(session.into(), avd.id.clone());
+        let old = state.chosen.insert(session.into(), avd.id.clone());
+        if let Some(old) = old.filter(|old| *old != avd.id)
+            && let Some(live) = state.live.get(&old)
+        {
+            live.let_go(session);
+        }
         let known = state.live.get(&avd.id);
         if let Some(live) = known.filter(|live| !matches!(live.now().phase, Phase::Failed(_))) {
             let live = live.clone();
@@ -391,6 +414,7 @@ impl Hub {
         let live = Arc::new(Live {
             now: Mutex::new(Now {
                 phase: Phase::Starting,
+                size: avd.size,
                 since: Instant::now(),
                 client: None,
                 adb: None,
@@ -398,10 +422,10 @@ impl Hub {
                 frames: 0,
                 log: log::Log::default(),
                 touched: None,
-                held: false,
+                held: None,
                 waiting: 0,
-                elements: vec![],
-                picture: None,
+                elements: HashMap::new(),
+                pictures: HashMap::new(),
                 mark: None,
                 ours: false,
             }),
@@ -421,6 +445,7 @@ impl Hub {
 
     /// The session has no use for its device any more. The device goes on.
     pub fn leave(&self, session: &str) {
+        self.let_go(session);
         let mut state = self.state();
         state.chosen.remove(session);
         state.offered.remove(session);
@@ -433,6 +458,13 @@ impl Hub {
         });
         drop(state);
         self.touch();
+    }
+
+    /// The tab goes away, maybe with a finger still down.
+    pub fn let_go(&self, session: &str) {
+        if let Some(live) = self.live(session) {
+            live.let_go(session);
+        }
     }
 
     /// How large a tab shows the picture, in pixels. `None` if it does not.
@@ -455,8 +487,8 @@ impl Hub {
         {
             let mut now = live.now();
             now.touched = Some(Instant::now());
-            if let Input::Touch { down, .. } = input {
-                now.held = down;
+            if let Input::Touch { x, y, down } = input {
+                now.held = down.then(|| (session.to_owned(), (x, y)));
             }
             // What the numbers of the agent mean may have changed.
             now.elements.clear();
@@ -494,29 +526,42 @@ impl Hub {
     /// Ends an emulator, wherever it was started.
     pub fn stop(self: &Arc<Self>, avd: &str) {
         let (hub, avd) = (self.clone(), avd.to_owned());
-        let live = self.state().live.get(&avd).cloned();
-        if let Some(live) = &live {
+        let live = {
+            let mut state = self.state();
+            if !state.ending.insert(avd.clone()) {
+                return;
+            }
+            state.live.get(&avd).cloned()
+        };
+        let before = live.as_ref().map(|live| {
             let mut now = live.now();
-            if !matches!(now.phase, Phase::Failed(_)) {
+            let before = now.phase.clone();
+            if !matches!(before, Phase::Failed(_)) {
                 now.phase = Phase::Stopping;
             }
             drop(now);
             live.changed.send_replace(());
-        }
+            before
+        });
         self.touch();
         RUNTIME.spawn(async move {
             let ours = live.as_ref().is_some_and(|live| live.now().ours);
             if let Err(error) = end(&avd, ours).await {
-                if let Some(live) = live {
+                if let (Some(live), Some(before)) = (live, before) {
                     let mut now = live.now();
                     if now.phase == Phase::Stopping {
-                        now.phase = Phase::Ready;
+                        now.phase = before;
                     }
                 }
                 hub.tell(error);
             }
+            hub.state().ending.remove(&avd);
             hub.survey().await;
         });
+    }
+
+    pub fn is_ending(&self, avd: &str) -> bool {
+        self.state().ending.contains(avd)
     }
 
     async fn keep(self: Arc<Self>, live: Arc<Live>, inputs: mpsc::UnboundedReceiver<Input>) {
@@ -553,7 +598,7 @@ impl Hub {
         let sdk = sdk::find();
         let on = |r: &Running| r.avd == live.avd.id;
         let mut child = None;
-        let output = self.logs.join("emulator.log");
+        let output = self.logs.join(format!("{}.log", live.avd.id));
         if !sdk::running().iter().any(on) {
             let emulator = sdk.emulator.context("The Android SDK has no emulator.")?;
             if let Err(obstacle) = sdk::can_run(&emulator).await {
@@ -612,8 +657,11 @@ impl Hub {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             };
             let client = wire::Client::connect(port, &token).await?;
+            let status = client.status().await?;
             {
                 let mut now = live.now();
+                // Not every device has it in its settings.
+                now.size = status.size.unwrap_or(live.avd.size);
                 now.client = Some(client.clone());
                 now.adb = sdk.adb.map(|program| Adb {
                     program,
@@ -638,11 +686,18 @@ impl Hub {
             }
             watched.map(drop)
         };
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             error = ended => Err(error),
             result = work => result,
+        };
+        // Nobody could find one that never told about itself, or use it.
+        if let Some(child) = &mut child
+            && live.now().client.is_none()
+        {
+            let _ = child.kill().await;
         }
+        result
     }
 
     async fn watch_state(&self, live: &Live, client: &wire::Client, pid: i32) -> Result<()> {
@@ -656,11 +711,11 @@ impl Hub {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 ensure!(sdk::is_alive(pid), "The emulator ended by itself.");
             }
-            match client.is_booted().await {
-                Ok(booted) => {
+            match client.status().await {
+                Ok(status) => {
                     missed = 0;
                     let mut now = live.now();
-                    if booted && now.phase == Phase::Booting {
+                    if status.booted && now.phase == Phase::Booting {
                         now.phase = Phase::Ready;
                         drop(now);
                         self.touch();
@@ -703,9 +758,9 @@ impl Hub {
                     frame = pictures.frame() => frame?.context("The emulator sends no picture any more.")?,
                 };
                 // It sends an empty one while nothing was drawn yet.
-                if frame.data.len() == frame.width as usize * frame.height as usize * 3
-                    && !frame.data.is_empty()
-                {
+                let pixels = (frame.width as usize).checked_mul(frame.height as usize);
+                let whole = pixels.and_then(|pixels| pixels.checked_mul(3));
+                if whole == Some(frame.data.len()) && !frame.data.is_empty() {
                     let mut now = live.now();
                     now.frame = Some(Arc::new(frame));
                     now.frames += 1;
@@ -756,7 +811,11 @@ impl Hub {
                         }
                         all.push(more);
                     }
-                    let _turn = live.turn.clone().lock_owned().await;
+                    // A finger that is down has the turn already.
+                    let _turn = match finger {
+                        Some(_) => None,
+                        None => Some(live.turn.clone().lock_owned().await),
+                    };
                     keys::enter(live, client, all).await
                 }
             };

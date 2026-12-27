@@ -73,7 +73,7 @@ pub struct AndroidView {
     crashes: Vec<Crash>,
     /// The log that `lines` were made from.
     seen: Option<u64>,
-    /// Crashes the person has closed the note about.
+    /// The newest crash that the person has closed the note about.
     dismissed: usize,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -195,6 +195,10 @@ impl AndroidView {
             (self.drawn, self.dismissed, self.seen, self.decode) = (0, 0, None, None);
             (self.pressed, self.wheel) = (false, None);
         }
+        let lines = |screen: &Option<Screen>| screen.as_ref().map(|screen| screen.lines);
+        if device(&new) != device(&self.screen) || lines(&new) != lines(&self.screen) {
+            self.crashes = self.hub.crashes(&self.session);
+        }
         if new.as_ref().is_none_or(|screen| screen.frame.is_none())
             && let Some(old) = self.image.take()
         {
@@ -222,7 +226,8 @@ impl AndroidView {
 
     fn read_log(&mut self, cx: &mut Context<Self>) {
         let turn = self.screen.as_ref().map(|screen| screen.lines);
-        if self.seen.is_some() && (self.seen == turn || self.paused) {
+        let hidden = !self.log || self.only_crashes;
+        if hidden || self.seen.is_some() && (self.seen == turn || self.paused) {
             return;
         }
         self.seen = turn;
@@ -248,7 +253,6 @@ impl AndroidView {
             .into_iter()
             .filter(fits)
             .collect();
-        self.crashes = self.hub.crashes(&self.session);
         if !self.lines.is_empty() {
             self.scroll
                 .scroll_to_item(self.lines.len() - 1, ScrollStrategy::Bottom);
@@ -487,6 +491,10 @@ impl AndroidView {
             .child(div().flex_1().min_w_0().truncate().child(text))
     }
 
+    fn dismiss(&mut self) {
+        self.dismissed = self.crashes.last().map_or(0, |crash| crash.number);
+    }
+
     fn notes(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = palette(cx);
         let mut notes = vec![];
@@ -506,7 +514,7 @@ impl AndroidView {
             notes.push(self.note(p.orange, text, cx).into_any_element());
         }
         let crash = self.crashes.iter().rev().find(|crash| crash.mine);
-        if let Some(crash) = crash.filter(|_| self.crashes.len() > self.dismissed) {
+        if let Some(crash) = crash.filter(|crash| crash.number > self.dismissed) {
             let text = format!("{} crashed: {}", visible(&crash.app), visible(&crash.title));
             let sent = crash.clone();
             let note = self
@@ -518,7 +526,7 @@ impl AndroidView {
                         .label("Show")
                         .on_click(cx.listener(|this, _, _, cx| {
                             (this.log, this.only_crashes) = (true, true);
-                            this.dismissed = this.crashes.len();
+                            this.dismiss();
                             cx.notify();
                         })),
                 )
@@ -527,7 +535,7 @@ impl AndroidView {
                         .xsmall()
                         .label("Add to message")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.dismissed = this.crashes.len();
+                            this.dismiss();
                             this.send_crash(&sent, window, cx);
                             cx.notify();
                         })),
@@ -538,7 +546,7 @@ impl AndroidView {
                         .icon(IconName::X)
                         .tooltip("Close")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.dismissed = this.crashes.len();
+                            this.dismiss();
                             cx.notify();
                         })),
                 );
@@ -643,7 +651,6 @@ impl AndroidView {
             .border_1()
             .border_color(p.line)
             .track_focus(&self.focus)
-            .key_context("Page")
             .child(
                 canvas(
                     {
@@ -706,6 +713,7 @@ impl AndroidView {
             ))
         };
         let asks = cx.entity();
+        let shown = self.image.is_some() && !self.is_stopping();
         v_flex()
             .size_full()
             .child(
@@ -731,9 +739,9 @@ impl AndroidView {
                         h_flex()
                             .size_full()
                             .justify_center()
-                            .when(self.image.is_some(), |this| this.child(picture)),
+                            .when(shown, |this| this.child(picture)),
                     )
-                    .when(self.image.is_none(), |this| {
+                    .when(!shown, |this| {
                         this.child(div().absolute().inset_0().child(self.starting(cx)))
                     }),
             )
@@ -764,13 +772,14 @@ impl AndroidView {
             .into_any_element()
     }
 
+    fn is_stopping(&self) -> bool {
+        let screen = self.screen.as_ref();
+        screen.is_some_and(|screen| screen.phase == Phase::Stopping)
+    }
+
     fn starting(&self, cx: &App) -> AnyElement {
         let p = palette(cx);
-        let stopping = self
-            .screen
-            .as_ref()
-            .is_some_and(|s| s.phase == Phase::Stopping);
-        let (title, text) = match stopping {
+        let (title, text) = match self.is_stopping() {
             true => ("Stopping the emulator", ""),
             false => (
                 "Starting the emulator",
@@ -914,7 +923,8 @@ impl AndroidView {
         let startable = overview.obstacle.is_none() && sdk.emulator.is_some();
         let devices = overview.devices.iter().map(|device| {
             let (avd, id) = (device.avd.clone(), device.avd.id.clone());
-            let usable = device.on || startable;
+            let ending = self.hub.is_ending(&id);
+            let usable = !ending && (device.on || startable);
             let action = if device.on { "Open" } else { "Start" };
             row(format!("device-{id}").into())
                 .role(Role::Button)
@@ -923,7 +933,10 @@ impl AndroidView {
                 .focus_visible(move |style| style.bg(p.blue.opacity(0.16)))
                 .child(dot(if device.on { p.green } else { p.edge }))
                 .child(div().flex_1().min_w_0().truncate().child(title(&avd)))
-                .when(device.on, |this| {
+                .when(ending, |this| {
+                    this.child(div().text_color(p.soft).child("stopping"))
+                })
+                .when(device.on && !ending, |this| {
                     this.child(div().text_color(p.soft).child("running")).child(
                         quiet(SharedString::from(format!("stop-{id}")), cx)
                             .xsmall()
@@ -983,7 +996,7 @@ impl AndroidView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.only_crashes = crashes;
                     if crashes {
-                        this.dismissed = this.crashes.len();
+                        this.dismiss();
                     }
                     cx.notify();
                 }))
@@ -1083,8 +1096,7 @@ impl AndroidView {
                     .tooltip("Clear")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.hub.clear_log(&this.session);
-                        (this.dismissed, this.seen) = (0, None);
-                        cx.notify();
+                        this.refilter(cx);
                     })),
             );
         let body = if self.only_crashes {
@@ -1256,9 +1268,7 @@ impl AndroidView {
 
 impl Drop for AndroidView {
     fn drop(&mut self) {
-        if self.pressed || self.wheel.is_some() {
-            self.touch(point(0.5, 0.5), false);
-        }
+        self.hub.let_go(&self.session);
         self.hub.view(&self.session, self.viewer, None);
     }
 }

@@ -92,7 +92,9 @@ fn bounds(node: Node) -> Option<[f32; 4]> {
 
 pub(super) fn read(dump: &str, size: (u32, u32)) -> Result<Vec<Element>> {
     let start = dump.find("<?xml").or_else(|| dump.find("<hierarchy"));
-    let end = dump.rfind("</hierarchy>");
+    let end = dump
+        .rfind("</hierarchy>")
+        .filter(|end| start.is_some_and(|start| start < *end));
     let (Some(start), Some(end)) = (start, end) else {
         if dump.contains("idle state") {
             bail!(

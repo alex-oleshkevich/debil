@@ -2707,7 +2707,7 @@ impl Loop {
             return Ok(("Error: there is no emulator.".into(), true));
         };
         let (session, folder) = (self.spec.session.clone(), self.spec.cwd.clone());
-        let args = &hub.settle_on(&session, args.clone());
+        let args = &hub.settle_on(&session, &folder, args.clone());
         let mut card = android::card(args);
         self.show(&call.id, Body::Tool(card.clone()));
         let action = args["action"].as_str().unwrap_or_default();
@@ -2718,7 +2718,7 @@ impl Loop {
         }
         let need = Need {
             subject: Subject::Tool(android::SUBJECT.into()),
-            free: hub.is_free(&session, args),
+            free: hub.is_free(&session, &self.spec.folders(), args),
             risk: Risk::Unsure,
             title: android::QUESTION.into(),
             reason: String::new(),
@@ -2737,7 +2737,7 @@ impl Loop {
         if self.counter != asked {
             hub.allow(&session, args);
         }
-        let work = hub.act(&session, &folder, args);
+        let work = hub.act(&session, args);
         match stoppable(&mut self.io, &mut self.waiting, work).await? {
             Ok((text, picture)) => {
                 pictures.extend(picture.map(|p| (SCREENSHOT.into(), p)));

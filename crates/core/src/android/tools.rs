@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::event::{Tool, ToolKind};
+use crate::rules::{inside, resolve};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -11,7 +12,7 @@ pub const NAME: &str = "android";
 /// What rules call it: `Tool(Android)`.
 pub const SUBJECT: &str = "Android";
 pub const QUESTION: &str = "Use this Android emulator?";
-const REASON: &str = "Until this session ends or you close the tab, the agent may see its screen and log, press, type, and install and start apps on it.";
+const REASON: &str = "Until this session ends or you close the tab, the agent may see its screen and log, press, type, start apps, and install those from the folders of this session. It asks again for any other file.";
 /// The larger side of a picture for an agent.
 const PICTURE: u32 = 1200;
 /// Listing a screen waits until it stands still.
@@ -102,8 +103,11 @@ impl Hub {
         sdk::find().emulator.is_some()
     }
 
-    /// Names the device that a call is about, so that what is allowed is what is done.
-    pub fn settle_on(&self, session: &str, mut args: Value) -> Value {
+    /// Names the device and the file that a call is about, so that what is allowed is what is done.
+    pub fn settle_on(&self, session: &str, folder: &Path, mut args: Value) -> Value {
+        if let Some(path) = args["path"].as_str().filter(|path| !path.is_empty()) {
+            args["path"] = json!(resolve(folder, Path::new(path)).to_string_lossy());
+        }
         let avds = sdk::avds();
         let wanted = args["device"]
             .as_str()
@@ -129,8 +133,14 @@ impl Hub {
         args
     }
 
-    pub fn is_free(&self, session: &str, args: &Value) -> bool {
+    /// Whether nobody has to be asked. A file from outside the folders of the session is
+    /// another question than the device.
+    pub fn is_free(&self, session: &str, folders: &[PathBuf], args: &Value) -> bool {
         let device = args["device"].as_str().unwrap_or_default().to_owned();
+        let known = |path: &str| folders.iter().any(|dir| inside(dir, Path::new(path)));
+        if args["action"] == "install" && !args["path"].as_str().is_none_or(known) {
+            return false;
+        }
         // Nothing happens on a device that does not exist.
         let exists = sdk::avds().iter().any(|avd| avd.id == device);
         args["action"] == "list"
@@ -150,19 +160,13 @@ impl Hub {
     pub async fn act(
         self: &Arc<Self>,
         session: &str,
-        folder: &Path,
         args: &Value,
     ) -> Result<(String, Option<String>)> {
-        let (hub, session, folder, args) = (
-            self.clone(),
-            session.to_owned(),
-            folder.to_owned(),
-            args.clone(),
-        );
+        let (hub, session, args) = (self.clone(), session.to_owned(), args.clone());
         // Stopping the agent drops this, and with it the work.
         let mut work = JoinSet::new();
         work.spawn_on(
-            async move { hub.work(&session, &folder, &args).await },
+            async move { hub.work(&session, &args).await },
             RUNTIME.handle(),
         );
         work.join_next().await.context("nothing was done")??
@@ -171,7 +175,6 @@ impl Hub {
     async fn work(
         self: &Arc<Self>,
         session: &str,
-        folder: &Path,
         args: &Value,
     ) -> Result<(String, Option<String>)> {
         let action = args["action"].as_str().unwrap_or_default();
@@ -201,14 +204,9 @@ impl Hub {
             }
         };
         let before = live.now().log.total;
-        let (mut text, picture) = self.work_on(&live, folder, action, args).await?;
+        let (mut text, picture) = self.work_on(&live, session, action, args).await?;
         let now = live.now();
-        let new = now
-            .log
-            .total
-            .saturating_sub(before)
-            .min(now.log.crashes.len());
-        for crash in &now.log.crashes[now.log.crashes.len() - new..] {
+        for crash in now.log.crashes.iter().filter(|c| c.number > before) {
             let lines: Vec<&str> = crash.lines.iter().take(20).map(String::as_str).collect();
             text.push_str(&format!(
                 "\n\n{} crashed: {}\n{}",
@@ -247,7 +245,7 @@ impl Hub {
     async fn work_on(
         &self,
         live: &Arc<Live>,
-        folder: &Path,
+        session: &str,
         action: &str,
         args: &Value,
     ) -> Result<(String, Option<String>)> {
@@ -256,38 +254,43 @@ impl Hub {
         if action == "open" {
             ready(live).await?;
             return Ok((
-                format!("{} is open.\n\n{}", live.avd.name, look(live).await?),
+                format!(
+                    "{} is open.\n\n{}",
+                    live.avd.name,
+                    look(live, session).await?
+                ),
                 None,
             ));
         }
         let client = live.client()?;
         if only_looks(action) {
             return match action {
-                "look" => Ok((look(live).await?, None)),
+                "look" => Ok((look(live, session).await?, None)),
                 "screenshot" => {
                     let png = client.png(PICTURE).await?;
-                    live.now().picture = Some((png.width, png.height, png.rotation));
+                    let size = (png.width, png.height, png.rotation);
+                    live.now().pictures.insert(session.into(), size);
                     let data = base64::engine::general_purpose::STANDARD.encode(&png.data);
                     let text = format!("The picture is {} × {} pixels.", png.width, png.height);
                     Ok((text, Some(format!("data:image/png;base64,{data}"))))
                 }
-                "wait" => wait(live, args).await.map(|text| (text, None)),
+                "wait" => wait(live, session, args).await.map(|text| (text, None)),
                 _ => logs(live, args).map(|text| (text, None)),
             };
         }
         let done = match action {
             "press" => {
-                let (at, name, turn) = aimed(live, args).await?;
+                let (area, name, turn) = aimed(live, session, args).await?;
                 let hold = if args["long"] == true { 900 } else { 60 };
-                gesture(live, &client, turn, vec![at], hold).await?;
+                gesture(live, &client, turn, vec![middle(area)], hold).await?;
                 format!("Pressed {name}.")
             }
             "type" => {
                 let text = need("text")?.to_owned();
                 let mut turn = None;
-                if word("name").is_some() || args["element"].is_u64() {
-                    let (at, _, kept) = aimed(live, args).await?;
-                    turn = Some(gesture(live, &client, kept, vec![at], 60).await?);
+                if is_named(args) {
+                    let (area, _, kept) = aimed(live, session, args).await?;
+                    turn = Some(gesture(live, &client, kept, vec![middle(area)], 60).await?);
                     // The field takes nothing before it has the focus.
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
@@ -299,16 +302,21 @@ impl Hub {
                 "Typed.".to_owned()
             }
             "swipe" => {
-                let area = match aim(args).is_empty() {
-                    true => [0.1, 0.2, 0.8, 0.6],
-                    false => element(live, args).await?.area,
+                let direction = need("direction")?;
+                ensure!(
+                    is_named(args) || aim(args).is_empty(),
+                    "swipe takes `name` or `element`, not x and y"
+                );
+                let (area, turn) = match is_named(args) {
+                    false => ([0.1, 0.2, 0.8, 0.6], live.turn().await?),
+                    true => {
+                        let (area, _, turn) = aimed(live, session, args).await?;
+                        (area, turn)
+                    }
                 };
-                let turn = live.turn().await?;
-                let path = way(
-                    area,
-                    need("direction")?,
-                    live.now().frame.as_ref().map_or(0, |f| f.rotation),
-                )?;
+                // Without a tab in front nothing else knows how the device is turned.
+                let rotation = client.png(160).await?.rotation;
+                let path = way(area, direction, rotation)?;
                 gesture(live, &client, turn, path, 16).await?;
                 "Swiped.".to_owned()
             }
@@ -317,17 +325,19 @@ impl Hub {
                 keys::enter(live, &client, vec![Input::Key(keys::known(need("key")?)?)]).await?;
                 "Pressed.".to_owned()
             }
-            "install" => install(live, folder, need("path")?).await?,
+            "install" => install(live, need("path")?).await?,
             "start" => {
                 drop(live.turn().await?);
                 start(live, need("app")?).await?
             }
             _ => bail!("there is no action {action}"),
         };
+        // What the numbers of other agents mean may have changed.
+        live.now().elements.retain(|who, _| who == session);
         if action == "install" {
             return Ok((done, None));
         }
-        let now = match look(live).await {
+        let now = match look(live, session).await {
             Ok(list) => format!("On the screen now:\n{list}"),
             // It was done all the same.
             Err(error) => format!("{error:#}"),
@@ -354,23 +364,24 @@ async fn ready(live: &Live) -> Result<()> {
     }
 }
 
-async fn elements(live: &Live) -> Result<Vec<tree::Element>> {
+async fn elements(live: &Live, session: &str) -> Result<Vec<tree::Element>> {
     let dump = live
         .adb()?
         .ask(&["exec-out", "uiautomator", "dump", "/dev/tty"], LIST)
         .await?;
-    let found = tree::read(&dump, live.avd.size)?;
-    live.now().elements = found.clone();
+    let mut now = live.now();
+    let found = tree::read(&dump, now.size)?;
+    now.elements.insert(session.into(), found.clone());
     Ok(found)
 }
 
-async fn look(live: &Live) -> Result<String> {
-    Ok(tree::list(&elements(live).await?))
+async fn look(live: &Live, session: &str) -> Result<String> {
+    Ok(tree::list(&elements(live, session).await?))
 }
 
-async fn element(live: &Live, args: &Value) -> Result<tree::Element> {
+async fn element(live: &Live, session: &str, args: &Value) -> Result<tree::Element> {
     if let Some(name) = args["name"].as_str().filter(|name| !name.is_empty()) {
-        let elements = elements(live).await?;
+        let elements = elements(live, session).await?;
         let found = tree::find(&elements, name)?.cloned();
         return found.with_context(|| {
             format!(
@@ -383,24 +394,30 @@ async fn element(live: &Live, args: &Value) -> Result<tree::Element> {
         .as_u64()
         .context("`name` or `element` is missing")?;
     let now = live.now();
-    ensure!(
-        !now.elements.is_empty(),
-        "The user has used the screen since the last list. Use look again."
-    );
+    let elements = now
+        .elements
+        .get(session)
+        .context("The screen was used by somebody else since the last list. Use look again.")?;
     let found = usize::try_from(number)
         .ok()
-        .and_then(|n| now.elements.get(n.checked_sub(1)?));
+        .and_then(|n| elements.get(n.checked_sub(1)?));
     found
         .cloned()
         .with_context(|| format!("There is no element {number} in the newest list."))
 }
 
+fn is_named(args: &Value) -> bool {
+    args["name"].as_str().is_some_and(|name| !name.is_empty()) || args["element"].is_u64()
+}
+
+fn middle([x, y, width, height]: [f32; 4]) -> (f32, f32) {
+    (x + width / 2., y + height / 2.)
+}
+
 /// Where to put the finger, and what is there.
-async fn target(live: &Live, args: &Value) -> Result<((f32, f32), String)> {
-    let named =
-        args["name"].as_str().is_some_and(|name| !name.is_empty()) || args["element"].is_u64();
-    let (area, name) = if named {
-        let element = element(live, args).await?;
+async fn target(live: &Live, session: &str, args: &Value) -> Result<([f32; 4], String)> {
+    let (area, name) = if is_named(args) {
+        let element = element(live, session, args).await?;
         let name = format!("{} “{}”", element.kind, element.name);
         (element.area, name.replace(" “”", ""))
     } else {
@@ -409,7 +426,9 @@ async fn target(live: &Live, args: &Value) -> Result<((f32, f32), String)> {
         };
         let (width, height, rotation) = live
             .now()
-            .picture
+            .pictures
+            .get(session)
+            .copied()
             .context("Take a screenshot first: x and y are places in it.")?;
         ensure!(
             (0. ..width.into()).contains(&x) && (0. ..height.into()).contains(&y),
@@ -421,26 +440,29 @@ async fn target(live: &Live, args: &Value) -> Result<((f32, f32), String)> {
         );
         ([x, y, 0., 0.], aim(args))
     };
-    let [x, y, width, height] = area;
     live.now().mark = Some(Mark {
         area,
         name: name.clone(),
         at: Instant::now(),
     });
     live.changed.send_replace(());
-    Ok(((x + width / 2., y + height / 2.), name))
+    Ok((area, name))
 }
 
 /// The same, once the person leaves the screen alone. Listing it takes a while, in which they
 /// may have used it again.
-async fn aimed(live: &Live, args: &Value) -> Result<((f32, f32), String, OwnedMutexGuard<()>)> {
+async fn aimed(
+    live: &Live,
+    session: &str,
+    args: &Value,
+) -> Result<([f32; 4], String, OwnedMutexGuard<()>)> {
     loop {
         drop(live.turn().await?);
         let before = live.now().touched;
-        let (at, name) = target(live, args).await?;
+        let (area, name) = target(live, session, args).await?;
         let turn = live.turn().await?;
         if live.now().touched == before {
-            return Ok((at, name, turn));
+            return Ok((area, name, turn));
         }
     }
 }
@@ -484,7 +506,10 @@ async fn gesture(
     let moving = tokio::spawn(async move {
         let mut done = Ok(());
         for at in &path {
-            done = done.and(live.touch(&client, AGENT, *at, true).await);
+            done = live.touch(&client, AGENT, *at, true).await;
+            if done.is_err() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(pause)).await;
         }
         let last = path.last().copied().unwrap_or_default();
@@ -494,16 +519,16 @@ async fn gesture(
     moving.await?
 }
 
-async fn wait(live: &Live, args: &Value) -> Result<String> {
+async fn wait(live: &Live, session: &str, args: &Value) -> Result<String> {
     let seconds = args["seconds"].as_f64().unwrap_or(10.).clamp(0., 60.);
     let started = Instant::now();
     let over = || started.elapsed().as_secs_f64() >= seconds;
     let Some(name) = args["name"].as_str().filter(|name| !name.is_empty()) else {
         tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
-        return look(live).await;
+        return look(live, session).await;
     };
     loop {
-        let elements = elements(live).await?;
+        let elements = elements(live, session).await?;
         // Several of that name are there as well.
         if !matches!(tree::find(&elements, name), Ok(None)) {
             return Ok(format!("“{name}” is there.\n\n{}", tree::list(&elements)));
@@ -565,8 +590,8 @@ fn logs(live: &Live, args: &Value) -> Result<String> {
     })
 }
 
-async fn install(live: &Live, folder: &Path, path: &str) -> Result<String> {
-    let file = folder.join(path);
+async fn install(live: &Live, path: &str) -> Result<String> {
+    let file = Path::new(path);
     ensure!(
         file.extension().is_some_and(|e| e == "apk"),
         "{path} is not an APK file"
@@ -606,7 +631,10 @@ async fn start(live: &Live, app: &str) -> Result<String> {
     let told = adb
         .shell(&format!("am start -W -n '{activity}'"), 90)
         .await?;
-    ensure!(!told.contains("Error"), "{told}");
+    ensure!(
+        !told.lines().any(|line| line.starts_with("Error")),
+        "{told}"
+    );
     Ok(format!("Started {app}."))
 }
 
