@@ -159,6 +159,11 @@ pub fn palette(cx: &App) -> Palette {
     if cx.theme().is_dark() { *DARK } else { *LIGHT }
 }
 
+/// The colours to draw with on a light or a dark ground, whatever the window has.
+pub fn palette_on(light: bool) -> Palette {
+    if light { *LIGHT } else { *DARK }
+}
+
 /// The theme with the colours a terminal takes from it, on the background that is wanted.
 pub fn with_light(light: bool, cx: &App) -> Theme {
     let mut theme = cx.theme().clone();

@@ -1,7 +1,8 @@
 //! How the debugger sits in the editor.
 
-use super::{DebugPanel, Dots, StartDebug, Wish, edit_point, gutter_menu};
-use crate::editor::{EditorView, SAVING};
+use super::{DebugPanel, Dots, Wish, edit_point, gutter_menu};
+use crate::editor::{Around, EditorView, SAVING};
+use crate::pane::Kind;
 use crate::terminal::ToChat;
 use debil_core::event::Level;
 use debil_core::debug::{Point as Breakpoint, State, Step};
@@ -29,6 +30,7 @@ fn gutter_row(editor: &EditorState, position: Point<Pixels>) -> Option<usize> {
 impl EditorView {
     pub(crate) fn debug_panel(
         model: &Entity<crate::model::Model>,
+        compact: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Entity<DebugPanel>, Subscription) {
@@ -45,7 +47,7 @@ impl EditorView {
             let _ = view.update(cx, |this, cx| this.send_to_chat(text, window, cx));
         });
         let model = model.clone();
-        let panel = cx.new(|cx| DebugPanel::new(model, ask, to_chat, window, cx));
+        let panel = cx.new(|cx| DebugPanel::new(model, compact, ask, to_chat, window, cx));
         let changed = cx.observe(&panel, |this, _, cx| this.show_points(cx));
         (panel, changed)
     }
@@ -56,14 +58,18 @@ impl EditorView {
             // An agent may use the debugger while the person types in another file.
             Wish::Stand(path, line) if self.debug_open && !self.is_typing(window, cx) => {
                 let at = window.focused(cx);
-                let mut files = self.open.iter().map(|file| file.editor.focus_handle(cx));
+                let mut files = (self.open.iter())
+                    .flat_map(|file| [file.editor.focus_handle(cx), file.focus.clone()]);
                 self.quiet = at.is_some_and(|at| at != self.focus && !files.any(|file| file == at));
                 self.open_file(path, Some(line), window, cx);
                 self.quiet = false;
             }
             Wish::Stand(..) => {}
             Wish::Show(path, line) => self.open_file(path, Some(line), window, cx),
-            Wish::Look => self.show_debugger(true, cx),
+            Wish::Look => {
+                self.show_debugger(true, cx);
+                self.tell(Around::Offer(Kind::Debugger), cx);
+            }
             Wish::Close => self.show_debugger(false, cx),
             Wish::Test(command) => self.run_tests(command, false, window, cx),
             Wish::Debug(command) => {
@@ -87,9 +93,17 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Tells the panels beside a session. The IDE view has everything in itself.
+    pub(crate) fn tell(&self, what: Around, cx: &mut Context<Self>) {
+        if self.compact {
+            cx.emit(what);
+        }
+    }
+
     pub(crate) fn show_tests(&mut self, on: bool, cx: &mut Context<Self>) {
         if on {
             self.debug.update(cx, |panel, cx| panel.show_tests(true, cx));
+            self.tell(Around::Open(Kind::Tests), cx);
         }
         self.show_debugger(on, cx);
     }
@@ -98,6 +112,7 @@ impl EditorView {
     pub(crate) fn start_debug(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_debugger(true, cx);
         self.debug.update(cx, |panel, cx| panel.show_tests(false, cx));
+        self.tell(Around::Open(Kind::Debugger), cx);
         self.once_saved(window, cx, |this, window, cx| {
             let near = this.near(cx);
             this.debug.update(cx, |panel, cx| panel.start(near, window, cx))
@@ -111,8 +126,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_debugger(true, cx);
-        self.debug.update(cx, |panel, cx| panel.show_tests(true, cx));
+        self.show_tests(true, cx);
         self.once_saved(window, cx, move |this, window, cx| {
             let tests = this.debug.read(cx).tests().clone();
             tests.update(cx, |tests, cx| {
@@ -151,12 +165,7 @@ impl EditorView {
     }
 
     /// The key that starts also goes on.
-    pub(crate) fn start_or_go_on(
-        &mut self,
-        _: &StartDebug,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn start_or_go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.debug.read(cx).look().state {
             State::Off => self.start_debug(window, cx),
             State::Paused => self.step_debug(Step::Continue, cx),
@@ -209,8 +218,13 @@ impl EditorView {
         cx.notify();
     }
 
-    pub(crate) fn over_gutter(&self, position: Option<Point<Pixels>>, cx: &mut Context<Self>) {
-        let Some(file) = self.open.get(self.active) else {
+    pub(crate) fn over_gutter(
+        &self,
+        path: &Path,
+        position: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.open.iter().find(|file| file.path == path) else {
             return;
         };
         let row = position.and_then(|at| gutter_row(file.editor.read(cx), at));

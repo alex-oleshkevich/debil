@@ -51,6 +51,10 @@ What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [doc
 
 **Beside the session**
 
+- Panels that you arrange as you like: drag a tab to any side, split a group with Ctrl+\, fill the window with one of them. Every open file is
+  a tab of its own, so code can stand next to the conversation, the changes or another file. Terminal, tests and debugger open below the others.
+  The arrangement is kept for each session.
+- The column on the left lists the sessions, the files of the session in front, or what a search found in them.
 - A browser where you can point at an element to talk about it. Agents can use it too: open pages, click, type, read the console.
   Design Mode changes text, colours and spacing on the page and hands the changes to an agent. The developer tools are those of Chrome.
 - An Android emulator that you and the agent use together: a live screen, touches and keys, the log beside it, and a note when an app
@@ -59,7 +63,7 @@ What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [doc
 - Computer use: an agent looks at the screen and uses the mouse and keyboard, after you allow it. It reads
   buttons and fields by name where programs tell them, and can be kept to one program.
 - Terminal apps (TUI) on a screen that you and the agent share: it reads the text and the colours, presses keys, clicks, waits for a text and
-  changes the size. Pick a size such as 80 × 24, switch the background, compare two screens, add chosen cells to the message, or take over.
+  changes the size. Pick a size such as 80 × 24, switch the background, compare two screens, add the screen or chosen cells to the message, or take over.
 - A terminal that turns a description into a command, files with pictures, Mermaid diagrams, PDF, tables and sound, progress.
 - An IDE view with search, inline edits (Ctrl+I) and Tab completion, also away from the cursor, which is off for files in `.gitignore`
   or `.devinignore`. Language servers add errors, completions, go to definition, rename, format and quick fixes; a missing one is
@@ -138,14 +142,15 @@ They follow Zed. All of them can be changed under Settings, Keyboard shortcuts. 
 | Ctrl+Tab, Ctrl+Shift+Tab | Next, previous tab |
 | Ctrl+Shift+N | New window |
 | Ctrl+Alt+-, Ctrl+Alt+Shift+-, or Alt+Left and Alt+Right | Back, forward |
-| Ctrl+1 to Ctrl+7 | Agents, Editor, Wiki and the rest of the bar on the left |
+| Ctrl+1 to Ctrl+7 | Agents, Editor, Wiki and the other places |
 | Alt+J | Next session that waits for you |
 | Ctrl+? | Switch between agents and IDE |
 | Ctrl+Shift+E, Ctrl+Shift+F | Files, find in files |
 | Ctrl+Shift+G | Changes |
 | Ctrl+Shift+D | Debugger |
 | Ctrl+`, Ctrl+J | Terminal |
-| Ctrl+Alt+B | Right side |
+| Ctrl+Alt+B | Panels beside the conversation |
+| Ctrl+\ | Split the group to the right |
 | Ctrl+B | Sidebar |
 | Ctrl+>, Ctrl+L | Add the selected text to the message |
 | Ctrl+I | Describe code or a command |

@@ -17,6 +17,7 @@ mod editor;
 mod editor_pages;
 mod explorer;
 mod fetching;
+mod file_page;
 mod find;
 #[cfg(all(test, feature = "driver"))]
 mod headless;
