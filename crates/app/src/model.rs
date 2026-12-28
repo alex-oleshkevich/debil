@@ -293,7 +293,7 @@ impl Model {
             rules: rules.clone(),
             runtime: runtime.clone(),
         };
-        let (client, mut told) = Client::here(parts, std::env::var_os("DEBIL_LINES").is_some());
+        let (client, mut told) = Client::here(parts, debil_core::calls::as_lines());
         let start = match told.blocking_recv() {
             Some(Told::Start(start)) => start,
             _ => Start::default(),

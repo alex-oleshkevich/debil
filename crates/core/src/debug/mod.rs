@@ -8,12 +8,37 @@ mod hub;
 pub mod plan;
 
 pub use engine::{run, serve};
-pub use hub::{Hub, NAME, QUESTION, Variable, card, definition, is_block, only_looks, subject, targets, tests, told};
+pub use hub::{Hub, NAME, QUESTION, Variable, card, definition, is_block, only_looks, subject, told};
 
+use crate::calls::{calls, same};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+calls! { here:
+    /// What can be run in a folder, and at a line of a file.
+    fn targets(folder: &Path, file: Option<&(PathBuf, u32)>) -> Result<Vec<plan::Target>>;
+
+    /// The command for the test at each line of a file, if there is one.
+    fn tests(folder: &Path, path: &Path, lines: &[u32]) -> Result<Vec<Option<String>>>;
+}
+
+same!(plan::Target);
+
+mod here {
+    use super::*;
+
+    pub fn targets(folder: &Path, file: Option<&(PathBuf, u32)>) -> Result<Vec<plan::Target>> {
+        let file = file.map(|(path, line)| (path.as_path(), *line));
+        Ok(plan::targets(folder, file))
+    }
+
+    pub fn tests(folder: &Path, path: &Path, lines: &[u32]) -> Result<Vec<Option<String>>> {
+        Ok(plan::tests(folder, path, lines))
+    }
+}
 
 /// A place where the program stops, or says something.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -9,7 +9,7 @@ use crate::ui::{agent_icon, visible};
 use crate::*;
 use debil_core::container::Build;
 use debil_core::session::first_line;
-use debil_core::tools;
+use debil_core::search;
 use gpui_kit::assets::IconName;
 
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
@@ -415,7 +415,7 @@ pub fn open_files(
 ) {
     let palette = cx.new(|cx| {
         let dir = folders.first().cloned().unwrap_or_default();
-        let work = cx.background_spawn(async move { tools::files_in(&folders, 50_000) });
+        let work = cx.background_spawn(async move { search::files_in(&folders, 50_000) });
         Palette {
             shell,
             model,

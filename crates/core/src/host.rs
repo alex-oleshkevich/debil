@@ -6,6 +6,9 @@
 //! On the other side runs `debil-server` (see `serve`), which this starts over `ssh` or
 //! `docker exec` and talks to in lines of JSON. It is copied there the first time.
 
+mod files;
+
+use crate::calls::Bytes;
 use crate::event::{Command, Event};
 use crate::provider::SessionSpec;
 use crate::serve::{Down, Start, Up};
@@ -1010,21 +1013,76 @@ fn here(event: Event, host: &Host) -> Event {
 
 // ---- Files ----
 
-pub fn is_dir(path: &Path) -> bool {
-    folder(path).unwrap_or(false)
+crate::calls::calls! { files:
+    /// Whether it is a folder. An error means that the other computer could not be asked.
+    fn folder(path: &Path) -> Result<bool>;
+
+    fn is_file(path: &Path) -> bool;
+
+    /// The same for several, which are all on one computer.
+    fn are_files(paths: &[PathBuf]) -> Vec<bool>;
+
+    fn exists(path: &Path) -> bool;
+
+    /// The real path. On another computer, `~` at the start is the home folder there.
+    fn canonicalize(path: &Path) -> Result<PathBuf>;
+
+    fn content(path: &Path) -> Result<Bytes>;
+
+    fn put(path: &Path, content: &Bytes) -> Result<()>;
+
+    /// Makes an empty file, and the folders it is in.
+    fn create(path: &Path) -> Result<()>;
+
+    fn create_dir(path: &Path) -> Result<()>;
+
+    /// Moves a file or a folder. What is already at the new place stays, and this fails.
+    fn rename(from: &Path, to: &Path) -> Result<()>;
+
+    /// Deletes a file, or a folder with all that is in it. Of a link only the link itself.
+    fn remove(path: &Path) -> Result<()>;
+
+    fn size(path: &Path) -> Result<u64>;
+
+    /// Changes when somebody writes to the file.
+    fn stamp(path: &Path) -> Result<(u64, u64)>;
+
+    /// Names of the folders in a folder, those that start with a dot last.
+    fn folders(path: &Path) -> Result<Vec<String>>;
 }
 
-/// Whether it is a folder. An error means that the other computer could not be asked.
-pub fn folder(path: &Path) -> Result<bool> {
-    match of(path) {
-        Some(host) => host.call("is_dir", (path,)),
-        None => Ok(path.is_dir()),
-    }
+pub fn is_dir(path: &Path) -> bool {
+    folder(path).unwrap_or(false)
 }
 
 /// For a folder that was fine before. One on another computer may not be reachable yet.
 pub fn may_be_dir(path: &Path) -> bool {
     of(path).is_some() || path.is_dir()
+}
+
+pub fn read(path: &Path) -> Result<Vec<u8>> {
+    Ok(content(path)?.0)
+}
+
+pub fn read_to_string(path: &Path) -> Result<String> {
+    Ok(String::from_utf8(read(path)?)?)
+}
+
+/// Creates the folder of the file if needed.
+pub fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    put(path, &Bytes(bytes.as_ref().to_vec()))
+}
+
+/// Copies a file. What is already at the new place stays, and this fails.
+pub fn copy(from: &Path, to: &Path) -> Result<()> {
+    if of(from).is_some() {
+        let bytes = read(from)?;
+        create(to)?;
+        return write(to, bytes);
+    }
+    create(to)?;
+    std::fs::copy(from, to)?;
+    Ok(())
 }
 
 /// What is known about files that a conversation mentions, and what is still being asked.
@@ -1069,15 +1127,13 @@ fn ask_for_files() {
             // Only cleared once all of it is known, so that one thread asks at a time.
             break;
         }
-        let mut by_host: BTreeMap<Host, Vec<PathBuf>> = BTreeMap::new();
+        let mut by_host: BTreeMap<Option<Host>, Vec<PathBuf>> = BTreeMap::new();
         done += paths.len();
         for path in paths {
-            if let Some(host) = of(&path) {
-                by_host.entry(host).or_default().push(path);
-            }
+            by_host.entry(of(&path)).or_default().push(path);
         }
-        for (host, paths) in by_host {
-            let answers: Vec<bool> = host.call("are_files", (&paths,)).unwrap_or_default();
+        for paths in by_host.into_values() {
+            let answers = are_files(&paths);
             let answers = answers.into_iter().chain(std::iter::repeat(false));
             let mut mentioned = MENTIONED.lock().expect("not poisoned");
             for (path, is) in paths.into_iter().zip(answers) {
@@ -1086,147 +1142,6 @@ fn ask_for_files() {
         }
     }
     MENTIONED.lock().expect("not poisoned").asked.clear();
-}
-
-pub fn is_file(path: &Path) -> bool {
-    match of(path) {
-        Some(host) => host.call("is_file", (path,)).unwrap_or(false),
-        None => path.is_file(),
-    }
-}
-
-pub fn exists(path: &Path) -> bool {
-    match of(path) {
-        Some(host) => host.call("exists", (path,)).unwrap_or(false),
-        None => path.exists(),
-    }
-}
-
-/// The real path. On another computer, `~` at the start is the home folder there.
-pub fn canonicalize(path: &Path) -> Result<PathBuf> {
-    match of(path) {
-        Some(host) => (host.call::<PathBuf>("canonicalize", (path,))).map(|p| host.join(p)),
-        None => Ok(path.canonicalize()?),
-    }
-}
-
-pub fn read(path: &Path) -> Result<Vec<u8>> {
-    use base64::Engine as _;
-    let Some(host) = of(path) else {
-        return Ok(std::fs::read(path)?);
-    };
-    let text: String = host.call("read", (path,))?;
-    Ok(base64::engine::general_purpose::STANDARD.decode(text)?)
-}
-
-pub fn read_to_string(path: &Path) -> Result<String> {
-    Ok(String::from_utf8(read(path)?)?)
-}
-
-/// Creates the folder of the file if needed.
-pub fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
-    use base64::Engine as _;
-    if let Some(host) = of(path) {
-        let text = base64::engine::general_purpose::STANDARD.encode(bytes);
-        return host.call("write", (path, text));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    Ok(std::fs::write(path, bytes)?)
-}
-
-/// Makes an empty file, and the folders it is in.
-pub fn create(path: &Path) -> Result<()> {
-    if let Some(host) = of(path) {
-        return host.call("create", (path,));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::File::create_new(path)?;
-    Ok(())
-}
-
-pub fn create_dir(path: &Path) -> Result<()> {
-    if let Some(host) = of(path) {
-        return host.call("create_dir", (path,));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    Ok(std::fs::create_dir(path)?)
-}
-
-/// Copies a file. What is already at the new place stays, and this fails.
-pub fn copy(from: &Path, to: &Path) -> Result<()> {
-    if of(from).is_some() {
-        let bytes = read(from)?;
-        create(to)?;
-        return write(to, bytes);
-    }
-    create(to)?;
-    std::fs::copy(from, to)?;
-    Ok(())
-}
-
-/// Moves a file or a folder. What is already at the new place stays, and this fails.
-pub fn rename(from: &Path, to: &Path) -> Result<()> {
-    if let Some(host) = of(from) {
-        return host.call("rename", (from, to));
-    }
-    if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // On disks that take `A` and `a` for the same name, the other one is this file.
-    let same = || Ok::<_, std::io::Error>(from.canonicalize()? == to.canonicalize()?);
-    if to.symlink_metadata().is_ok() && !same().unwrap_or(false) {
-        bail!("{} already exists", to.display());
-    }
-    Ok(std::fs::rename(from, to)?)
-}
-
-/// Deletes a file, or a folder with all that is in it. Of a link only the link itself.
-pub fn remove(path: &Path) -> Result<()> {
-    if let Some(host) = of(path) {
-        return host.call("remove", (path,));
-    }
-    match path.symlink_metadata()?.is_dir() {
-        true => std::fs::remove_dir_all(path)?,
-        false => std::fs::remove_file(path)?,
-    }
-    Ok(())
-}
-
-pub fn size(path: &Path) -> Result<u64> {
-    match of(path) {
-        Some(host) => host.call("size", (path,)),
-        None => Ok(path.metadata()?.len()),
-    }
-}
-
-/// Changes when somebody writes to the file.
-pub fn stamp(path: &Path) -> Result<(u64, u64)> {
-    if let Some(host) = of(path) {
-        return host.call("stamp", (path,));
-    }
-    let about = path.metadata()?;
-    let since = about.modified()?.duration_since(std::time::UNIX_EPOCH);
-    Ok((since.unwrap_or_default().as_nanos() as u64, about.len()))
-}
-
-/// Names of the folders in a folder, those that start with a dot last.
-pub fn folders(path: &Path) -> Result<Vec<String>> {
-    if let Some(host) = of(path) {
-        return host.call("folders", (path,));
-    }
-    let entries = std::fs::read_dir(path)?.flatten();
-    let mut names: Vec<String> = entries
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort_by_key(|n| (n.starts_with('.'), n.to_lowercase()));
-    Ok(names)
 }
 
 #[cfg(test)]

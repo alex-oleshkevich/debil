@@ -1,19 +1,19 @@
 //! The part that runs on another computer: it does there what a person asks for here.
 //! Lines of JSON come in on stdin and go out on stdout, so it needs no port and no password.
 
-use crate::config::{Agent, data_dir, home};
+use crate::config::{Agent, data_dir};
 use crate::event::{Command, Event, Level, Mode};
 use crate::oauth::Logins;
 use crate::provider::SessionSpec;
 use crate::rules::{Rule, RuleStore};
 use crate::runtime::{Handle, Runtime};
 use crate::store::{Team, Tuning, project_dir, session_dir};
-use crate::{customize, git, host, programs, pull, tools};
+use crate::{customize, debug, git, host, programs, pull, search};
 use anyhow::{Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, to_value};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, from_value, to_value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -324,271 +324,49 @@ fn keep(names: &[PathBuf], pictures: &[String]) -> Vec<PathBuf> {
     names.iter().zip(pictures).filter_map(one).collect()
 }
 
-fn plain<A: DeserializeOwned, R: Serialize>(
-    args: Value,
-    work: impl FnOnce(A) -> R,
-) -> Result<Value> {
-    Ok(to_value(work(serde_json::from_value(args)?))?)
+/// Runs one of the functions in the tables of [`crate::calls`], or one of those below.
+pub(crate) fn answer(name: &str, args: Value) -> Result<Value> {
+    let (module, function) = name.rsplit_once('.').unwrap_or_default();
+    match module.rsplit("::").next().unwrap_or_default() {
+        "customize" => customize::answer(function, args),
+        "debug" => debug::answer(function, args),
+        "git" => git::answer(function, args),
+        "host" => host::answer(function, args),
+        "programs" => programs::answer(function, args),
+        "pull" => pull::answer(function, args),
+        "search" => search::answer(function, args),
+        _ => only_there(name, args),
+    }
 }
 
-fn tried<A: DeserializeOwned, R: Serialize>(
-    args: Value,
-    work: impl FnOnce(A) -> Result<R>,
-) -> Result<Value> {
-    Ok(to_value(work(serde_json::from_value(args)?)?)?)
-}
-
-type One = (PathBuf,);
-type Two = (PathBuf, Option<String>);
-
-/// The functions the app calls for a folder that is here. Each has the name it has there.
-fn answer(name: &str, args: Value) -> Result<Value> {
-    match name {
-        "is_dir" => plain(args, |(p,): One| p.is_dir()),
-        "listens" => plain(args, |(port,): (u16,)| crate::browser::listens(port)),
-        "is_file" => plain(args, |(p,): One| p.is_file()),
-        "are_files" => plain(args, |(paths,): (Vec<PathBuf>,)| {
-            paths.iter().map(|p| p.is_file()).collect::<Vec<_>>()
-        }),
-        "exists" => plain(args, |(p,): One| p.exists()),
-        "canonicalize" => tried(args, |(p,): One| {
-            let path = match p.strip_prefix("/~") {
-                Ok(rest) => home().join(rest),
-                Err(_) => p,
-            };
-            host::canonicalize(&path)
-        }),
-        "read" => tried(args, |(p,): One| Ok(STANDARD.encode(std::fs::read(p)?))),
-        "write" => tried(args, |(p, text): (PathBuf, String)| {
-            host::write(&p, STANDARD.decode(text)?)
-        }),
-        "create" => tried(args, |(p,): One| host::create(&p)),
-        "create_dir" => tried(args, |(p,): One| host::create_dir(&p)),
-        "rename" => tried(args, |(p, to): (PathBuf, PathBuf)| host::rename(&p, &to)),
-        "remove" => tried(args, |(p,): One| host::remove(&p)),
-        "size" => tried(args, |(p,): One| host::size(&p)),
-        "stamp" => tried(args, |(p,): One| host::stamp(&p)),
-        "folders" => tried(args, |(p,): One| host::folders(&p)),
-
-        "programs.start" => plain(args, |(dir, id): (PathBuf, String)| programs::start(&dir, &id)),
-        "programs.offer" => tried(args, |(id,): (String,)| programs::offer(&id)),
-        "programs.fetch" => tried(args, |(offer,): (programs::Offer,)| {
-            programs::fetch(&offer, |_| true)
-        }),
-        "programs.list" => plain(args, |(): ()| programs::list()),
-        "programs.remove" => tried(args, |(id,): (String,)| programs::remove(&id)),
-        "debug.tests" => plain(args, |(d, path, lines): (PathBuf, PathBuf, Vec<u32>)| {
-            crate::debug::plan::tests(&d, &path, &lines)
-        }),
-        "debug.targets" => plain(args, |(d, file): (PathBuf, Option<(PathBuf, u32)>)| {
-            let file = file.as_ref().map(|(path, line)| (path.as_path(), *line));
-            crate::debug::plan::targets(&d, file)
-        }),
-
-        "git.root" => plain(args, |(d,): One| git::root(&d)),
-        "git.store" => plain(args, |(d,): One| git::store(&d)),
-        "git.head" => plain(args, |(d,): One| git::head(&d)),
-        "git.branch" => plain(args, |(d,): One| git::branch(&d)),
-        "git.checkouts" => tried(args, |(d,): One| git::checkouts(&d)),
-        "git.create_worktree" => tried(args, |(d, name): (PathBuf, String)| {
-            git::create_worktree(&d, &data_dir().join("worktrees"), &name)
-        }),
-        "git.changes" => tried(args, |(d, base): Two| git::changes(&d, base.as_deref())),
-        "git.look" => tried(args, |(d, base, max, spaces)| {
-            let (d, base): (PathBuf, Option<String>) = (d, base);
-            git::look(&d, base.as_deref(), max, spaces)
-        }),
-        "git.snapshot" => tried(args, |(d, owner): (PathBuf, String)| {
-            git::snapshot(&d, &owner)
-        }),
-        "git.keep" => tried(args, |(d, owner, trees): (PathBuf, String, Vec<String>)| {
-            let trees: Vec<&str> = trees.iter().map(String::as_str).collect();
-            git::keep(&d, &owner, &trees)
-        }),
-        "git.share" => tried(args, |(d, from, to): (PathBuf, String, String)| {
-            git::share(&d, &from, &to)
-        }),
-        "git.forget" => tried(args, |(d, owner): (PathBuf, String)| {
-            git::forget(&d, &owner)
-        }),
-        "git.drop_worktree" => tried(args, |(d, tree): (PathBuf, git::Worktree)| {
-            git::drop_worktree(&d, &tree)
-        }),
-        "git.restore" => tried(args, |(d, tree, paths)| {
-            let (d, tree): Two = (d, tree);
-            let paths: Option<Vec<String>> = paths;
-            git::restore(&d, tree.as_deref(), paths.as_deref())
-        }),
-        "git.reject" => tried(args, |(d, base, others, paths)| {
-            let (d, base): Two = (d, base);
-            let others: Vec<(String, Option<String>)> = others;
-            let paths: Vec<String> = paths;
-            git::reject(&d, base.as_deref(), &others, &paths)
-        }),
-        "git.undo" => tried(args, |(d, what)| {
-            let d: PathBuf = d;
-            git::undo(&d, &what)
-        }),
-        "git.undo_part" => tried(args, |(d, part)| {
-            let d: PathBuf = d;
-            git::undo_part(&d, &part)
-        }),
-        "git.look_staging" => tried(args, |(d, staged, max, spaces)| {
-            let d: PathBuf = d;
-            git::look_staging(&d, staged, max, spaces)
-        }),
-        "git.index_tree" => tried(args, |(d,): One| git::index_tree(&d)),
-        "git.staged" => tried(args, |(d,): One| git::staged(&d)),
-        "git.stage" => tried(args, |(d, paths, on)| {
-            let (d, paths): (PathBuf, Vec<String>) = (d, paths);
-            git::stage(&d, &paths, on)
-        }),
-        "git.stage_part" => tried(args, |(d, part, on)| {
-            let d: PathBuf = d;
-            git::stage_part(&d, &part, on)
-        }),
-        "git.commit_staged" => tried(args, |(d, text)| {
-            let (d, text): (PathBuf, String) = (d, text);
-            git::commit_staged(&d, &text)
-        }),
-        "git.take_part" => tried(args, |(d, tree, part)| {
-            let (d, tree): Two = (d, tree);
-            git::take_part(&d, tree.as_deref(), &part)
-        }),
-        "git.take_files" => tried(args, |(d, tree, from, paths)| {
-            let (d, tree): Two = (d, tree);
-            let (from, paths): (String, Vec<String>) = (from, paths);
-            git::take_files(&d, tree.as_deref(), &from, &paths)
-        }),
-        "git.differ" => tried(args, |(d, tree, paths): (PathBuf, String, Vec<String>)| {
-            git::differ(&d, &tree, &paths)
-        }),
-        "git.changed_in" => tried(args, |(d, turns): (PathBuf, crate::store::Spans)| {
-            git::changed_in(&d, &turns)
-        }),
-        "git.recent_subjects" => plain(args, |(d,): One| git::recent_subjects(&d)),
-        "git.recent_commits" => plain(args, |(d,): One| git::recent_commits(&d)),
-        "git.touched" => plain(args, |(d, before): (PathBuf, git::Seen)| {
-            git::touched(&d, &before)
-        }),
-        "git.dirty_files" => tried(args, |(d,): One| git::dirty_files(&d)),
-        "git.shelve" => tried(args, |(d, text): (PathBuf, String)| git::shelve(&d, &text)),
-        "git.bring" => tried(args, |(from, base, into): (PathBuf, String, PathBuf)| {
-            git::bring(&from, &base, &into)
-        }),
-        "git.remove_worktree" => tried(args, |(d, path): (PathBuf, PathBuf)| {
-            git::remove_worktree(&d, &path)
-        }),
-        "git.commit" => tried(args, |(d, text, paths)| {
-            let (d, text): (PathBuf, String) = (d, text);
-            let paths: Option<Vec<String>> = paths;
-            git::commit(&d, &text, paths.as_deref())
-        }),
-        "git.remote_head" => plain(args, |(d, remote): (PathBuf, String)| {
-            git::remote_head(&d, &remote)
-        }),
-        "git.remote_url" => plain(args, |(d, remote): (PathBuf, String)| {
-            git::remote_url(&d, &remote)
-        }),
-        "git.new_branch" => tried(args, |(d, name): (PathBuf, String)| {
-            git::new_branch(&d, &name)
-        }),
-        "git.push" => tried(args, |(d, remote, branch): (PathBuf, String, String)| {
-            git::push(&d, &remote, &branch)
-        }),
-        "git.contains" => plain(args, |(d, branch, commit): (PathBuf, String, String)| {
-            git::contains(&d, &branch, &commit)
-        }),
-        "git.is_fetched" => plain(args, |(d, branch): (PathBuf, String)| git::is_fetched(&d, &branch)),
-        "git.switch_to_fetched" => tried(args, |(d, remote, from, branch)| {
-            let (d, remote): (PathBuf, String) = (d, remote);
-            let (from, branch): (String, String) = (from, branch);
-            git::switch_to_fetched(&d, &remote, &from, &branch)
-        }),
-        "git.since" => plain(args, |(d, commit): (PathBuf, String)| git::since(&d, &commit)),
-        "git.remotes" => plain(args, |(d,): One| git::remotes(&d)),
-        "git.ahead" => tried(args, |(d, base): (PathBuf, String)| git::ahead(&d, &base)),
-
-        "tools.files" => plain(args, |(d, max): (PathBuf, usize)| tools::files(&d, max)),
-        "tools.kept_back" => plain(args, |(d, file): (PathBuf, PathBuf)| {
-            tools::kept_back(&d, &file)
-        }),
-        "tools.grep" => tried(args, |(d, args): (PathBuf, Value)| tools::grep(&args, &d)),
-
-        "customize.load" => plain(args, |(d, trusted): (PathBuf, bool)| {
-            customize::load(&d, trusted)
-        }),
-        "customize.set_server_disabled" => tried(args, |(server, off)| {
-            let server: customize::McpServer = server;
-            customize::set_server_disabled(&server, off)
-        }),
-        "customize.keep_out_of_git" => tried(args, |(file,): One| {
-            crate::customize::keep_out_of_git(&file)
-        }),
-        "customize.after_worktree" => plain(args, |(d, tree, trusted)| {
-            let (d, tree): (PathBuf, PathBuf) = (d, tree);
-            customize::after_worktree(&d, &tree, trusted)
-        }),
-
-        "pull.find" => tried(args, |(d,): One| pull::find(&d)),
-        "pull.open" => tried(args, |(d,): One| pull::open(&d)),
-        "pull.log_of" => tried(args, |(d, check)| {
-            let d: PathBuf = d;
-            pull::log_of(&d, &check)
-        }),
-        "pull.default_branch" => plain(args, |(d,): One| pull::default_branch(&d)),
-        "pull.create" => tried(args, |(d, new)| {
-            let d: PathBuf = d;
-            pull::create(&d, &new)
-        }),
-        "pull.merge" => tried(args, |(d, number, how, commit)| {
-            let (d, number): (PathBuf, u64) = (d, number);
-            let (how, commit): (String, String) = (how, commit);
-            pull::merge(&d, number, &how, &commit)
-        }),
-        "pull.change" => tried(args, |(d, number, what): (PathBuf, u64, String)| {
-            pull::change(&d, number, &what)
-        }),
-        "pull.diff" => tried(args, |(d, number): (PathBuf, u64)| pull::diff(&d, number)),
-        "pull.comment" => tried(args, |(d, pull, at, text)| {
-            let (d, at, text): (PathBuf, Option<pull::Place>, String) = (d, at, text);
-            pull::comment(&d, &pull, at.as_ref(), &text)
-        }),
-        "pull.reply" => tried(args, |(d, pull, thread, text)| {
-            let (d, text): (PathBuf, String) = (d, text);
-            pull::reply(&d, &pull, &thread, &text)
-        }),
-        "pull.resolve" => tried(args, |(d, pull, thread, on)| {
-            let d: PathBuf = d;
-            pull::resolve(&d, &pull, &thread, on)
-        }),
-        "pull.rewrite" => tried(args, |(d, pull, thread, note, text)| {
-            let (d, note, text): (PathBuf, String, Option<String>) = (d, note, text);
-            pull::rewrite(&d, &pull, &thread, &note, text.as_deref())
-        }),
-        "pull.submit" => tried(args, |(d, pull, review)| {
-            let d: PathBuf = d;
-            pull::submit(&d, &pull, &review)
-        }),
-        "pull.push" => tried(args, |(d,): One| pull::push(&d)),
-
-        "models" => tried(args, |(start,): (Start,)| {
+/// What the app only asks of another computer, since it does it in its own way here.
+fn only_there(name: &str, args: Value) -> Result<Value> {
+    let file = |id: &str| session_dir(&data_dir(), id);
+    Ok(match name {
+        "listens" => {
+            let (port,): (u16,) = from_value(args)?;
+            to_value(crate::browser::listens(port))?
+        }
+        "models" => {
+            let (start,): (Start,) = from_value(args)?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(crate::provider::probe_models(&start.spec()))
-        }),
-        "session.copy" => tried(args, |(from, to): (String, String)| {
-            let file = |id: &str| session_dir(&data_dir(), id).join("context.json");
-            if file(&from).exists() {
-                host::write(&file(&to), std::fs::read(file(&from))?)?;
+            to_value(runtime.block_on(crate::provider::probe_models(&start.spec()))?)?
+        }
+        "copy session" => {
+            let (from, to): (String, String) = from_value(args)?;
+            let (from, to) = (file(&from), file(&to));
+            let context = from.join("context.json");
+            if context.exists() {
+                host::write(&to.join("context.json"), std::fs::read(context)?)?;
             }
-            let dir = |id: &str| session_dir(&data_dir(), id);
-            crate::store::copy_agents(&dir(&from), &dir(&to))
-        }),
-        "session.delete" => tried(args, |(id,): (String,)| {
-            crate::store::delete_session(&session_dir(&data_dir(), &id))
-        }),
+            to_value(crate::store::copy_agents(&from, &to)?)?
+        }
+        "delete session" => {
+            let (id,): (String,) = from_value(args)?;
+            to_value(crate::store::delete_session(&file(&id))?)?
+        }
         _ => bail!("the server does not know {name}"),
-    }
+    })
 }

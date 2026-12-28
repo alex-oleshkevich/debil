@@ -1,10 +1,14 @@
 //! Rules, skills, subagents, MCP servers, hooks and plugins from the folders Devin uses, so
 //! what is written for one works in the other.
 
+mod here;
+
+use crate::calls::{Far, Placed, calls};
 use crate::config::home;
-use crate::host;
+use crate::host::{self, Host};
 use crate::rules::Effect;
 use crate::store::read_json;
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -1593,63 +1597,41 @@ pub fn plugins_dir() -> PathBuf {
     crate::config::config_dir().join("plugins")
 }
 
-/// Everything that applies in `cwd`. Commands a project brings along are left out until the
-/// person trusts the folder.
-pub fn load(cwd: &Path, trusted: bool) -> Customizations {
-    if let Some(host) = host::of(cwd) {
-        return match host.call::<Customizations>("customize.load", (cwd, trusted)) {
-            Ok(mut found) => {
-                found.each_path(|path| *path = host.join(&*path));
-                found
-            }
-            Err(error) => Customizations {
-                problems: vec![format!("{error:#}")],
-                ..Customizations::default()
-            },
-        };
-    }
-    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.into());
-    let root = crate::git::root(cwd).map_or_else(|| real(cwd), |root| real(&root));
-    // Only a worktree has a file there.
-    let store = root.join(".git").is_file().then(|| crate::git::store(cwd));
-    let origin = store.flatten().filter(|store| store.ends_with(".git"));
-    let origin = origin.and_then(|store| Some(real(store.parent()?)));
-    let mut loader = Loader {
-        trusted,
-        cwd: real(cwd),
-        origin: origin.filter(|o| *o != root),
-        root,
-        ..Loader::default()
-    };
-    let (root, cwd) = (loader.root.clone(), loader.cwd.clone());
-    loader.switches(&Loader::folders(&root, &cwd));
-    loader.user();
-    for plugin in children(&plugins_dir()) {
-        let hidden = plugin
-            .file_name()
-            .is_some_and(|n| n.as_encoded_bytes()[0] == b'.');
-        if plugin.is_dir() && !hidden {
-            loader.plugin(&plugin);
-        }
-    }
-    loader.project();
-    loader.system(&[Path::new("/etc/devin"), Path::new("/etc/windsurf")], 0);
-    let mut found = loader.finish();
-    // A long path hides what is wrong with the file.
-    for problem in &mut found.problems {
-        if let Some(rest) = below(problem, &root) {
-            *problem = rest;
-        } else if let Some(rest) = below(problem, &crate::config::home()) {
-            *problem = format!("~{}{rest}", std::path::MAIN_SEPARATOR);
-        }
-    }
-    found
-}
-
 /// What stands behind the path of a folder.
 fn below(text: &str, dir: &Path) -> Option<String> {
     let rest = text.strip_prefix(&*dir.to_string_lossy())?;
     Some(rest.strip_prefix(['/', '\\'])?.to_owned())
+}
+
+calls! { here:
+    /// Everything that applies in `cwd`. Commands a project brings along are left out until the
+    /// person trusts the folder.
+    fn load(cwd: &Path, trusted: bool) -> Customizations, or |error| Customizations {
+        problems: vec![format!("{error:#}")],
+        ..Customizations::default()
+    };
+
+    /// Runs the `post_setup_worktree` hooks inside a new worktree, as Devin does.
+    fn after_worktree(project: &Path, tree: &Path, trusted: bool) -> Result<()>;
+
+    /// Turns a server off or on, in the file it is defined in if that is one of Devin.
+    fn set_server_disabled(server: &McpServer, disabled: bool) -> Result<()>;
+
+    /// Keeps the personal files of a project out of git, as Devin does.
+    fn keep_out_of_git(file: &Path) -> Result<()>;
+}
+
+impl Placed for &McpServer {
+    fn host(&self) -> Option<Host> {
+        host::of(&self.path)
+    }
+}
+
+impl Far for Customizations {
+    fn at(mut self, host: &Host) -> Self {
+        self.each_path(|path| *path = host.join(&*path));
+        self
+    }
 }
 
 /// The same for a session that works in several folders.
@@ -1659,35 +1641,6 @@ pub fn load_all(cwd: &Path, extra: &[PathBuf], trusted: bool) -> Customizations 
         found.join(load(dir, false));
     }
     found
-}
-
-/// Runs the `post_setup_worktree` hooks inside a new worktree, as Devin does.
-pub fn after_worktree(project: &Path, tree: &Path, trusted: bool) -> Result<(), String> {
-    if let Some(host) = host::of(project) {
-        let done = host.call("customize.after_worktree", (project, tree, trusted));
-        return done.unwrap_or_else(|e| Err(format!("{e:#}")));
-    }
-    let hooks = load(project, trusted).hooks;
-    for hook in hooks.iter().filter(|h| h.event == "post_setup_worktree") {
-        let failed = |why: &str| {
-            Err(format!(
-                "The new worktree was removed again, since its setup hook “{}” failed: {why}",
-                hook.command
-            ))
-        };
-        let extra = [("ROOT_WORKSPACE_PATH", project)];
-        let payload = json!({});
-        let work = run_hook(hook, tree, &payload, &extra);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        match runtime.map_err(|e| e.to_string())?.block_on(work) {
-            Ok((Some(0), ..)) => {}
-            Ok((_, _, error)) => return failed(error.trim()),
-            Err(error) => return failed(&format!("{error:#}")),
-        }
-    }
-    Ok(())
 }
 
 // ---- Plugins ----
@@ -2106,39 +2059,6 @@ fn edit_json(
     }
 }
 
-/// Turns a server off or on, in the file it is defined in if that is one of Devin.
-pub fn set_server_disabled(server: &McpServer, disabled: bool) -> anyhow::Result<()> {
-    if let Some(host) = host::of(&server.path) {
-        return host.call("customize.set_server_disabled", (server, disabled));
-    }
-    let file = server.path.file_name().unwrap_or_default();
-    let ours = ["mcp_config.json", "mcp_config.local.json"].map(|name| file == name);
-    let ours = ours.contains(&true) && !matches!(server.scope, Scope::Plugin(_));
-    let mut off = servers_off();
-    let entry = (server.path.clone(), server.name.clone());
-    let known = off.contains(&entry);
-    off.retain(|e| *e != entry);
-    if !ours && disabled {
-        off.push(entry);
-    }
-    if !ours || known {
-        crate::store::write_json(&crate::config::config_dir().join("servers_off.json"), &off)?;
-    }
-    if !ours {
-        return Ok(());
-    }
-    edit_json(&server.path, |top| {
-        let servers = top.object_value("mcpServers");
-        let entry = servers.and_then(|s| s.object_value(&server.name));
-        let entry = entry.ok_or_else(|| anyhow::anyhow!("{} is not in it", server.name))?;
-        match entry.get("disabled") {
-            Some(old) => old.set_value(disabled.into()),
-            None => drop(entry.append("disabled", disabled.into())),
-        }
-        Ok(())
-    })
-}
-
 /// Adds a server to a config file, which is created if needed.
 pub fn add_server(path: &Path, name: &str, config: &McpConfig) -> anyhow::Result<()> {
     use jsonc_parser::cst::CstInputValue;
@@ -2190,28 +2110,6 @@ pub fn remove_server(server: &McpServer) -> anyhow::Result<()> {
         entry.remove();
         Ok(())
     })
-}
-
-/// Keeps the personal files of a project out of git, as Devin does.
-pub fn keep_out_of_git(file: &Path) -> anyhow::Result<()> {
-    if let Some(host) = host::of(file) {
-        return host.call("customize.keep_out_of_git", (file,));
-    }
-    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
-        return Ok(());
-    };
-    let name = name.to_string_lossy();
-    let ignored = git(&["check-ignore", "--quiet", &name], dir).is_ok();
-    if ignored || crate::git::root(dir).is_none() {
-        return Ok(());
-    }
-    let list = dir.join(".gitignore");
-    let mut text = std::fs::read_to_string(&list).unwrap_or_default();
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(&format!("{name}\n"));
-    Ok(std::fs::write(list, text)?)
 }
 
 // ---- Hooks ----

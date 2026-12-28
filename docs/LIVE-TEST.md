@@ -1,5 +1,17 @@
 # Live test
 
+## One way to files and git, 28 December 2026
+
+The second step of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model, everything as JSON.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Editor | open from the list and by name, save, overwrite, "Save" while closing | someone else changed the file, unsaved text in a file that is closed |
+| Search | text in all files, with the line | |
+| Worktree | a session in a new one, its changes, stage a file, commit | no name for git, which is shown as git says it |
+
+**Not tried in the window:** the same on a server over ssh (`crates/core/tests/host.rs` does that without a window), pull requests.
+
 ## Sessions in a server inside the app, 28 December 2026
 
 The first step of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model. Every request of
