@@ -228,8 +228,17 @@ fn git(dir: &Path, args: &[&str]) {
 
 fn open(root: &Path, way: Way) -> (Client, UnboundedReceiver<Told>, Arc<Runtime>) {
     let runtime = Arc::new(Runtime::new());
+    // Threads of the one before may still be at their end.
+    let start = Instant::now();
+    let store = loop {
+        match Store::open(root.join("data")) {
+            Ok(store) => break store,
+            Err(error) => assert!(start.elapsed() < PATIENCE, "{error:#}"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let parts = Parts {
-        store: Arc::new(Store::open(root.join("data")).unwrap()),
+        store: Arc::new(store),
         rules: Arc::new(RuleStore::load(root.join("rules.json"))),
         runtime: runtime.clone(),
         rest: None,
