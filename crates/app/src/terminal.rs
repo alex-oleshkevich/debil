@@ -366,6 +366,9 @@ impl Terminal {
         if let Some(stage) = &mut self.stage {
             stage.theme = crate::theme::with_light(look.light, cx);
             self.grid = Grid { columns: look.size.columns, lines: look.size.rows };
+            if look.end.is_some() && stage.hint == Hint::Shown {
+                stage.hint = Hint::Told;
+            }
             stage.look = look;
         }
         cx.notify();
@@ -714,6 +717,11 @@ impl Terminal {
         self.quote(text.trim_end(), &colours, window, cx);
     }
 
+    /// Somebody tries to select text in a program that takes the mouse.
+    pub fn needs_shift(&self) -> bool {
+        self.stage.as_ref().is_some_and(|stage| stage.hint == Hint::Shown)
+    }
+
     pub fn has_selection(&self) -> bool {
         self.selected().is_some()
     }
@@ -846,15 +854,19 @@ impl Terminal {
 
     /// Whether the program wants the mouse. Shift keeps it for selecting.
     fn follows_mouse(&self, position: Point<Pixels>, modifiers: Modifiers) -> bool {
+        !modifiers.shift
+            && self.reaches(position)
+            && self.term.lock().mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// Around the screen of an app there is nothing it could know of, and after its end nobody is there.
+    fn reaches(&self, position: Point<Pixels>) -> bool {
         let area = size(
             self.cell.width * self.grid.columns as f32,
             self.cell.height * self.grid.lines as f32,
         );
-        // Around the screen of an app there is nothing it could know of.
         let over = self.stage.is_none() || self.held_down || Bounds::new(self.origin, area).contains(&position);
-        over && !modifiers.shift
-            && !self.is_over()
-            && self.term.lock().mode().intersects(TermMode::MOUSE_MODE)
+        over && !self.is_over()
     }
 
     /// The app has ended. Its screen stays to be read.
@@ -984,7 +996,7 @@ impl Terminal {
                 (false, true) => "\x1bOB",
                 (false, false) => "\x1b[B",
             };
-            if mode.contains(TermMode::ALTERNATE_SCROLL) {
+            if mode.contains(TermMode::ALTERNATE_SCROLL) && self.reaches(event.position) {
                 self.send(key.repeat(count).into_bytes());
             }
         } else {
@@ -1402,7 +1414,6 @@ impl Render for Terminal {
         );
         // A terminal app has a button for this below its screen.
         let selected = self.stage.is_none() && self.has_selection();
-        let hint = self.stage.as_ref().is_some_and(|stage| stage.hint == Hint::Shown) && !self.is_over();
         let buttons = h_flex()
             .absolute()
             .top(px(4.))
@@ -1412,10 +1423,8 @@ impl Render for Terminal {
             .text_sm()
             // Clicks here must not start a selection below.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when(hint || selected, |this| this.bg(p.card).border_1().border_color(p.line))
-            .when(hint, |this| this.px_2().text_color(p.soft).child("Hold Shift to select text"))
             .when(selected, |this| {
-                this.child(
+                this.bg(p.card).border_1().border_color(p.line).child(
                     quiet("terminal-to-chat", cx)
                         .xsmall()
                         .icon(IconName::MessageSquarePlus)
