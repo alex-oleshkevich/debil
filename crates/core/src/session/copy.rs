@@ -57,6 +57,11 @@ impl Update {
         Some((&meta.agent, &meta.cwd))
     }
 
+    /// Whether the transcript comes with it.
+    pub fn is_loaded(&self) -> bool {
+        self.head.as_ref().is_some_and(|head| head.loaded)
+    }
+
     /// For a window that does not have the transcript. `None` if only that has changed.
     pub fn without_items(&self) -> Option<Self> {
         let mut head = self.head.clone()?;

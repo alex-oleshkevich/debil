@@ -83,6 +83,8 @@ enum Need {
 fn need(ask: &Ask) -> Need {
     match ask {
         Ask::Did(_) | Ask::Wrote(_) | Ask::To(_, Do::Count | Do::Problems(_)) => Need::Nothing,
+        Ask::Adopt(_) => Need::Nothing,
+        Ask::BringSpace(_) => Need::Later,
         Ask::Renew(_) | Ask::CloseIdle | Ask::Restart(_) | Ask::Distrust(_) => Need::Later,
         Ask::Automation(_) | Ask::DropAutomation(_) | Ask::FoldSpace(..) => Need::Later,
         Ask::To(_, Do::Unread(_) | Do::Pull(_) | Do::Edit(None)) => Need::Later,

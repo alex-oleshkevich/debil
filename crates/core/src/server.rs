@@ -6,6 +6,7 @@
 mod client;
 mod far;
 mod files;
+mod moving;
 mod places;
 mod sessions;
 mod turns;
@@ -236,6 +237,15 @@ pub enum Ask {
     RenameSpace(String, String),
     FoldSpace(String, bool),
     DropSpace(String),
+    /// Sends a session that is kept here to the server that works on it, unless it is at work.
+    Pack(String),
+    /// The files of this one were sent. It is told as a new one.
+    Adopt(String),
+    /// It is kept there now, and not here any more.
+    Moved(String),
+    /// A workspace that was kept elsewhere.
+    BringSpace(Space),
+    LeaveSpaces(host::Host),
     Did(Doing),
     /// A file was written by the person.
     Wrote(PathBuf),
@@ -366,6 +376,8 @@ struct Server {
     alone: Instant,
     /// Copies of sessions whose agent does not know the conversation yet.
     copying: HashSet<String>,
+    /// Sessions that were sent to their server, and when they had changed last.
+    packed: HashMap<String, u64>,
     /// Sessions whose changes are being read for a quick review.
     reviewing: HashSet<String>,
     counted: HashSet<String>,
@@ -489,6 +501,7 @@ impl Server {
                 opening: vec![],
                 alone: Instant::now(),
                 copying: HashSet::new(),
+                packed: HashMap::new(),
                 reviewing: HashSet::new(),
                 counted: HashSet::new(),
                 pumps: HashMap::new(),
@@ -786,6 +799,11 @@ impl Server {
                     });
                 }
             }
+            Ask::Pack(id) => self.pack(id, reply),
+            Ask::Adopt(id) => self.adopt(id, reply),
+            Ask::Moved(id) => self.moved(id, reply),
+            Ask::BringSpace(space) => self.bring_space(space),
+            Ask::LeaveSpaces(host) => self.leave_spaces(&host),
             Ask::Did(doing) => self.doings.add(doing),
             Ask::Wrote(path) => {
                 let near = self.sessions.iter().filter(|s| {

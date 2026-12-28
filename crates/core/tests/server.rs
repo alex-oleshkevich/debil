@@ -3,7 +3,7 @@
 //! another computer, where a stand-in for `ssh` runs it in another home folder right here.
 
 use debil_core::config::{Agent, Backend};
-use debil_core::event::{Answer, Body, Level, Mode, TurnEnd};
+use debil_core::event::{Answer, Body, Event, Item, Level, Mode, Prompt, TurnEnd};
 use debil_core::host::{self, Host};
 use debil_core::rules::RuleStore;
 use debil_core::runtime::Runtime;
@@ -11,7 +11,7 @@ use debil_core::server::{
     Ask, Back, Client, Do, Link, NewSession, News, Parts, Place, Queued, Sessions, Setup, Tally, Told,
 };
 use debil_core::session::{Found, Remember, Session, When};
-use debil_core::store::Store;
+use debil_core::store::{SessionMeta, Space, Store};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -85,6 +85,7 @@ fn main() {
         ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
         ("two_windows_see_the_same", two_windows_see_the_same),
         ("a_newer_server_takes_over", a_newer_server_takes_over),
+        ("older_sessions_move_to_their_server", older_sessions_move_to_their_server),
         ("its_sessions_can_leave_the_list", its_sessions_can_leave_the_list),
     ];
     let ways = [Way::Inside, Way::Lines, Way::Far];
@@ -778,6 +779,80 @@ fn a_newer_server_takes_over(mut desk: Desk) {
     assert_eq!(servers(&home).len(), 1);
     desk.mock.say.send("1").unwrap();
     desk.until("the end", |d| d.ended(&id) == 1);
+}
+
+fn older_sessions_move_to_their_server(mut desk: Desk) {
+    let new = desk.create("Say hello");
+    desk.mock.say.send("Hello").unwrap();
+    desk.until("the end", |d| d.ended(&new) == 1);
+    desk.client.quit();
+    desk.runtime.shutdown();
+    // As an app from before left it: the conversation here, what the agent knows there.
+    let there = desk.kept.parent().unwrap().with_file_name("sessions");
+    let space = Space {
+        id: "space".into(),
+        name: "My work".into(),
+        dir: desk.dir.clone(),
+        agent: None,
+        collapsed: false,
+    };
+    let picture = desk.root.join("data/attachments/one.png");
+    std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+    std::fs::write(&picture, "a picture").unwrap();
+    let old = |title: &str, archived: bool| SessionMeta {
+        title: title.into(),
+        agent: "mock".into(),
+        cwd: desk.dir.clone(),
+        space: Some(space.id.clone()),
+        archived,
+        ..SessionMeta::default()
+    };
+    let (one, two) = (old("Older", false), old("Done", true));
+    let asked = Prompt { text: "Look at this".into(), images: vec![picture.clone()] };
+    // The lock goes with the threads of the server.
+    let start = Instant::now();
+    let store = loop {
+        match Store::open(desk.root.join("data")) {
+            Ok(store) => break store,
+            Err(error) => assert!(start.elapsed() < PATIENCE, "{error:#}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    store.save_spaces(std::slice::from_ref(&space)).unwrap();
+    for meta in [&one, &two] {
+        store.save_meta(meta).unwrap();
+        let said = [Body::User(asked.clone()), Body::Assistant { text: "I see".into() }];
+        let said = said.into_iter().enumerate();
+        let said = said.map(|(n, body)| Event::Item(Item::new(n.to_string(), None, body)));
+        store.append(&meta.id, &said.collect::<Vec<_>>()).unwrap();
+        std::fs::create_dir_all(there.join(&meta.id)).unwrap();
+        let context = desk.kept.join(&new).join("context.json");
+        std::fs::copy(context, there.join(&meta.id).join("context.json")).unwrap();
+    }
+    drop(store);
+
+    let mut desk = desk.restart();
+    desk.to(&one.id, Do::Open);
+    let gone = |d: &Desk, id: &str| !d.root.join("data/sessions").join(id).join("meta.json").exists();
+    desk.until("the move", |d| gone(d, &one.id) && gone(d, &two.id));
+    desk.until("the transcript", |d| d.said(&one.id) == ["> Look at this", "I see"]);
+    assert_eq!(desk.sessions.len(), 3);
+    assert!(desk.sessions[&two.id].meta.archived && desk.sessions[&one.id].title() == "Older");
+    assert_eq!(desk.sessions[&one.id].meta.cwd, desk.dir);
+    let Body::User(prompt) = &desk.sessions[&one.id].items[0].body else { panic!() };
+    assert_eq!(host::read(&prompt.images[0]).unwrap(), b"a picture");
+    // It goes on with what the agent knew.
+    while desk.mock.asked.try_recv().is_ok() {}
+    desk.submit(&one.id, "Again", When::Next);
+    let asked = desk.mock.asked.recv_timeout(PATIENCE).unwrap();
+    assert!(asked.contains("Say hello") && asked.contains("Again"), "{asked}");
+    desk.mock.say.send("Hello again").unwrap();
+    desk.until("the end", |d| d.said(&one.id).last().is_some_and(|t| t == "Hello again"));
+    let spaces = std::fs::read_to_string(desk.kept.with_file_name("spaces.json")).unwrap();
+    assert!(spaces.contains("My work"), "{spaces}");
+    let here = desk.root.join("data/spaces.json");
+    let empty = |_: &Desk| !std::fs::read_to_string(&here).unwrap().contains("My work");
+    desk.until("the end of the workspace here", empty);
 }
 
 fn its_sessions_can_leave_the_list(mut desk: Desk) {

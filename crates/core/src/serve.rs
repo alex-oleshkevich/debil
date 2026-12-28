@@ -7,6 +7,7 @@
 mod daemon;
 #[cfg(unix)]
 mod front;
+pub(crate) mod moving;
 
 #[cfg(unix)]
 pub use daemon::daemon;
@@ -357,6 +358,17 @@ fn only_there(name: &str, args: Value) -> Result<Value> {
         "find in sessions" => {
             let (ids, text): (Vec<String>, String) = from_value(args)?;
             to_value(find(ids, &text))?
+        }
+        #[cfg(unix)]
+        "keep picture" => {
+            let (name, content): (PathBuf, String) = from_value(args)?;
+            let place = daemon::home().join("attachments");
+            to_value(keep(&place, &[name], &[Some(content)]).pop())?
+        }
+        #[cfg(unix)]
+        "take session" => {
+            let (parcel,): (moving::Parcel,) = from_value(args)?;
+            to_value(moving::take(&daemon::home(), &data_dir(), parcel)?)?
         }
         "delete session" => {
             let (id,): (String,) = from_value(args)?;
