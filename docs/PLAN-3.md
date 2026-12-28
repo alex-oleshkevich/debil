@@ -66,8 +66,17 @@ Each one leaves an app that works, with all tests passing.
 - Keys go only to servers where a session of that agent is told to work, and stay in memory.
 - Pictures of a message are sent along. Those in a transcript there are fetched when they are shown.
 
-**Until step 5** old sessions on servers go on as they do now, with their transcripts here. Short questions, such as a commit message, stay
-bound to the connection.
+Short questions, such as a commit message, stay bound to the connection.
+
+## Step 5 in detail
+
+- With each connection the sessions that are still kept here move, one after the other. One that is at work moves when its turn is over.
+- The transcript, the pictures in it, the plan and the queue are sent. What the agent knows is on the server already.
+- The server reads back what it got. Only when it lists the session, the copy here is removed. If anything fails before that, the session
+  stays here and works as before, and the next connection tries again.
+- What a person asks of a session while it moves waits until it has arrived.
+- Copies of the project in which subagents work stay where they are, since git would lose them otherwise.
+- A workspace goes along with its name, and leaves the list here when no session needs it.
 
 ## Kept
 

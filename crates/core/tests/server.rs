@@ -11,7 +11,7 @@ use debil_core::server::{
     Ask, Back, Client, Do, Link, NewSession, News, Parts, Place, Queued, Sessions, Setup, Tally, Told,
 };
 use debil_core::session::{Found, Remember, Session, When};
-use debil_core::store::{SessionMeta, Space, Store};
+use debil_core::store::{SessionMeta, Space, Store, write_json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -817,28 +817,22 @@ fn older_sessions_move_to_their_server(mut desk: Desk) {
         ..SessionMeta::default()
     };
     let (one, two) = (old("Older", false), old("Done", true));
-    let asked = Prompt { text: "Look at this".into(), images: vec![picture.clone()] };
-    // The lock goes with the threads of the server.
-    let start = Instant::now();
-    let store = loop {
-        match Store::open(desk.root.join("data")) {
-            Ok(store) => break store,
-            Err(error) => assert!(start.elapsed() < PATIENCE, "{error:#}"),
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    store.save_spaces(std::slice::from_ref(&space)).unwrap();
+    let asked = Prompt { images: vec![picture.clone()], ..Prompt::from("Look at this") };
+    write_json(&desk.root.join("data/spaces.json"), &[&space]).unwrap();
     for meta in [&one, &two] {
-        store.save_meta(meta).unwrap();
+        let dir = desk.root.join("data/sessions").join(&meta.id);
+        write_json(&dir.join("meta.json"), meta).unwrap();
         let said = [Body::User(asked.clone()), Body::Assistant { text: "I see".into() }];
         let said = said.into_iter().enumerate();
-        let said = said.map(|(n, body)| Event::Item(Item::new(n.to_string(), None, body)));
-        store.append(&meta.id, &said.collect::<Vec<_>>()).unwrap();
+        let said = said.map(|(n, body)| {
+            let item = Event::Item(Item::new(n.to_string(), None, body));
+            serde_json::to_string(&item).unwrap() + "\n"
+        });
+        std::fs::write(dir.join("events.jsonl"), said.collect::<String>()).unwrap();
         std::fs::create_dir_all(there.join(&meta.id)).unwrap();
         let context = desk.kept.join(&new).join("context.json");
         std::fs::copy(context, there.join(&meta.id).join("context.json")).unwrap();
     }
-    drop(store);
 
     let mut desk = desk.restart();
     desk.to(&one.id, Do::Open);
