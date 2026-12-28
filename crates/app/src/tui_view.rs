@@ -9,7 +9,7 @@ use debil_core::tui::{Hub, Look, Size as Cells, Start};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use std::sync::Arc;
 use std::time::Duration;
@@ -218,6 +218,36 @@ impl TuiView {
     fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let runs = self.runs();
+        let row = || h_flex().flex_wrap().max_w_full().min_h(HEADER - px(1.));
+        let used = self.look.as_ref().filter(|look| look.used && look.end.is_none());
+        let agent = used.map(|look| look.taken).map(|taken| {
+            let (words, action, color) = match taken {
+                true => ("The agent only watches", "Hand back", p.soft),
+                false => ("Agent is using it", "Take over", p.blue),
+            };
+            row()
+                .gap_2()
+                .pr_1()
+                .text_size(crate::theme::scaled(13.))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .text_color(color)
+                        .child(Icon::new(IconName::Bot).small())
+                        .child(words),
+                )
+                .child(
+                    quiet("app-take", cx)
+                        .label(action)
+                        .border_1()
+                        .border_color(p.edge)
+                        .text_color(p.text)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.hub(cx).take(&this.session, !taken);
+                            this.focus(window, cx);
+                        })),
+                )
+        });
         let (now, view) = (self.size, cx.weak_entity());
         let room = self.terminal.as_ref().and_then(|terminal| terminal.read(cx).room());
         let sizes = quiet("app-size", cx)
@@ -241,23 +271,8 @@ impl TuiView {
                 }
             });
         let light = self.light;
-        h_flex()
-            .flex_none()
-            .w_full()
-            .h(HEADER)
-            .px_2()
+        let tools = row()
             .gap(px(2.))
-            .border_b_1()
-            .border_color(p.line)
-            .child(
-                div().flex_1().min_w(px(80.)).pr_1().child(
-                    Input::new(&self.command)
-                        .small()
-                        .rounded(px(5.))
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .aria_label("Command"),
-                ),
-            )
             .child(match runs {
                 true => quiet("app-stop", cx)
                     .icon(IconName::Square)
@@ -288,7 +303,28 @@ impl TuiView {
                         None => "Keep this screen and mark what changes",
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.compare(cx))),
+            );
+        // What has no room goes into the next row, so everything can be reached in a narrow panel.
+        h_flex()
+            .flex_none()
+            .w_full()
+            .min_h(HEADER)
+            .flex_wrap()
+            .px_2()
+            .gap_x(px(6.))
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                div().flex_1().flex_basis(px(160.)).min_w_0().child(
+                    Input::new(&self.command)
+                        .small()
+                        .rounded(px(5.))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .aria_label("Command"),
+                ),
             )
+            .children(agent)
+            .child(tools)
     }
 
     fn state(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -306,21 +342,6 @@ impl TuiView {
             }
         });
         let mouse = self.runs() && self.terminal.as_ref().is_some_and(|terminal| terminal.read(cx).takes_mouse());
-        let with_agent = (look.used && look.end.is_none()).then(|| {
-            let (taken, text) = (look.taken, if look.taken { "The agent only watches" } else { "Agent is using it" });
-            h_flex()
-                .flex_none()
-                .gap_2()
-                .child(div().text_color(if taken { p.soft } else { p.blue }).child(text))
-                .child(
-                    link("app-take", if taken { "Hand back" } else { "Take over" }, cx)
-                        .xsmall()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.hub(cx).take(&this.session, !taken);
-                            this.focus(window, cx);
-                        })),
-                )
-        });
         Some(
             h_flex()
                 .flex_none()
@@ -333,6 +354,7 @@ impl TuiView {
                 .bg(p.bar)
                 .text_size(crate::theme::scaled(12.))
                 .text_color(p.soft)
+                .children(look.end.is_none().then(|| dot(p.green)))
                 .child(
                     div()
                         .min_w_0()
@@ -341,9 +363,7 @@ impl TuiView {
                         .child(words),
                 )
                 .children(differs.map(|text| div().flex_none().child(text)))
-                .children(mouse.then(|| div().min_w_0().truncate().child("Hold Shift to select text")))
-                .child(div().flex_1())
-                .children(with_agent),
+                .children(mouse.then(|| div().min_w_0().truncate().child("Hold Shift to select text"))),
         )
     }
 

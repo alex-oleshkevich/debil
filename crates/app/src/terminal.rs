@@ -72,6 +72,12 @@ fn shrunk(room: Size<Pixels>, cell: Size<Pixels>, grid: tui::Size) -> (Size<Pixe
     (size(cell.width * scale, height), scale)
 }
 
+/// Where the grid begins: in the middle, and at the top.
+fn start_of(room: Bounds<Pixels>, cell: Size<Pixels>, grid: tui::Size) -> Point<Pixels> {
+    let free = room.size.width - cell.width * grid.columns as f32;
+    room.origin + point((free / 2.).floor().max(PADDING), PADDING)
+}
+
 /// The edge of a terminal app and the cells that are different from another screen.
 fn paint_stage(
     origin: Point<Pixels>,
@@ -388,7 +394,7 @@ impl Terminal {
         let drawing = canvas(
             move |bounds, window, _| shrunk(bounds.size, cell_of(family, font_size, line_height, window), grid),
             move |bounds, (cell, scale), window, cx| {
-                let origin = bounds.origin + point(PADDING, PADDING);
+                let origin = start_of(bounds, cell, grid);
                 for piece in pieces {
                     piece.paint(origin, cell, font_size * scale, window, cx);
                 }
@@ -753,6 +759,7 @@ impl Terminal {
             let look = stage.look.size;
             self.grid = Grid { columns: look.columns, lines: look.rows };
             self.cell = usual;
+            self.origin = start_of(bounds, usual, look);
             return;
         }
         let grid = Grid { columns, lines };
@@ -1291,7 +1298,10 @@ impl Render for Terminal {
                 }
             },
             move |bounds, (cell, scale), window, cx| {
-                let origin = bounds.origin + point(PADDING, PADDING);
+                let origin = match staged {
+                    Some(grid) => start_of(bounds, cell, grid),
+                    None => bounds.origin + point(PADDING, PADDING),
+                };
                 let font_size = font_size * scale;
                 for piece in pieces {
                     piece.paint(origin, cell, font_size, window, cx);
@@ -1502,6 +1512,18 @@ mod tests {
             b"\x1bOA"
         );
         assert_eq!(key_bytes(&Keystroke::parse("cmd-k").unwrap(), false), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_app_is_in_the_middle_and_never_past_the_edge() {
+        let (cell, grid) = (size(px(8.), px(16.)), tui::Size { columns: 80, rows: 24 });
+        let room = |width| Bounds::new(point(px(100.), px(50.)), size(px(width), px(500.)));
+        assert_eq!(start_of(room(1000.), cell, grid), point(px(280.), px(58.)));
+        let narrow = room(300.);
+        let (cell, scale) = shrunk(narrow.size, cell, grid);
+        assert!(scale < 0.5);
+        assert_eq!(start_of(narrow, cell, grid), point(px(108.), px(58.)));
+        assert_eq!(start_of(room(20.), cell, grid).x, px(108.));
     }
 
     #[::core::prelude::v1::test]
