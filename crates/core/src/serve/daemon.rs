@@ -80,7 +80,8 @@ pub fn daemon() -> Result<()> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(home.join("lock"))?;
+        // The store has a lock of its own.
+        .open(home.join("running"))?;
     // SAFETY: the file is open.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         // Another one was faster.
