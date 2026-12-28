@@ -1,5 +1,3 @@
 # Offer OpenAPI documents as tools
 
-"openapi like apis" was read as OpenAI-compatible APIs. If OpenAPI specifications were meant, the API agent would need to load a spec, turn its operations into tools and ask before calls that change something.
-
-**Needs an answer from the owner** before any work.
+Not wanted. "openapi like apis" meant OpenAI-compatible APIs, as built. Answered by the owner on 28 December 2026.
