@@ -51,6 +51,8 @@ pub enum ModelEvent {
     Transcript(String),
     /// A turn ended or a question came up.
     Attention(String),
+    /// What this message said is no longer so.
+    Over(String),
     /// The person has stopped the agent of this session.
     Halted(String),
     /// The files of this session changed on disk, or how much of them was looked at.
@@ -159,6 +161,8 @@ pub struct Model {
     /// Copies of what the server has, and the way to change them.
     pub sessions: Sessions,
     client: Client,
+    /// Why there was no connection, for each computer without one.
+    refused: HashMap<Host, Vec<String>>,
     /// What the server knows of the settings.
     setup: RefCell<Setup>,
     pub spaces: Vec<Space>,
@@ -333,6 +337,7 @@ impl Model {
             unsaved: HashMap::new(),
             touched: HashMap::new(),
             branches: HashMap::new(),
+            refused: HashMap::new(),
             recent_files: vec![],
             topics: HashMap::new(),
             writing: HashMap::new(),
@@ -1125,7 +1130,19 @@ impl Model {
         match told {
             // Whoever asked has it already, and the way to a server is known by the client.
             Told::Answer(..) => return,
-            Told::Start(_) | Told::There(..) | Told::Link(..) => {}
+            Told::Start(_) | Told::There(..) => {}
+            Told::Link(host, Link::Away(why)) => {
+                let refused = self.refused.entry(host).or_default();
+                if !refused.contains(&why) {
+                    refused.push(why);
+                }
+            }
+            Told::Link(_, Link::Connecting) => {}
+            Told::Link(host, Link::Connected) => {
+                for text in self.refused.remove(&host).unwrap_or_default() {
+                    cx.emit(ModelEvent::Over(text));
+                }
+            }
             Told::Session { update, quiet } => {
                 let id = update.session.clone();
                 self.sessions.follow(*update);

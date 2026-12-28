@@ -516,7 +516,6 @@ impl Server {
                 unanswered: Unanswered::default(),
             })
         });
-        server.borrow().count_recent();
         server
     }
 
@@ -580,6 +579,9 @@ impl Server {
     fn welcome(&mut self, window: u64, open: Option<Vec<String>>, out: UnboundedSender<Told>) {
         // The others get this first, and the new one only what comes after its start.
         self.tell();
+        // It knows no counts and no branches yet, also if they were told before.
+        self.counted.clear();
+        self.count_recent();
         let known: Vec<_> = self.sessions.iter().map(|s| s.meta.clone()).collect();
         let open: Option<HashSet<String>> = open.map(|open| open.into_iter().collect());
         if let Some(open) = &open {
