@@ -436,6 +436,7 @@ pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
             }
         };
         let mut server = server.borrow_mut();
+        server.alone = Instant::now();
         match next {
             None | Some(Heard::End) => break,
             Some(Heard::Came(window, open, out)) => server.welcome(window, open, out),
@@ -705,7 +706,16 @@ impl Server {
 
     fn hear(&mut self, window: u64, ask: Ask, reply: Reply) {
         match ask {
-            Ask::Setup(setup) => self.setup = setup,
+            Ask::Setup(mut setup) => {
+                // Another computer only sends the keys that it needs here. An empty one is gone.
+                if self.windows.get(&window).is_some_and(|w| w.open.is_some()) {
+                    for (agent, key) in std::mem::take(&mut self.setup.keys) {
+                        setup.keys.entry(agent).or_insert(key);
+                    }
+                    setup.keys.retain(|_, key| !key.is_empty());
+                }
+                self.setup = setup;
+            }
             Ask::Looking(ids) => {
                 if let Some(window) = self.windows.get_mut(&window) {
                     window.looking = ids;

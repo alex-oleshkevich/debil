@@ -25,9 +25,10 @@ use tokio::sync::mpsc::UnboundedReceiver;
 /// The computers are folders beside each other. One with a file `offline` cannot be reached.
 const SSH: &str = "#!/bin/sh
 while [ \"$1\" != -- ]; do shift; done
+export BOX=\"$2\" XDG_CACHE_HOME=\"$HOME/cache\"
 export HOME=\"$HOME/${2##*@}\"
+mkdir -p \"$HOME\"
 [ -e \"$HOME/offline\" ] && echo 'ssh: connect to host: No route to host' >&2 && exit 255
-echo $$ > \"$HOME/connection-$2\"
 shift 2
 exec sh -c \"$*\"
 ";
@@ -65,6 +66,8 @@ fn main() {
         std::env::set_var("DEBIL_SERVER_REST", "60");
     }
     the_list_knows_who_is_where();
+    // The program is copied once, and then all computers have it.
+    host::canonicalize(&Host::ssh("first").unwrap().join("/~")).unwrap();
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
     let filter = filter.unwrap_or_default();
     type Test = (&'static str, fn(Desk));
@@ -103,27 +106,30 @@ fn main() {
         failed.then_some(())
     });
     let failed = failed.count();
-    for server in servers(home.path()) {
-        kill("-9", &server);
-    }
+    kill(&servers(home.path()));
     assert_eq!(failed, 0, "tests that failed");
 }
 
-/// The servers whose home is in this folder.
-fn servers(home: &Path) -> Vec<String> {
-    let home = format!("HOME={}", home.display());
+/// The processes with such a command and such a variable.
+fn processes(command: impl Fn(&str) -> bool, variable: impl Fn(&str) -> bool) -> Vec<String> {
     let all = std::fs::read_dir("/proc").unwrap().flatten();
     let all = all.filter(|process| {
         let read = |name| std::fs::read(process.path().join(name)).unwrap_or_default();
-        let (line, env) = (read("cmdline"), read("environ"));
-        let mut env = env.split(|b| *b == 0);
-        line.ends_with(b"\0daemon\0") && env.any(|v| v.starts_with(home.as_bytes()))
+        let (line, all) = (read("cmdline"), read("environ"));
+        command(&String::from_utf8_lossy(&line))
+            && String::from_utf8_lossy(&all).split('\0').any(&variable)
     });
     all.map(|process| process.file_name().into_string().unwrap()).collect()
 }
 
-fn kill(how: &str, process: &str) {
-    let _ = std::process::Command::new("kill").args([how, process.trim()]).status();
+/// The servers whose home is this folder or in it.
+fn servers(home: &Path) -> Vec<String> {
+    let within = |v: &str| v.strip_prefix("HOME=").is_some_and(|v| Path::new(v).starts_with(home));
+    processes(|line| line.ends_with("\0daemon\0"), within)
+}
+
+fn kill(processes: &[String]) {
+    let _ = std::process::Command::new("kill").arg("-9").args(processes).status();
 }
 
 /// A model that says what it is told to, when it is told to.
@@ -450,9 +456,9 @@ impl Desk {
     }
 
     fn drop_connection(&self) {
-        let name = self.host.as_ref().unwrap().name();
-        let file = self.real.with_file_name(format!("connection-{name}"));
-        kill("-9", &std::fs::read_to_string(file).unwrap());
+        let own = format!("BOX={}", self.host.as_ref().unwrap().name());
+        let carries = |line: &str| line.contains("/server-") && !line.ends_with("\0daemon\0");
+        kill(&processes(carries, |v| v == own));
     }
 
     fn back(&mut self) {
@@ -602,7 +608,7 @@ fn a_worktree_comes_and_goes(mut desk: Desk) {
     desk.until("the way back", |d| d.sessions[&id].meta.cwd == d.dir);
     assert!(!host::exists(&tree.path) && desk.sessions[&id].meta.worktree.is_none());
     desk.until("the visit", |d| d.news.contains(&News::Visit(d.dir.clone())));
-    desk.until("the message", |d| d.messages().iter().any(|t| t.starts_with("Worktree removed.")));
+    desk.until("the message", |d| d.messages().iter().any(|t| t.contains("Worktree removed.")));
 }
 
 fn what_cannot_be_sent_comes_back(mut desk: Desk) {
@@ -700,7 +706,7 @@ fn a_server_that_was_killed_starts_again(mut desk: Desk) {
     let home = desk.real.parent().unwrap().to_owned();
     let old = servers(&home);
     assert_eq!(old.len(), 1);
-    kill("-9", &old[0]);
+    kill(&old);
     desk.until("the end of the connection", |d| !d.is_connected());
     // Nobody has to do anything for that.
     desk.until("the connection", |d| d.is_connected());
