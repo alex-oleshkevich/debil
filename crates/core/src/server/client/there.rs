@@ -519,6 +519,9 @@ impl There {
         let used: HashSet<&String> = jobs.map(|a| &a.agent).chain(&self.keys).collect();
         let mut setup = self.setup.clone();
         setup.keys.retain(|agent, _| used.contains(agent));
+        for agent in used {
+            setup.keys.entry(agent.clone()).or_default();
+        }
         setup
     }
 
@@ -538,9 +541,9 @@ impl There {
             }
             _ => return,
         };
-        if self.keys.insert(agent) {
-            self.send(0, false, Ask::Setup(self.shared_setup()));
-        }
+        self.keys.insert(agent);
+        // Each time, since another window may have other agents.
+        self.send(0, false, Ask::Setup(self.shared_setup()));
         if self.logins.get(&folder).is_none_or(|at| at.elapsed() > LOGINS) {
             self.lend_logins(&folder);
             self.logins.insert(folder, Instant::now());
