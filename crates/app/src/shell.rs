@@ -314,8 +314,10 @@ impl Shell {
 
     fn model_event(&mut self, event: &ModelEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            ModelEvent::Over(text) => {
-                window.remove_notification1::<Said>(SharedString::from(text.clone()), cx);
+            ModelEvent::Reached(_, said) => {
+                for text in said {
+                    window.remove_notification1::<Said>(SharedString::from(text.clone()), cx);
+                }
             }
             ModelEvent::Message(level, text) if crate::windows::speaks(window, cx) => {
                 let note = match level {
