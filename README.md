@@ -63,7 +63,7 @@ What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [doc
 - Computer use: an agent looks at the screen and uses the mouse and keyboard, after you allow it. It reads
   buttons and fields by name where programs tell them, and can be kept to one program.
 - Terminal apps (TUI) on a screen that you and the agent share: it reads the text and the colours, presses keys, clicks, waits for a text and
-  changes the size. Pick a size such as 80 × 24, switch the background, compare two screens, add chosen cells to the message, or take over.
+  changes the size. Pick a size such as 80 × 24, switch the background, compare two screens, add the screen or chosen cells to the message, or take over.
 - A terminal that turns a description into a command, files with pictures, Mermaid diagrams, PDF, tables and sound, progress.
 - An IDE view with search, inline edits (Ctrl+I) and Tab completion, also away from the cursor, which is off for files in `.gitignore`
   or `.debilignore`. Language servers add errors, completions, go to definition, rename, format and quick fixes; a missing one is

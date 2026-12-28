@@ -9,12 +9,13 @@ use debil_core::tui::{Hub, Look, Size as Cells, Start};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
 use std::time::Duration;
 
-const SIZES: [(usize, usize); 6] = [(80, 24), (100, 30), (120, 40), (132, 43), (60, 20), (40, 24)];
+const SIZES: [(usize, usize); 6] = [(40, 24), (60, 20), (80, 24), (100, 30), (120, 40), (132, 43)];
 const FRAME: Duration = Duration::from_millis(16);
 
 pub struct TuiView {
@@ -29,6 +30,11 @@ pub struct TuiView {
     light: bool,
     /// What the remembered screen was, while two are compared.
     kept: Option<String>,
+    /// Text on the screen is selected.
+    chosen: bool,
+    needs_shift: bool,
+    /// There is more room beside a screen than below it.
+    wide: bool,
     failed: Option<String>,
     _screen: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -59,8 +65,13 @@ impl TuiView {
         let command = cx.new(|cx| InputState::new(window, cx).placeholder("Command, such as ./todo"));
         let subscriptions = vec![
             cx.subscribe_in(&command, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.start(window, cx);
+                match event {
+                    InputEvent::PressEnter { .. } => this.start(window, cx),
+                    InputEvent::Change => {
+                        this.failed = None;
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             }),
             cx.subscribe_in(&model, window, |this, _, event, window, cx| {
@@ -96,6 +107,9 @@ impl TuiView {
             size: Cells::default(),
             light: !cx.theme().is_dark(),
             kept: None,
+            chosen: false,
+            needs_shift: false,
+            wide: false,
             failed: None,
             _screen: screen,
             _subscriptions: subscriptions,
@@ -106,6 +120,13 @@ impl TuiView {
 
     fn hub(&self, cx: &App) -> Arc<Hub> {
         self.model.read(cx).tui.clone()
+    }
+
+    /// The agent works on something and has the program for it, or may not type there.
+    fn with_agent(&self, cx: &App) -> Option<bool> {
+        let look = self.look.as_ref().filter(|look| look.used && look.end.is_none())?;
+        let works = || self.model.read(cx).session(&self.session).is_some_and(|s| s.is_working());
+        (look.taken || works()).then_some(look.taken)
     }
 
     fn runs(&self) -> bool {
@@ -131,11 +152,19 @@ impl TuiView {
             (self.terminal, self.kept) = (None, None);
             return cx.notify();
         };
-        (self.size, self.light) = (look.size, look.light);
+        self.light = look.light;
+        // After the end the size is one for the next start.
+        if new || look.end.is_none() {
+            self.size = look.size;
+        }
         if new {
             self.failed = None;
-            let command = look.command.clone();
-            self.command.update(cx, |input, cx| input.set_value(command, window, cx));
+            // Not under the hands of somebody who writes the next one.
+            let empty = self.command.read(cx).value().trim().is_empty();
+            if empty || !self.command.focus_handle(cx).is_focused(window) {
+                let command = look.command.clone();
+                self.command.update(cx, |input, cx| input.set_value(command, window, cx));
+            }
         }
         match &self.terminal {
             Some(terminal) => terminal.update(cx, |terminal, cx| match new {
@@ -148,7 +177,17 @@ impl TuiView {
                 let new = |cx: &mut Context<Terminal>| {
                     Terminal::app(session, look, screen, folder, model, to_chat, cx)
                 };
-                self.terminal = Some(cx.new(new));
+                let terminal = cx.new(new);
+                cx.observe(&terminal, |this, terminal, cx| {
+                    let terminal = terminal.read(cx);
+                    let now = (terminal.has_selection(), terminal.needs_shift());
+                    if (this.chosen, this.needs_shift) != now {
+                        (this.chosen, this.needs_shift) = now;
+                        cx.notify();
+                    }
+                })
+                .detach();
+                self.terminal = Some(terminal);
             }
         }
         cx.notify();
@@ -164,6 +203,7 @@ impl TuiView {
             return self.command.focus_handle(cx).focus(window, cx);
         };
         let (hub, session, size, light) = (self.hub(cx), self.session.clone(), self.size, self.light);
+        let (closing, of) = (hub.clone(), session.clone());
         let started = self.model.read(cx).runtime.run(move || async move {
             hub.start(
                 &session,
@@ -180,12 +220,16 @@ impl TuiView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(result) = started.await else { return };
-            let _ = this.update_in(cx, |this, window, cx| {
+            let shown = this.update_in(cx, |this, window, cx| {
                 this.failed = result.err().map(|error| format!("{error:#}"));
                 this.sync(window, cx);
                 this.focus(window, cx);
                 cx.notify();
             });
+            // The tab was closed in the meantime, which ends its program.
+            if shown.is_err() {
+                closing.close(&of);
+            }
         })
         .detach();
     }
@@ -218,39 +262,66 @@ impl TuiView {
     fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let runs = self.runs();
-        let (now, view) = (self.size, cx.weak_entity());
-        let room = self.terminal.as_ref().and_then(|terminal| terminal.read(cx).room());
-        let sizes = quiet("app-size", cx)
-            .label(now.to_string())
-            .dropdown_caret(true)
-            .tooltip("Size of the screen in cells")
-            .dropdown_menu(move |mut menu, _, _| {
-                let item = |label: String, size: Cells| {
-                    let view = view.clone();
-                    PopupMenuItem::new(label).checked(size == now).on_click(move |_, _, cx| {
-                        let _ = view.update(cx, |this, cx| this.resize(size, cx));
-                    })
-                };
-                for (columns, rows) in SIZES {
-                    let size = Cells { columns, rows };
-                    menu = menu.item(item(size.to_string(), size));
-                }
-                match room {
-                    Some(room) => menu.separator().item(item(format!("As large as the tab, {room}"), room)),
-                    None => menu,
-                }
-            });
-        let light = self.light;
+        let row = || h_flex().flex_wrap().max_w_full().min_h(HEADER - px(1.));
+        let agent = self.with_agent(cx).map(|taken| {
+            let (words, action, color) = match taken {
+                true => ("The agent only watches", "Hand back", p.soft),
+                false => ("Agent is using it", "Take over", p.blue),
+            };
+            row()
+                .gap_2()
+                .text_size(crate::theme::scaled(13.))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .gap(px(6.))
+                        .text_color(color)
+                        .child(Icon::new(IconName::Bot).small())
+                        .child(words),
+                )
+                .child(
+                    quiet("app-take", cx)
+                        .label(action)
+                        .border_1()
+                        .border_color(p.edge)
+                        .text_color(p.text)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.hub(cx).take(&this.session, !taken);
+                            this.focus(window, cx);
+                        })),
+                )
+        });
+        let again = self.look.is_some();
+        let nothing = self.command.read(cx).value().trim().is_empty();
+        let tools = row()
+            .gap(px(2.))
+            .children(runs.then(|| {
+                quiet("app-stop", cx)
+                    .icon(IconName::Square)
+                    .tooltip("Stop the program")
+                    .on_click(cx.listener(|this, _, _, cx| this.hub(cx).stop(&this.session)))
+            }))
+            .child(
+                quiet("app-run", cx)
+                    .icon(if again { IconName::RotateCw } else { IconName::Play })
+                    .disabled(nothing)
+                    .tooltip(if again { "Run it again" } else { "Run the command (Enter)" })
+                    .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+            )
+            .child(self.screen_menu(cx));
+        // What has no room goes into the next row, so everything can be reached in a narrow panel.
         h_flex()
             .flex_none()
             .w_full()
-            .h(HEADER)
+            .min_h(HEADER)
+            .flex_wrap()
             .px_2()
-            .gap(px(2.))
+            .gap_x(px(6.))
             .border_b_1()
             .border_color(p.line)
             .child(
-                div().flex_1().min_w(px(80.)).pr_1().child(
+                h_flex().flex_1().flex_basis(px(120.)).min_w_0().h(HEADER - px(1.)).child(
                     Input::new(&self.command)
                         .small()
                         .rounded(px(5.))
@@ -258,81 +329,75 @@ impl TuiView {
                         .aria_label("Command"),
                 ),
             )
-            .child(match runs {
-                true => quiet("app-stop", cx)
-                    .icon(IconName::Square)
-                    .tooltip("Stop the program")
-                    .on_click(cx.listener(|this, _, _, cx| this.hub(cx).stop(&this.session))),
-                false => quiet("app-run", cx)
-                    .icon(IconName::Play)
-                    .tooltip("Run the command (Enter)")
-                    .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
-            })
-            .child(sizes)
-            .child(
-                quiet("app-ground", cx)
-                    .icon(if light { IconName::Sun } else { IconName::Moon })
-                    .tooltip(match light {
-                        true => "Light background. Click for the dark one",
-                        false => "Dark background. Click for the light one",
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.paint(!light, cx))),
-            )
-            .child(
-                quiet("app-compare", cx)
-                    .icon(IconName::GitCompare)
-                    .selected(self.kept.is_some())
-                    .disabled(self.terminal.is_none())
-                    .tooltip(match self.kept {
-                        Some(_) => "Stop comparing",
-                        None => "Keep this screen and mark what changes",
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.compare(cx))),
-            )
+            .child(tools)
+            .children(agent)
     }
 
-    fn state(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// Size and background of the screen, and keeping it to compare with another one.
+    fn screen_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (now, light, view) = (self.size, self.light, cx.weak_entity());
+        let compares = self.kept.is_some();
+        let terminal = self.terminal.as_ref();
+        let some = terminal.is_some();
+        // The background is told where it is not the one of the window.
+        let label = match light == cx.theme().is_dark() {
+            true => format!("{now}, {}", shade(light)),
+            false => now.to_string(),
+        };
+        quiet("app-size", cx)
+            .label(label)
+            .dropdown_caret(true)
+            .tooltip("Size and background of the screen, and comparing")
+            .dropdown_menu(move |mut menu, _, cx| {
+                let shown = view.upgrade().and_then(|view| view.read(cx).terminal.clone());
+                let room = shown.and_then(|terminal| terminal.read(cx).room());
+                let item = |label: String, run: fn(&mut Self, Cells, &mut Context<Self>), size: Cells| {
+                    let view = view.clone();
+                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| run(this, size, cx));
+                    })
+                };
+                for (columns, rows) in SIZES {
+                    let size = Cells { columns, rows };
+                    menu = menu.item(item(size.to_string(), Self::resize, size).checked(size == now));
+                }
+                if let Some(room) = room {
+                    let label = format!("As large as the tab, {room}");
+                    menu = menu.item(item(label, Self::resize, room).checked(room == now));
+                }
+                let compare = if compares { "Stop comparing" } else { "Keep this screen to compare" };
+                menu.separator()
+                    .item(item("Dark background".into(), |this, _, cx| this.paint(false, cx), now).checked(!light))
+                    .item(item("Light background".into(), |this, _, cx| this.paint(true, cx), now).checked(light))
+                    .separator()
+                    .item(item(compare.into(), |this, _, cx| this.compare(cx), now).disabled(!some))
+            })
+    }
+
+    fn state(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (p, look) = (palette(cx), self.look.as_ref()?);
         let bad = look.end.as_ref().is_some_and(|end| end != "Ended with code 0" && !end.starts_with("Stopped"));
+        let here = self.terminal.as_ref().is_some_and(|terminal| terminal.read(cx).has_focus(window));
         let words = look.end.clone().unwrap_or_else(|| "Running".into());
-        let differs = self.terminal.as_ref().filter(|_| self.kept.is_some());
-        let differs = differs.and_then(|terminal| terminal.read(cx).differences()).map(|all| {
-            let mut rows: Vec<usize> = all.into_iter().map(|(row, _)| row).collect();
-            rows.dedup();
-            match rows.len() {
-                0 => "Both screens are the same".to_owned(),
-                1 => "1 row differs".into(),
-                n => format!("{n} rows differ"),
-            }
-        });
-        let mouse = self.runs() && self.terminal.as_ref().is_some_and(|terminal| terminal.read(cx).takes_mouse());
-        let with_agent = (look.used && look.end.is_none()).then(|| {
-            let (taken, text) = (look.taken, if look.taken { "The agent only watches" } else { "Agent is using it" });
-            h_flex()
-                .flex_none()
-                .gap_2()
-                .child(div().text_color(if taken { p.soft } else { p.blue }).child(text))
-                .child(
-                    link("app-take", if taken { "Hand back" } else { "Take over" }, cx)
-                        .xsmall()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.hub(cx).take(&this.session, !taken);
-                            this.focus(window, cx);
-                        })),
-                )
-        });
+        let help = match &look.end {
+            Some(_) if here => Some("Press Enter to run it again"),
+            None if self.needs_shift => Some("Hold Shift to select text"),
+            _ => None,
+        };
         Some(
             h_flex()
                 .flex_none()
                 .w_full()
                 .h(STATUS_BAR)
-                .px(px(10.))
-                .gap_3()
+                .pl(px(10.))
+                .pr(px(4.))
+                .gap_2()
                 .border_t_1()
                 .border_color(p.line)
                 .bg(p.bar)
                 .text_size(crate::theme::scaled(12.))
                 .text_color(p.soft)
+                .children(look.end.is_none().then(|| dot(p.green)))
                 .child(
                     div()
                         .min_w_0()
@@ -340,10 +405,20 @@ impl TuiView {
                         .text_color(if bad { p.red } else { p.soft })
                         .child(words),
                 )
-                .children(differs.map(|text| div().flex_none().child(text)))
-                .children(mouse.then(|| div().min_w_0().truncate().child("Hold Shift to select text")))
+                .children(help.map(|text| div().min_w_0().truncate().text_color(p.text).child(text)))
                 .child(div().flex_1())
-                .children(with_agent),
+                .child(
+                    quiet("app-to-chat", cx)
+                        .xsmall()
+                        .icon(IconName::MessageSquarePlus)
+                        .label(if self.chosen { "Add selection to message" } else { "Add to message" })
+                        .tooltip("Put this into the message to the agent, with its colours")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(terminal) = &this.terminal {
+                                terminal.update(cx, |terminal, cx| terminal.screen_to_chat(window, cx));
+                            }
+                        })),
+                ),
         )
     }
 
@@ -371,24 +446,62 @@ impl TuiView {
         let Some((label, before)) = self.kept.clone().zip(terminal.read(cx).kept(cx)) else {
             return terminal.clone().into_any_element();
         };
+        let mut rows: Vec<_> = terminal.read(cx).differences().unwrap_or_default();
+        rows.dedup_by_key(|(row, _)| *row);
+        let differ = match rows.len() {
+            0 => "no difference".to_owned(),
+            1 => "1 row differs".into(),
+            n => format!("{n} rows differ"),
+        };
+        let now = self.look.as_ref().map_or(self.size, |look| look.size);
         let title = |text: String| {
             h_flex()
                 .flex_none()
                 .h(STATUS_BAR)
-                .px(px(10.))
+                .pl(px(10.))
+                .pr(px(4.))
                 .bg(p.bar)
                 .border_b_1()
                 .border_color(p.line)
                 .text_size(crate::theme::scaled(12.))
                 .text_color(p.soft)
-                .child(text)
+                .child(div().flex_1().min_w_0().truncate().child(text))
         };
-        v_flex()
+        let side = || v_flex().flex_1().min_w_0().min_h_0();
+        let screen = || div().flex_1().min_h_0().w_full();
+        let (view, wide) = (cx.weak_entity(), self.wide);
+        // Next to each other or below each other, however they are larger.
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let now = bounds.size.width > bounds.size.height * 1.5;
+                if now != wide {
+                    let _ = view.update(cx, |this, cx| {
+                        this.wide = now;
+                        cx.notify();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        );
+        let stop = quiet("app-compare", cx)
+            .xsmall()
+            .icon(IconName::X)
+            .tooltip("Stop comparing")
+            .on_click(cx.listener(|this, _, _, cx| this.compare(cx)));
+        div()
+            .relative()
+            .flex()
             .size_full()
-            .child(title(label))
-            .child(div().flex_1().min_h_0().w_full().child(before))
-            .child(title(format!("Now: {}, {}", self.size, shade(self.light))).border_t_1())
-            .child(div().flex_1().min_h_0().w_full().child(terminal.clone()))
+            .when(!wide, |this| this.flex_col())
+            .child(measure.absolute().size_full())
+            .child(side().child(title(label)).child(screen().child(before)))
+            .child(
+                side()
+                    .border_color(p.line)
+                    .map(|this| if wide { this.border_l_1() } else { this.border_t_1() })
+                    .child(title(format!("Now: {now}, {}, {differ}", shade(self.light))).child(stop))
+                    .child(screen().child(terminal.clone())),
+            )
             .into_any_element()
     }
 }
@@ -398,14 +511,23 @@ fn shade(light: bool) -> &'static str {
 }
 
 impl Render for TuiView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let failed = self.failed.clone().filter(|_| self.terminal.is_some());
         v_flex()
             .size_full()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let over = this.look.as_ref().is_some_and(|look| look.end.is_some());
+                let here = this.terminal.as_ref().is_some_and(|terminal| terminal.read(cx).has_focus(window));
+                let enter = event.keystroke.key == "enter" && !event.keystroke.modifiers.modified();
+                if over && here && enter && !event.is_held {
+                    this.start(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(self.bar(cx))
             .children(failed.map(|error| div().flex_none().px(px(10.)).py_1().text_color(p.red).child(error)))
             .child(div().flex_1().min_h_0().w_full().child(self.screens(cx)))
-            .children(self.state(cx))
+            .children(self.state(window, cx))
     }
 }
