@@ -601,6 +601,7 @@ impl Pane {
         let group = groups.iter().find(|group| group.panels.contains(&id));
         self.last.set(group.map(|group| group.node));
         slot.read(cx).focus.clone().focus(window, cx);
+        self.enter(kind, window, cx);
         cx.notify();
     }
 
@@ -625,7 +626,6 @@ impl Pane {
         // Not yet, if something else changed.
         if now.is_some_and(|now| now != (node, ix)) {
             self.follow(kind, window, cx);
-            self.enter(kind, window, cx);
         }
     }
 
@@ -710,7 +710,6 @@ impl Pane {
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(kind) = self.front(cx) {
             self.follow(kind, window, cx);
-            self.enter(kind, window, cx);
         }
     }
 
@@ -818,7 +817,6 @@ impl Pane {
     pub fn pick(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         self.open(kind, window, cx);
         self.follow(kind, window, cx);
-        self.enter(kind, window, cx);
     }
 
     /// Gives the keyboard to what a panel shows.
