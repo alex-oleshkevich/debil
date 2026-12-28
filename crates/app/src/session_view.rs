@@ -1,7 +1,7 @@
 //! One session: transcript, questions from the agent, tray, message box and the right pane.
 
 use crate::composer::{Composer, ComposerEvent, Target};
-use crate::editor::EditorView;
+use crate::editor::{Around, EditorView};
 use crate::model::{Model, ModelEvent, rule_text};
 use crate::pane::{Kind, Pane};
 use crate::picture::{Source, with_menu, with_menus};
@@ -619,6 +619,12 @@ impl SessionView {
     }
 
     pub fn show(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        if kind == Kind::Files {
+            // A list on the left, not a panel.
+            return self
+                .pane(cx)
+                .update(cx, |pane, cx| pane.open(kind, window, cx));
+        }
         self.pane_open = true;
         self.pane_offered = false;
         self.pane(cx)
@@ -661,9 +667,34 @@ impl SessionView {
                 let _ = shell.update(cx, |shell, cx| shell.open_in_ide(path, line, window, cx));
             });
         }
-        self.show(Kind::Files, window, cx);
         self.pane(cx)
             .update(cx, |pane, cx| pane.open_file(path, line, window, cx));
+    }
+
+    /// What the files ask of the panels around them.
+    pub fn around(&mut self, what: Around, window: &mut Window, cx: &mut Context<Self>) {
+        match what {
+            Around::Open(kind) => self.show(kind, window, cx),
+            Around::Offer(kind) => self.offer(kind, window, cx),
+            Around::File(path) => {
+                (self.pane_open, self.pane_offered) = (true, false);
+                self.pane(cx)
+                    .update(cx, |pane, cx| pane.show_file(path, true, window, cx));
+                cx.notify();
+            }
+            Around::Stands(path) => {
+                // Whoever looks at the debugger wants to see the line, too.
+                let front = self.shows(Kind::Debugger, cx);
+                self.pane(cx)
+                    .update(cx, |pane, cx| pane.show_file(path, front, window, cx));
+            }
+            Around::Run(command) => self.run_beside(&command, window, cx),
+            Around::Read(_) | Around::Closed(_) | Around::Moved(..) => {
+                self.pane(cx)
+                    .update(cx, |pane, cx| pane.file_changed(what, window, cx));
+            }
+            Around::Found => {}
+        }
     }
 
     /// Runs the sign-in of the agent's program in the terminal beside the conversation.

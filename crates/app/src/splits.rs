@@ -6,16 +6,18 @@ use crate::pane::{Kind, Pane};
 use crate::session_view::SessionView;
 use crate::theme::{HEADER, palette};
 use crate::ui::*;
-use crate::{SplitRight, ToggleConversation};
+use crate::explorer::name_menu;
+use crate::{OpenFile, SplitRight, ToggleConversation};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::{
     DockArea, DockAreaRenderer, DockLayout, DockPlacement, DragPanel, DropIndicator, NodeId,
-    PaneNode, PaneRef, Panel, PanelEvent, PanelId, PanelState, TabGroupContext, TabGroupRenderer,
+    PaneNode, PaneRef, Panel, PanelEvent, PanelId, PanelInfo, PanelState, TabGroupContext,
+    TabGroupRenderer,
 };
 use gpui_kit::base::{Placement, cached_unless_a11y};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Sizable as _, h_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -77,6 +79,13 @@ impl Panel for Slot {
         self.kind.label()
     }
 
+    fn dump(&self, _: &App) -> PanelState {
+        // The name alone does not tell one file from another.
+        let mut state = PanelState::new(self.panel_name());
+        state.info = PanelInfo::panel(serde_json::json!(self.kind));
+        state
+    }
+
     fn visible(&self, _: &App) -> bool {
         !self.hidden
     }
@@ -125,8 +134,11 @@ impl Layout {
                 parts: state.children.iter().map(Layout::of).collect(),
             };
         }
-        let kinds = state.children.iter().map(|child| &*child.panel_name);
-        let kinds: Vec<_> = kinds.map(Kind::named).collect();
+        let kinds = state.children.iter().map(|child| match &child.info {
+            PanelInfo::Panel(kind) => serde_json::from_value(kind.clone()).ok(),
+            _ => None,
+        });
+        let kinds: Vec<Option<Kind>> = kinds.collect();
         let active = state.info.active_index();
         Layout::Tabs {
             active: active.and_then(|n| kinds.get(n).copied().flatten()),
@@ -246,6 +258,17 @@ fn corner(dock: &DockArea, cx: &App) -> Option<NodeId> {
     find(dock.layout(DockPlacement::Center)?.root(), &shown)
 }
 
+/// Looks for a file by its name, which then opens as a tab of this group.
+pub fn find_file(menu: PopupMenu, pane: WeakEntity<Pane>, node: Option<NodeId>) -> PopupMenu {
+    let item = PopupMenuItem::new("Open file…").icon(IconName::FileSearch);
+    let item = item.action(Box::new(OpenFile));
+    menu.item(item.on_click(move |_, window, cx| {
+        let _ = pane.update(cx, |pane, _| pane.aim(node));
+        window.dispatch_action(Box::new(OpenFile), cx);
+    }))
+    .separator()
+}
+
 /// The panels a group can get, for its buttons.
 pub fn kinds(
     mut menu: PopupMenu,
@@ -276,7 +299,7 @@ pub fn whole_width(session: &WeakEntity<SessionView>, cx: &App) -> Button {
 }
 
 /// What follows the pointer while a tab is dragged.
-struct Preview(Kind);
+struct Preview(SharedString);
 
 impl Render for Preview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -291,7 +314,7 @@ impl Render for Preview {
             .text_color(p.text)
             .text_size(crate::theme::scaled(13.))
             .shadow_md()
-            .child(self.0.label())
+            .child(self.0.clone())
     }
 }
 
@@ -327,7 +350,7 @@ impl Skin {
             alone,
         } = tab;
         let p = palette(cx);
-        let name = SharedString::from(format!("tab-{}", kind.label()));
+        let id = SharedString::from(format!("tab-{}", kind.key()));
         let (open, middle, close, menu) = (
             self.pane.clone(),
             self.pane.clone(),
@@ -335,14 +358,28 @@ impl Skin {
             self.pane.clone(),
         );
         let filled = group.is_zoomed();
+        let pane = self.pane.upgrade();
+        let used = (pane.as_ref()).is_some_and(|pane| pane.read(cx).is_used(kind, cx));
+        let title = pane.as_ref().map(|pane| pane.read(cx).title(kind, cx));
+        let title = title.unwrap_or_default();
+        // A file has more to offer in its menu.
+        let file = pane.and_then(|pane| {
+            let pane = pane.read(cx);
+            Some((pane.files()?.downgrade(), pane.path(kind)?.to_owned()))
+        });
+        let said: SharedString = match title.unsaved {
+            true => format!("{}, unsaved", title.name).into(),
+            false => title.name.clone(),
+        };
+        let shown = title.name.clone();
         let (drag, target) = (group.drag_panel(ix, cx), group.clone());
         let (dragged, from) = (self.dragged.clone(), group.node());
         h_flex()
-            .id(name.clone())
+            .id(id)
             .role(Role::Tab)
             .tab_index(0)
             .focus_visible(move |style| style.bg(p.blue.opacity(0.16)))
-            .aria_label(kind.label())
+            .aria_label(said)
             .aria_selected(on)
             .relative()
             .flex_none()
@@ -371,10 +408,21 @@ impl Skin {
                         .bg(p.blue),
                 )
             })
-            .child(kind.label())
+            .when(used, |this| {
+                let sign = div().id("used").flex_none();
+                let icon = Icon::new(IconName::Bot).xsmall().text_color(p.blue);
+                this.child(sign.child(icon).tooltip(tip("The agent is using it")))
+            })
+            .child(title.name)
+            .when(title.unsaved, |this| this.child(dot(p.orange)))
+            .when(title.wrong, |this| {
+                let icon = Icon::new(IconName::TriangleAlert).xsmall();
+                this.child(icon.text_color(p.orange))
+            })
+            .when_some(title.hint, |this, hint| this.tooltip(tip(hint)))
             // The others keep their room for the name.
             .children(on.then(|| {
-                quiet(SharedString::from(format!("close-{}", kind.label())), cx)
+                quiet(SharedString::from(format!("close-{}", kind.key())), cx)
                     .xsmall()
                     .icon(IconName::X)
                     .tooltip("Close")
@@ -395,7 +443,7 @@ impl Skin {
                     dragged.set(Some((kind, from, ix)));
                     drag.set_drag_offset(offset);
                     drag.set_preview_size(size(px(96.), px(28.)));
-                    cx.new(|_| Preview(kind))
+                    cx.new(|_| Preview(shown.clone()))
                 })
             })
             .when(group.is_droppable(), |this| {
@@ -448,7 +496,20 @@ impl Skin {
                     false => item("Fill the window", IconName::Maximize2, Pane::fill),
                 };
                 let close = item("Close", IconName::X, Pane::close);
-                popup.item(fill).separator().item(close)
+                let popup = popup.item(fill).separator().item(close);
+                let Some((files, path)) = file.clone() else {
+                    return popup;
+                };
+                let others = item("Close other files", IconName::CopyX, |pane, kind, window, cx| {
+                    pane.close_files(kind, false, window, cx)
+                });
+                let after = item(
+                    "Close files to the right",
+                    IconName::PanelRightClose,
+                    |pane, kind, window, cx| pane.close_files(kind, true, window, cx),
+                );
+                let popup = popup.item(others).item(after).separator();
+                name_menu(popup, &files, path)
             })
             .into_any_element()
     }
@@ -470,11 +531,13 @@ impl TabGroupRenderer for Skin {
         let p = palette(cx);
         let (node, group) = (group.node(), Rc::new(group.clone()));
         let front = group.active_panel().map(|panel| panel.panel_id(cx));
+        let pane = self.pane.upgrade();
         let tabs: Vec<_> = (group.panels().iter().enumerate())
             .filter(|(_, panel)| panel.visible(cx))
             .filter_map(|(ix, panel)| {
-                let kind = Kind::named(panel.panel_name(cx))?;
-                Some((ix, kind, Some(panel.panel_id(cx)) == front))
+                let id = panel.panel_id(cx);
+                let kind = pane.as_ref()?.read(cx).kind_of(id, cx)?;
+                Some((ix, kind, Some(id) == front))
             })
             .collect();
         let active = tabs.iter().find(|tab| tab.2).map(|tab| tab.1);
@@ -510,7 +573,7 @@ impl TabGroupRenderer for Skin {
                 self.tab(&group, tab, cx)
             })
             .collect();
-        let area = self.pane.upgrade().and_then(|pane| pane.read(cx).area());
+        let area = pane.and_then(|pane| pane.read(cx).area());
         let last = area.is_some_and(|dock| corner(dock.read(cx), cx) == Some(node));
         let (add, beside, fresh, end) = (
             self.pane.clone(),
@@ -561,6 +624,7 @@ impl TabGroupRenderer for Skin {
                             .tooltip("Open a tab")
                             .dropdown_menu(move |menu, _, _| {
                                 let pane = add.clone();
+                                let menu = find_file(menu, pane.clone(), Some(node));
                                 kinds(menu, move |kind, window, cx| {
                                     let _ = pane.update(cx, |pane, cx| {
                                         pane.open_in(kind, node, window, cx)
