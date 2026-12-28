@@ -1,5 +1,20 @@
 # Live test
 
+## Sessions in a server inside the app, 28 December 2026
+
+The first step of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model. Every request of
+the window and every answer went through JSON, except in one of the starts.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Messages | send, join a turn, queue, change and remove what is queued, Resume | no model chosen, Stop in the middle, the app closed while the agent works |
+| Questions | a command that is allowed | |
+| Changes | Reject, Undo, Mark as seen, counts in the list | |
+| Sessions | side chat with `/btw`, duplicate, rename, delete, restart with a long conversation | |
+| Automations | one that is due starts in a worktree of its own | a damaged `automations.json` |
+
+**Not tried in the window:** Arena, Quick review, sessions on a server over ssh, real models.
+
 ## Tests, Go and the list of pull requests, 27 December 2026
 
 The real window under Xvfb with a software renderer, debug builds, injected mouse and keyboard. **The agent was a scripted model and `gh` a
