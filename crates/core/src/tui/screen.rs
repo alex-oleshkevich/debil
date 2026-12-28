@@ -122,13 +122,20 @@ fn color_name(color: Color) -> Option<String> {
     })
 }
 
+impl Look {
+    /// Nothing can be seen in it.
+    fn is_empty(&self) -> bool {
+        let lines = Flags::ALL_UNDERLINES | Flags::STRIKEOUT | Flags::INVERSE;
+        self.text == ' ' && color_name(self.bg).is_none() && !self.flags.intersects(lines)
+    }
+}
+
 /// `None` for cells that look like plain text, or show nothing.
 fn style(look: &Look) -> Option<String> {
-    let (fg, bg) = (color_name(look.fg), color_name(look.bg));
-    let lines = Flags::ALL_UNDERLINES | Flags::STRIKEOUT | Flags::INVERSE;
-    if look.text == ' ' && bg.is_none() && !look.flags.intersects(lines) {
+    if look.is_empty() {
         return None;
     }
+    let (fg, bg) = (color_name(look.fg), color_name(look.bg));
     let mut words = Vec::new();
     match (fg, bg) {
         (Some(fg), Some(bg)) => words.push(format!("{fg} on {bg}")),
@@ -168,7 +175,13 @@ pub fn colours<T: EventListener>(term: &Term<T>, wanted: impl Fn(Point) -> bool)
                 continue;
             };
             match found.last_mut() {
-                Some((last, range)) if *last == style && range.end == column => range.end += 1,
+                // One gap between two words of the same colour does not divide them.
+                Some((last, range))
+                    if *last == style
+                        && (range.end == column || range.end + 1 == column && cells[range.end].is_empty()) =>
+                {
+                    range.end = column + 1
+                }
                 _ => found.push((style, column..column + 1)),
             }
         }
@@ -222,6 +235,8 @@ mod tests {
         assert!(told.contains("row 3, column 5: reversed\n"), "{told}");
         assert_eq!(colours(&term, |p| p.line == 0 && p.column == 3), "row 1, column 4: red, bold\n");
         assert_eq!(numbered(&text(&drawn(""))), "(the screen is empty)");
+        let words = drawn("\x1b[32mtwo words\x1b[0m   \x1b[32mfar");
+        assert_eq!(colours(&words, |_| true), "row 1, column 1–9: green\nrow 1, column 13–15: green\n");
     }
 
     #[test]

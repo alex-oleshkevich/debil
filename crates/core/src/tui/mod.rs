@@ -647,10 +647,11 @@ impl Hub {
             })?,
             _ => self.still(session, number, only_looks(action))?,
         };
-        if !only_looks(action)
-            && let Some(run) = self.runs().get_mut(session)
-        {
-            run.look.used = true;
+        if !only_looks(action) {
+            let before = self.runs().get_mut(session).map(|run| std::mem::replace(&mut run.look.used, true));
+            if before == Some(false) {
+                self.change();
+            }
         }
         match action {
             "read" => return self.told(session),
