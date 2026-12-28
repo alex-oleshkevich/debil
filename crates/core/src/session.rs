@@ -9,6 +9,7 @@ use crate::runtime::{Handle, Runtime};
 use crate::store::{LastTurn, SessionMeta, Store, Team, Tuning, now};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -129,6 +130,23 @@ pub struct Session {
     plan_dirty: bool,
     last_flush: Instant,
     loaded: bool,
+}
+
+/// What an answer allows, if it allows something.
+fn allowed(request: &Request, answer: &Answer) -> Option<Subject> {
+    let Answer::Allow { command } = answer else {
+        return None;
+    };
+    // An edited command is a new decision, so remember what actually runs.
+    let mut request = request.clone();
+    if let (
+        Some(new),
+        RequestKind::Command { command, .. } | RequestKind::Outside { command, .. },
+    ) = (command, &mut request.kind)
+    {
+        *command = new.clone();
+    }
+    Subject::of(&request)
 }
 
 impl Session {
@@ -753,6 +771,39 @@ impl Session {
         self.save_meta(store);
     }
 
+    /// The rules an answer makes, and for which folder. Without one they end with the session.
+    pub fn lasting(
+        &self,
+        id: &str,
+        answer: &Answer,
+        remember: Remember,
+    ) -> (Option<PathBuf>, Vec<Rule>) {
+        let request = self.requests.iter().find(|r| r.id == id);
+        let subject = request.and_then(|request| allowed(request, answer));
+        let Some(subject) = subject.filter(|_| remember != Remember::Once) else {
+            return (None, vec![]);
+        };
+        let server = match (&subject, remember) {
+            (Subject::Tool(name), Remember::ServerSession | Remember::ServerAlways) => {
+                crate::rules::server_pattern(name)
+            }
+            _ => None,
+        };
+        let all_pages = (remember == Remember::AllPages).then(|| "Fetch(*)".to_owned());
+        let wide = server.or(all_pages);
+        let patterns = wide.map_or_else(|| subject.patterns(&self.meta.cwd), |p| vec![p]);
+        let place = match remember {
+            Remember::Session | Remember::ServerSession => None,
+            Remember::Everywhere => Some(PathBuf::from(crate::rules::EVERYWHERE)),
+            _ => Some(self.meta.project().to_owned()),
+        };
+        let rule = |pattern| Rule {
+            effect: Effect::Allow,
+            pattern,
+        };
+        (place, patterns.into_iter().map(rule).collect())
+    }
+
     /// Passes a decision on. If the agent that asked is gone, returns the message that tells
     /// the next one.
     pub fn answer(
@@ -764,49 +815,20 @@ impl Session {
         rules: &RuleStore,
     ) -> Option<Prompt> {
         let position = self.requests.iter().position(|r| r.id == id)?;
+        let (place, made) = self.lasting(id, &answer, remember);
         let request = self.requests.remove(position);
-        let allowed = match &answer {
-            Answer::Allow { command } => {
-                // An edited command is a new decision, so remember what actually runs.
-                let mut request = request.clone();
-                if let (
-                    Some(new),
-                    RequestKind::Command { command, .. } | RequestKind::Outside { command, .. },
-                ) = (command, &mut request.kind)
-                {
-                    *command = new.clone();
-                }
-                Subject::of(&request)
-            }
-            _ => None,
-        };
+        let allowed = allowed(&request, &answer);
         let lasting = remember != Remember::Once;
-        if let Some(subject) = allowed.clone().filter(|_| lasting) {
-            let server = match (&subject, remember) {
-                (Subject::Tool(name), Remember::ServerSession | Remember::ServerAlways) => {
-                    crate::rules::server_pattern(name)
-                }
-                _ => None,
-            };
-            let all_pages = (remember == Remember::AllPages).then(|| "Fetch(*)".to_owned());
-            let wide = server.or(all_pages);
-            let patterns = wide.map_or_else(|| subject.patterns(&self.meta.cwd), |p| vec![p]);
-            let place = match remember {
-                Remember::Everywhere => std::path::PathBuf::from(crate::rules::EVERYWHERE),
-                _ => self.meta.project().to_owned(),
-            };
-            for pattern in patterns {
-                let rule = Rule {
-                    effect: Effect::Allow,
-                    pattern,
-                };
-                if matches!(remember, Remember::Session | Remember::ServerSession) {
-                    self.session_rules.push(rule);
-                } else if let Err(error) = rules.add(&place, rule) {
-                    self.push(Event::notice(
-                        Level::Warning,
-                        format!("The rule could not be saved: {error:#}"),
-                    ));
+        for rule in made {
+            match &place {
+                None => self.session_rules.push(rule),
+                Some(place) => {
+                    if let Err(error) = rules.add(place, rule) {
+                        self.push(Event::notice(
+                            Level::Warning,
+                            format!("The rule could not be saved: {error:#}"),
+                        ));
+                    }
                 }
             }
         }
@@ -1545,6 +1567,49 @@ fn late_answer(request: &Request, answer: &Answer) -> String {
     }
 }
 
+/// A message with the words that were searched for.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Found {
+    pub session: String,
+    pub item: String,
+    pub line: String,
+}
+
+/// More are of no use to anybody.
+const FOUND: usize = 30;
+
+/// Sessions whose messages contain the text, with the last place it is in. They are given with
+/// the files their events are in.
+pub fn find(files: impl IntoIterator<Item = (String, PathBuf)>, text: &str) -> Vec<Found> {
+    let needle = text.to_lowercase();
+    // As it is written in the file.
+    let quoted = serde_json::to_string(&needle).unwrap_or_default();
+    let quoted = quoted.trim_matches('"');
+    let find = |(session, file): (String, PathBuf)| {
+        let text = std::fs::read_to_string(file).ok()?;
+        // Most sessions are ruled out without reading them as JSON.
+        if !text.to_lowercase().contains(quoted) {
+            return None;
+        }
+        let (item, line) = text.lines().rev().find_map(|line| {
+            let Ok(Event::Item(item)) = serde_json::from_str(line) else {
+                return None;
+            };
+            let (Body::User(Prompt { text, .. }) | Body::Assistant { text }) = item.body else {
+                return None;
+            };
+            let line = text.lines().find(|l| l.to_lowercase().contains(&needle))?;
+            Some((item.id, first_line(line, 100)))
+        })?;
+        Some(Found {
+            session,
+            item,
+            line,
+        })
+    };
+    files.into_iter().filter_map(find).take(FOUND).collect()
+}
+
 pub fn first_line(text: &str, max: usize) -> String {
     let line = text.trim().lines().next().unwrap_or_default().trim();
     if line.chars().count() <= max {
@@ -1589,7 +1654,6 @@ pub fn workspace_name(cwd: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use crate::store::WorktreeInfo;
-    use std::path::PathBuf;
 
     struct Fixture {
         store: Store,

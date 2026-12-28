@@ -22,5 +22,11 @@ fn main() -> anyhow::Result<()> {
         let port = words.next().and_then(|port| port.parse().ok());
         return debil_core::host::connect_port(port.unwrap_or_default());
     }
-    debil_core::serve::run()
+    #[cfg(unix)]
+    match std::env::args().nth(1).as_deref() {
+        Some("daemon") => debil_core::serve::daemon(),
+        _ => debil_core::serve::front(),
+    }
+    #[cfg(not(unix))]
+    anyhow::bail!("this only runs on Linux and macOS")
 }

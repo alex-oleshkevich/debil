@@ -572,6 +572,11 @@ impl Store {
         write_json(&self.root.join("trusted.json"), &list)
     }
 
+    /// Takes over what somebody decided elsewhere.
+    pub fn trust_only(&self, folders: &[PathBuf]) -> Result<()> {
+        write_json(&self.root.join("trusted.json"), &folders)
+    }
+
     pub fn worktrees_dir(&self) -> PathBuf {
         self.root.join("worktrees")
     }

@@ -764,6 +764,29 @@ impl RuleStore {
         self.state().rules.insert(key, rules);
     }
 
+    /// The rules that count on another computer, by folder as it is called there.
+    pub fn for_host(&self, host: &crate::host::Host) -> BTreeMap<String, Vec<Rule>> {
+        let mut there = Rules::new();
+        // Also what the settings of the person say, or that everything is asked about.
+        there.insert(EVERYWHERE.into(), self.for_project(Path::new("/")));
+        for (project, rules) in self.all() {
+            if let Some((of, folder)) = crate::host::split(Path::new(&project))
+                && of == *host
+            {
+                there.insert(folder.to_string_lossy().into_owned(), rules);
+            }
+        }
+        there
+    }
+
+    /// Takes over what somebody else keeps.
+    pub fn replace(&self, all: BTreeMap<String, Vec<Rule>>) -> anyhow::Result<()> {
+        let mut state = self.state();
+        // A broken file is of no use here, there is a better one.
+        state.problem = None;
+        self.save(&mut state, |rules| *rules = all)
+    }
+
     pub fn for_project(&self, project: &Path) -> Vec<Rule> {
         let state = self.state();
         let settings = from_settings(project);

@@ -87,7 +87,9 @@ impl Source {
     fn bytes(&self) -> Result<Vec<u8>, String> {
         match self {
             Source::File(path) => {
-                std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+                let read = |path: PathBuf| Ok(std::fs::read(path)?);
+                let bytes = debil_core::host::picture(path).and_then(read);
+                bytes.map_err(|e| format!("{}: {e:#}", path.display()))
             }
             Source::Held(image, _) => Ok(image.bytes().to_vec()),
             Source::Drawn(drawn) => drawn.png(),
@@ -106,7 +108,7 @@ impl Source {
 
     fn image(&self) -> ImageSource {
         match self {
-            Source::File(path) => path.clone().into(),
+            Source::File(path) => file(path),
             Source::Held(image, _) => image.clone().into(),
             Source::Drawn(drawn) => ImageSource::Render(drawn.image.clone()),
         }
@@ -116,8 +118,7 @@ impl Source {
     fn size(&self, window: &mut Window, cx: &mut App) -> Option<Size<f32>> {
         match self {
             Source::File(path) => {
-                let place = Resource::from(path.clone());
-                let image = window.use_asset::<ImgResourceLoader>(&place, cx)?.ok()?;
+                let image = load(path, window, cx)?.ok()?;
                 Some(image.size(0).map(|side| side.0 as f32))
             }
             Source::Held(image, _) => {
@@ -127,6 +128,47 @@ impl Source {
             Source::Drawn(drawn) => Some(size(drawn.width, drawn.height)),
         }
     }
+}
+
+/// The file on this computer with a picture from another one.
+enum Nearby {}
+
+impl Asset for Nearby {
+    type Source = PathBuf;
+    type Output = Option<PathBuf>;
+
+    fn load(path: PathBuf, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        cx.background_spawn(async move {
+            let file = debil_core::host::picture(&path);
+            file.inspect_err(|e| log::warn!("{}: {e:#}", path.display())).ok()
+        })
+    }
+}
+
+/// `None` while it is loading, or while its computer is away.
+fn load(
+    path: &Path,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+    let file = match debil_core::host::picture_by_now(path) {
+        Some(file) => file,
+        // Nobody is asked for a password because of a picture.
+        None if debil_core::host::of(path)?.is_connected() => {
+            window.use_asset::<Nearby>(&path.to_owned(), cx)??
+        }
+        None => return None,
+    };
+    window.use_asset::<ImgResourceLoader>(&Resource::from(file), cx)
+}
+
+/// A picture in a file, which may be on another computer.
+pub fn file(path: &Path) -> ImageSource {
+    if debil_core::host::of(path).is_none() {
+        return path.to_owned().into();
+    }
+    let path = path.to_owned();
+    ImageSource::Custom(Arc::new(move |window, cx| load(&path, window, cx)))
 }
 
 /// Lets places without a model say what went wrong.

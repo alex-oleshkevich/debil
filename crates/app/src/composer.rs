@@ -1238,7 +1238,7 @@ impl Composer {
                                 .rounded(px(6.))
                                 .border_1()
                                 .border_color(p.line)
-                                .child(img(path.clone()).size_full().object_fit(ObjectFit::Contain)),
+                                .child(img(crate::picture::file(path)).size_full().object_fit(ObjectFit::Contain)),
                         )
                         .child(
                             div().absolute().top(px(-6.)).right(px(-6.)).child(
