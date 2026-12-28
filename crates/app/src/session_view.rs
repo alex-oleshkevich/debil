@@ -198,8 +198,14 @@ impl SessionView {
             cx.subscribe_in(&composer, window, Self::composed),
             cx.subscribe_in(&model, window, |this, _, event, window, cx| match event {
                 ModelEvent::Browser => this.show_page(window, cx),
-                ModelEvent::TerminalApp => this.show_app(window, cx),
-                ModelEvent::Android => this.show_device(window, cx),
+                ModelEvent::TerminalApp => {
+                    this.show_app(window, cx);
+                    this.sign_used(cx);
+                }
+                ModelEvent::Android => {
+                    this.show_device(window, cx);
+                    this.sign_used(cx);
+                }
                 ModelEvent::Transcript(id) if *id == this.id => this.sync(cx),
                 ModelEvent::Files(id) if *id == this.id => {
                     this.composer.update(cx, |c, _| c.forget_files());
@@ -594,6 +600,12 @@ impl SessionView {
         let opened = self.model.read(cx).android.offered(&self.id);
         if opened > std::mem::replace(&mut self.devices, opened) {
             self.offer(Kind::Android, window, cx);
+        }
+    }
+
+    fn sign_used(&self, cx: &mut Context<Self>) {
+        if let Some(pane) = &self.pane {
+            pane.update(cx, |pane, cx| pane.sign_used(cx));
         }
     }
 
