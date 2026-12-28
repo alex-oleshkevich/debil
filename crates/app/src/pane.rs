@@ -113,7 +113,15 @@ impl Kind {
             Kind::SideChat => IconName::MessageCircle,
         }
     }
+
+    /// Belongs below the others, over their whole width.
+    pub fn is_low(self) -> bool {
+        self == Kind::Terminal
+    }
 }
+
+/// Of ten parts of the height, those of what is below.
+const LOW: f32 = 3.6;
 
 /// The tabs beside each session, for the next start.
 #[derive(Default, Serialize, Deserialize)]
@@ -134,13 +142,28 @@ struct SavedPane {
 
 impl SavedPane {
     fn layout(self) -> Option<Layout> {
-        let one = Layout::Tabs {
-            tabs: self.tabs,
-            active: self.active,
-        };
+        // Earlier versions had one group only, also for the terminal.
+        let one = low_apart(self.tabs, self.active);
         // A side chat is a conversation of its own, which would begin anew.
         let mut seen = vec![Kind::SideChat];
         self.layout.unwrap_or(one).cleaned(&mut seen)
+    }
+}
+
+/// All of them in one group, except for those that belong below it.
+fn low_apart(tabs: Vec<Kind>, active: Option<Kind>) -> Layout {
+    let (low, high): (Vec<_>, Vec<_>) = tabs.into_iter().partition(|kind| kind.is_low());
+    let group = |tabs: Vec<Kind>| {
+        let active = active.filter(|kind| tabs.contains(kind));
+        Layout::Tabs { tabs, active }
+    };
+    if low.is_empty() || high.is_empty() {
+        return group([high, low].concat());
+    }
+    Layout::Split {
+        down: true,
+        sizes: vec![1000. - LOW * 100., LOW * 100.],
+        parts: vec![group(high), group(low)],
     }
 }
 
@@ -164,6 +187,8 @@ pub struct Pane {
     slots: Vec<Entity<Slot>>,
     /// The group that had the keyboard last.
     last: Rc<Cell<Option<NodeId>>>,
+    /// The group somebody chose for the panel that is being opened.
+    chosen: Option<NodeId>,
     /// The tab that is being dragged, and where it was.
     dragged: Rc<Cell<Option<(Kind, NodeId, usize)>>>,
     /// The panel that was just opened, and so is up to date.
@@ -207,6 +232,7 @@ impl Pane {
             dock: None,
             slots: vec![],
             last: Rc::default(),
+            chosen: None,
             dragged: Rc::default(),
             fresh: None,
             overview: None,
@@ -347,18 +373,58 @@ impl Pane {
         self.kind_of(self.target(cx)?.front, cx)
     }
 
+    /// Where a new panel goes if nobody chose a place: below the others, or among those above.
+    fn home_of(&self, kind: Kind, cx: &App) -> Option<InsertTarget> {
+        let dock = self.dock.as_ref()?.read(cx);
+        let root = dock.layout(DockPlacement::Center)?.root().id();
+        let groups = self.groups(cx);
+        let fits = |group: &&splits::Group| {
+            let mut kinds = group.panels.iter().filter_map(|id| self.kind_of(*id, cx));
+            kinds.all(Kind::is_low) == kind.is_low()
+        };
+        let last = self.target(cx)?;
+        let found = Some(&last).filter(fits).or(groups.iter().find(fits));
+        if let Some(group) = found {
+            return Some(InsertTarget::Tabs {
+                node: group.node,
+                ix: None,
+                activate: true,
+            });
+        }
+        let height = match dock.bounds().size.height {
+            // Not drawn yet.
+            height if height < px(200.) => px(700.),
+            height => height,
+        };
+        let (placement, share) = match kind.is_low() {
+            true => (Placement::Bottom, LOW),
+            false => (Placement::Top, 10. - LOW),
+        };
+        Some(InsertTarget::Split {
+            node: root,
+            placement,
+            size: Some(height * (share / 10.)),
+        })
+    }
+
     /// Puts a panel into a group unless it has a place. The others stay as they are.
     fn place(
         &mut self,
         kind: Kind,
-        to: Option<NodeId>,
         front: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dragged.set(None);
         let dock = self.dock(window, cx);
-        let to = to.or(self.target(cx).map(|group| group.node));
+        let to = match self.chosen.take() {
+            Some(node) => Some(InsertTarget::Tabs {
+                node,
+                ix: None,
+                activate: true,
+            }),
+            None => self.home_of(kind, cx),
+        };
         let before = self.groups(cx);
         let (known, slot) = (self.slot_of(kind, cx), self.slot(kind, window, cx));
         let id = panel(&slot);
@@ -374,13 +440,13 @@ impl Pane {
             };
             if known.is_none() {
                 dock.add_panel(slot, DockPlacement::Center, None, window, cx);
-                if let Some(to) = to.filter(|to| node(dock) != Some(*to)) {
-                    let target = InsertTarget::Tabs {
-                        node: to,
-                        ix: None,
-                        activate: true,
-                    };
-                    dock.move_panel(id, target, window, cx);
+                // The library has put it into some group, which may be the right one.
+                let there = |to: &InsertTarget| match to {
+                    InsertTarget::Tabs { node: to, .. } => node(dock) == Some(*to),
+                    InsertTarget::Split { .. } => false,
+                };
+                if let Some(to) = to.filter(|to| !there(to)) {
+                    dock.move_panel(id, to, window, cx);
                 }
             }
             let own = node(dock);
@@ -407,7 +473,9 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         self.last.set(Some(node));
+        self.chosen = Some(node);
         self.pick(kind, window, cx);
+        self.chosen = None;
     }
 
     /// Opens a panel to the right of this group, or brings it there.
@@ -511,7 +579,7 @@ impl Pane {
         }
     }
 
-    /// All panels in one group again.
+    /// All panels in one group again, and the terminal below.
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let front = self.front(cx);
         let Some(dock) = self.dock.clone() else {
@@ -525,10 +593,7 @@ impl Pane {
             slot.update(cx, |slot, _| slot.hidden = false);
         }
         dock.update(cx, |dock, cx| dock.set_zoomed_out(window, cx));
-        let layout = Layout::Tabs {
-            tabs,
-            active: front,
-        };
+        let layout = low_apart(tabs, front);
         self.arrange(&layout, window, cx);
         self.last.set(None);
         cx.notify();
@@ -636,8 +701,11 @@ impl Pane {
             tabs: layout.as_ref().map(Layout::kinds).unwrap_or_default(),
             active: self.front(cx),
             hidden: slots.filter(|s| s.hidden).map(|s| s.kind).collect(),
-            // One group needs no more than its tabs.
-            layout: layout.filter(|layout| matches!(layout, Layout::Split { .. })),
+            // One group needs no more than its tabs, unless it would come back as two.
+            layout: layout.filter(|layout| match layout {
+                Layout::Split { .. } => true,
+                Layout::Tabs { tabs, .. } => tabs.iter().any(|kind| kind.is_low()),
+            }),
         };
         if saved.0.get(&self.id) == Some(&now) {
             return;
@@ -664,8 +732,15 @@ impl Pane {
 
     /// Brings a panel to the front, and the keyboard to it if there is something to type into.
     pub fn open(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        if kind.is_low() && self.chosen.is_none() {
+            self.dock(window, cx);
+            // Alone it would have the whole height.
+            if self.slots.is_empty() {
+                self.open(Kind::Overview, window, cx);
+            }
+        }
         self.build(kind, window, cx);
-        self.place(kind, None, true, window, cx);
+        self.place(kind, true, window, cx);
         self.fresh = Some(kind);
         self.refresh(kind, window, cx);
         match kind {
@@ -857,7 +932,7 @@ impl Pane {
         self.build(kind, window, cx);
         self.dock(window, cx);
         let front = front || self.is_empty(cx);
-        self.place(kind, None, front, window, cx);
+        self.place(kind, front, window, cx);
         cx.notify();
     }
 
@@ -1471,6 +1546,66 @@ mod tests {
         bench.send(ToggleConversation);
         assert_eq!(bench.shown(), (true, true));
         assert!(bench.writing());
+    }
+
+    #[gpui_kit::test]
+    fn the_terminal_is_below_the_others(cx: &mut TestAppContext) {
+        let mut bench = bench("", cx);
+        bench.act(|pane, window, cx| {
+            pane.pick(Changes, window, cx);
+            pane.split(Changes, Placement::Right, window, cx);
+            pane.open(Terminal, window, cx);
+        });
+        assert_eq!(bench.groups(), [[Overview], [Changes], [Terminal]]);
+        let saved = bench.saved().layout;
+        let Some(Layout::Split { down, sizes, parts }) = &saved else {
+            panic!("{saved:?}");
+        };
+        // Over the whole width, and lower than what is above.
+        assert!(*down && parts.len() == 2 && sizes[0] > sizes[1], "{saved:?}");
+        // With the keyboard in it, other panels still open above.
+        bench.act(|pane, window, cx| {
+            pane.focus(window, cx);
+            pane.pick(Terminal, window, cx);
+            pane.pick(Progress, window, cx);
+        });
+        assert_eq!(
+            bench.groups(),
+            [vec![Progress, Overview], vec![Changes], vec![Terminal]]
+        );
+        // Unless someone chooses its group.
+        bench.act(|pane, window, cx| {
+            let node = pane.groups(cx)[2].node;
+            pane.open_in(Files, node, window, cx);
+        });
+        assert_eq!(bench.groups()[2], [Files, Terminal]);
+        bench.act(|pane, window, cx| pane.reset(window, cx));
+        assert_eq!(bench.groups()[1], [Terminal]);
+        assert_eq!(bench.groups().len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_terminal_that_was_dragged_up_stays_there(cx: &mut TestAppContext) {
+        let old = r#"{"tabs": ["Overview", "Terminal"], "active": "Overview"}"#;
+        let mut bench = bench(old, cx);
+        assert_eq!(bench.groups(), [[Overview], [Terminal]]);
+        bench.act(|pane, window, cx| {
+            let (node, slot) = (pane.groups(cx)[0].node, pane.slot_of(Terminal, cx).unwrap());
+            let to = InsertTarget::Tabs {
+                node,
+                ix: None,
+                activate: true,
+            };
+            let dock = pane.dock.clone().unwrap();
+            dock.update(cx, |dock, cx| dock.move_panel(panel(&slot), to, window, cx));
+        });
+        assert_eq!(bench.groups(), [[Terminal, Overview]]);
+        bench.act(|pane, window, cx| {
+            pane.dock = None;
+            pane.slots.clear();
+            pane.restore(window, cx);
+        });
+        assert_eq!(bench.groups(), [[Terminal, Overview]]);
     }
 
     #[gpui_kit::test]
