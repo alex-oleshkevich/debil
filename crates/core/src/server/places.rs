@@ -345,7 +345,7 @@ impl Server {
         session.close();
         session.load(&self.store);
         self.drop_pictures(&session);
-        self.news.push(Told::Gone(id.into()));
+        self.news.push((None, Told::Gone(id.into())));
         self.close_pages(id);
         let (folders, owner) = (session.meta.folders(), id.to_owned());
         spawn_blocking(move || {

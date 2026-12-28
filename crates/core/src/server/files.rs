@@ -157,12 +157,13 @@ impl Server {
                 removed: files.iter().map(|f| f.3).sum(),
                 failed,
             };
-            this.news.push(Told::Tally {
+            let tally = Told::Tally {
                 session,
                 tally,
                 files,
                 branch,
-            });
+            };
+            this.news.push((None, tally));
         });
     }
 

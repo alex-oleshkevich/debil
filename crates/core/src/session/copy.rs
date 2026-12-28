@@ -2,6 +2,8 @@
 //! original by what is sent here.
 
 use super::*;
+use crate::calls::Far;
+use crate::host::Host;
 use std::collections::BTreeMap;
 
 /// All of a session but its transcript.
@@ -46,6 +48,58 @@ pub struct Update {
     items: Vec<(usize, Change)>,
     /// The copy starts over with this.
     all: bool,
+}
+
+impl Update {
+    /// The folder of the session and its agent, if they are told.
+    pub fn about(&self) -> Option<(&str, &Path)> {
+        let meta = &self.head.as_ref()?.meta;
+        Some((&meta.agent, &meta.cwd))
+    }
+
+    /// For a window that does not have the transcript. `None` if only that has changed.
+    pub fn without_items(&self) -> Option<Self> {
+        let mut head = self.head.clone()?;
+        head.loaded = false;
+        Some(Self {
+            session: self.session.clone(),
+            head: Some(head),
+            items: vec![],
+            all: self.all,
+        })
+    }
+
+    /// Enough for the list of sessions, without a connection to where they are.
+    pub fn outline(&self) -> Option<Self> {
+        let mut head = self.head.clone()?;
+        head.loaded = false;
+        head.live = false;
+        Some(Self {
+            session: self.session.clone(),
+            head: Some(head),
+            items: vec![],
+            all: true,
+        })
+    }
+}
+
+/// From another computer. The transcript names files as they are called there.
+impl Far for Update {
+    fn at(mut self, host: &Host) -> Self {
+        if let Some(head) = &mut self.head {
+            head.meta = std::mem::take(&mut head.meta).at(host);
+            let requests = std::mem::take(&mut head.requests);
+            head.requests = requests.at(host);
+        }
+        for (_, change) in &mut self.items {
+            if let Change::Whole(item) = change
+                && let Body::User(prompt) = &mut item.body
+            {
+                *prompt = std::mem::take(prompt).at(host);
+            }
+        }
+        self
+    }
 }
 
 /// What a copy does not have yet, by item.
@@ -131,6 +185,18 @@ impl Session {
             session: self.meta.id.clone(),
             head: Some(Box::new(self.head())),
             items: items.enumerate().collect(),
+            all: true,
+        }
+    }
+
+    /// The same for a window that has to ask for the transcript when it needs it.
+    pub fn outline(&self) -> Update {
+        let mut head = self.head();
+        head.loaded = false;
+        Update {
+            session: self.meta.id.clone(),
+            head: Some(Box::new(head)),
+            items: vec![],
             all: true,
         }
     }

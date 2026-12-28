@@ -1,6 +1,6 @@
 //! The edges of the window: the rail with the places on the left and the status bar below.
 
-use crate::model::Model;
+use crate::model::{Link, Model};
 use crate::needs;
 use crate::shell::{Page, Shell};
 use crate::theme::{RAIL, STATUS_BAR, palette};
@@ -191,7 +191,10 @@ impl Shell {
         let server = dir
             .as_deref()
             .and_then(host::of)
-            .map(|host| (crate::remote::host_icon(&host), host.name().to_owned()));
+            .map(|host| {
+                let away = matches!(model.link(&host), Some(Link::Away(_)));
+                (crate::remote::host_icon(&host), host, away)
+            });
         let agents = session.filter(|_| !self.ide);
         let branch = agents.and_then(|s| model.branches.get(&s.meta.id)).cloned();
         let tally = session.and_then(|s| model.tallies.get(&s.meta.id)).copied();
@@ -210,12 +213,23 @@ impl Shell {
             .border_color(p.line)
             .text_size(crate::theme::scaled(12.))
             .text_color(p.soft)
-            .children(server.map(|(icon, name)| {
-                h_flex()
-                    .px(px(7.))
-                    .gap(px(5.))
+            .children(server.map(|(icon, host, away)| {
+                let name = visible(host.name());
+                if !away {
+                    return h_flex()
+                        .px(px(7.))
+                        .gap(px(5.))
+                        .child(Icon::new(icon).xsmall())
+                        .child(name)
+                        .into_any_element();
+                }
+                cell("status-server", "Connect again", cx)
+                    .text_color(p.orange)
                     .child(Icon::new(icon).xsmall())
-                    .child(visible(&name))
+                    .child(format!("{name}, no connection"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.model.read(cx).connect(&host)))
+                    .test_support()
+                    .into_any_element()
             }))
             .children(left)
             .children(branch.map(|branch| {

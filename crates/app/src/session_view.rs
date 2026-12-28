@@ -2,7 +2,7 @@
 
 use crate::composer::{Composer, ComposerEvent, Target};
 use crate::editor::EditorView;
-use crate::model::{Model, ModelEvent, rule_text};
+use crate::model::{Link, Model, ModelEvent, rule_text};
 use crate::pane::{Kind, Pane};
 use crate::picture::{Source, with_menu, with_menus};
 use crate::question::prompt_text;
@@ -944,7 +944,7 @@ impl SessionView {
                     .children((!prompt.images.is_empty()).then(|| {
                         h_flex().gap_2().flex_wrap().justify_end().children(
                             prompt.images.iter().enumerate().map(|(index, path)| {
-                                let image = img(path.clone())
+                                let image = img(crate::picture::file(path))
                                     .max_w(px(220.))
                                     .max_h(px(160.))
                                     .rounded(px(6.))
@@ -2224,6 +2224,32 @@ impl SessionView {
                 )
             })
             .into_any_element()
+    }
+
+    /// The computer with the session cannot be reached now.
+    fn away(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (host, link) = self.model.read(cx).link_of(&self.id)?;
+        let name = visible(host.name());
+        let icon = Icon::new(crate::remote::host_icon(&host)).small();
+        let row = |text: String| {
+            tray_row("server-away", cx)
+                .child(icon)
+                .child(div().flex_1().min_w_0().truncate().child(text))
+        };
+        let why = match link {
+            Link::Connected => return None,
+            Link::Connecting => {
+                return Some(row(format!("Connecting to {name}…")).into_any_element());
+            }
+            Link::Away(why) => why,
+        };
+        let row = row(format!("No connection to {name}. Its agents go on there."));
+        let button = quiet("connect-server", cx)
+            .xsmall()
+            .label("Connect")
+            .when(!why.is_empty(), |this| this.tooltip(visible(&why)))
+            .on_click(cx.listener(move |this, _, _, cx| this.model.read(cx).connect(&host)));
+        Some(row.child(button).into_any_element())
     }
 
     /// The session has cost as much as it may, and what can be done about that.
@@ -3541,6 +3567,7 @@ impl Render for SessionView {
             tray.push(self.tasks(&plan, cx));
         }
         tray.extend(goal.map(|goal| self.goal(&goal, cx)));
+        tray.extend(self.away(cx));
         tray.extend(self.over_limit(cx));
         if !queue.is_empty() {
             tray.push(self.queue(&queue, paused, running, cx));

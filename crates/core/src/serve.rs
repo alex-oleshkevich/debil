@@ -1,12 +1,24 @@
-//! The part that runs on another computer: it does there what a person asks for here.
-//! Lines of JSON come in on stdin and go out on stdout, so it needs no port and no password.
+//! What runs on another computer: it does there what a person asks for here, in lines of JSON.
+//!
+//! The server itself goes on when nobody is connected (see `daemon`). What ssh starts only
+//! carries lines between it and the app, so it needs no port and no password (see `front`).
+
+#[cfg(unix)]
+mod daemon;
+#[cfg(unix)]
+mod front;
+
+#[cfg(unix)]
+pub use daemon::daemon;
+#[cfg(unix)]
+pub use front::front;
 
 use crate::config::{Agent, data_dir};
 use crate::event::{Command, Event, Level, Mode};
 use crate::oauth::Logins;
 use crate::provider::SessionSpec;
 use crate::rules::{Rule, RuleStore};
-use crate::runtime::{Handle, Runtime};
+use crate::server::{Ask, Told};
 use crate::store::{Team, Tuning, project_dir, session_dir};
 use crate::{customize, debug, git, host, programs, pull, search};
 use anyhow::{Result, bail};
@@ -14,8 +26,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_value, to_value};
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead as _, Write as _};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,11 +54,35 @@ pub enum Down {
         command: Command,
         /// The pictures of a message, which are files on the computer of the person.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pictures: Vec<String>,
+        pictures: Vec<Option<String>>,
     },
     Rules {
         session: u64,
         rules: Vec<Rule>,
+    },
+    /// The program that ssh has started says where the ssh keys are that it was lent.
+    From { keys: Option<PathBuf> },
+    /// An app of another version wants to start its own server.
+    Leave,
+    /// A window wants to see the sessions here. It has the same number when it comes back.
+    Join {
+        window: u64,
+        /// The sessions whose transcript it shows.
+        open: Vec<String>,
+    },
+    Ask {
+        number: u64,
+        wants: bool,
+        ask: Box<Ask>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<Option<String>>,
+    },
+    /// What the person has decided. It stays the same while nobody is connected.
+    Lend {
+        rules: Option<BTreeMap<String, Vec<Rule>>>,
+        trusted: Option<Vec<PathBuf>>,
+        /// Access to MCP servers, by address.
+        logins: BTreeMap<String, String>,
     },
 }
 
@@ -62,6 +97,25 @@ pub enum Up {
     Event {
         session: u64,
         event: Event,
+    },
+    /// The first line of the server.
+    Hello {
+        version: String,
+        protocol: u32,
+        /// An agent works or somebody else is connected.
+        needed: bool,
+    },
+    Joined {
+        /// Another one after the server was started anew.
+        epoch: String,
+        /// The last request it has from this window.
+        got: u64,
+    },
+    Got {
+        number: u64,
+    },
+    Told {
+        told: Box<Told>,
     },
 }
 
@@ -169,17 +223,11 @@ impl Down {
     pub fn command(session: u64, mut command: Command, events: &UnboundedSender<Event>) -> Self {
         let mut pictures = Vec::new();
         if let Command::Prompt(prompt) | Command::Steer(prompt) = &mut command {
-            prompt.images.retain(|path| match std::fs::read(path) {
-                Ok(bytes) => {
-                    pictures.push(STANDARD.encode(bytes));
-                    true
-                }
-                Err(error) => {
-                    let text = format!("{} could not be attached: {error}", path.display());
-                    let _ = events.send(Event::notice(Level::Warning, text));
-                    false
-                }
-            });
+            let mut problems = Vec::new();
+            (prompt.images, pictures) = packed(&prompt.images, &mut problems);
+            for text in problems {
+                let _ = events.send(Event::notice(Level::Warning, text));
+            }
         }
         Down::Command {
             session,
@@ -189,29 +237,9 @@ impl Down {
     }
 }
 
-fn say(message: &Up) {
-    let line = serde_json::to_string(message).expect("messages are plain data");
-    // One lock for all of it, so that lines of several threads do not mix.
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}").and_then(|()| out.flush());
-}
-
-struct Running {
-    commands: UnboundedSender<Command>,
-    rules: Arc<RuleStore>,
-    project: PathBuf,
-}
-
-/// What agents read ends up in here.
-fn open_only_to_us(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
+/// The number of what is said here. A server that is at work and has the same one goes on with
+/// a newer app.
+const PROTOCOL: u32 = 1;
 
 static AWAY: AtomicBool = AtomicBool::new(false);
 
@@ -220,84 +248,29 @@ pub fn is_away() -> bool {
     AWAY.load(Ordering::Relaxed)
 }
 
-/// Works until the connection ends, which also ends every agent.
-pub fn run() -> Result<()> {
-    AWAY.store(true, Ordering::Relaxed);
-    crate::config::load_shell_path();
-    open_only_to_us(&data_dir())?;
-    std::thread::spawn(|| forget_pictures(&data_dir().join("pictures")));
-    println!("{READY}");
-    let runtime = Runtime::new();
-    let mut sessions: HashMap<u64, Running> = HashMap::new();
-    for line in std::io::stdin().lock().lines() {
-        let message = match serde_json::from_str(&line?) {
-            Ok(message) => message,
+/// Pictures as they are sent, with those left out that cannot be read. One that is on the
+/// other computer already has no content.
+pub(crate) fn packed(
+    images: &[PathBuf],
+    problems: &mut Vec<String>,
+) -> (Vec<PathBuf>, Vec<Option<String>>) {
+    let one = |path: &PathBuf| {
+        if host::of(path).is_some() {
+            return Some((path.clone(), None));
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => Some((path.clone(), Some(STANDARD.encode(bytes)))),
             Err(error) => {
-                eprintln!("unknown message: {error}");
-                continue;
-            }
-        };
-        match message {
-            Down::Call { id, name, args } => {
-                std::thread::spawn(move || {
-                    let answer = answer(&name, args).map_err(|e| format!("{e:#}"));
-                    say(&Up::Answer { id, answer });
-                });
-            }
-            Down::Start { session, start } => {
-                sessions.retain(|_, s| !s.commands.is_closed());
-                let short = start.short;
-                let spec = start.spec();
-                let (rules, project) = (spec.rules.clone(), spec.project.clone());
-                let folder = spec.context_file.parent().map(Path::to_owned);
-                let Handle {
-                    commands,
-                    mut events,
-                } = runtime.start(spec);
-                std::thread::spawn(move || {
-                    while let Some(event) = events.blocking_recv() {
-                        say(&Up::Event { session, event });
-                    }
-                    if let Some(folder) = folder.filter(|_| short) {
-                        let _ = std::fs::remove_dir_all(folder);
-                    }
-                });
-                sessions.insert(
-                    session,
-                    Running {
-                        commands,
-                        rules,
-                        project,
-                    },
-                );
-            }
-            Down::Command {
-                session,
-                mut command,
-                pictures,
-            } => {
-                let Some(running) = sessions.get(&session) else {
-                    continue;
-                };
-                if let Command::Prompt(prompt) | Command::Steer(prompt) = &mut command {
-                    prompt.images = keep(&prompt.images, &pictures);
-                }
-                let _ = running.commands.send(command);
-            }
-            Down::Rules { session, rules } => {
-                if let Some(running) = sessions.get(&session) {
-                    running.rules.lend(&running.project, rules);
-                }
+                problems.push(format!("{} could not be attached: {error}", path.display()));
+                None
             }
         }
-    }
-    drop(sessions);
-    runtime.shutdown();
-    Ok(())
+    };
+    images.iter().filter_map(one).unzip()
 }
 
 /// Removes pictures that no conversation has needed for a month.
-fn forget_pictures(dir: &Path) {
+pub(crate) fn forget_pictures(dir: &Path) {
     let month = Duration::from_secs(30 * 24 * 3600);
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let changed = entry.metadata().and_then(|m| m.modified());
@@ -309,12 +282,14 @@ fn forget_pictures(dir: &Path) {
 }
 
 /// Puts pictures where an agent can read them.
-fn keep(names: &[PathBuf], pictures: &[String]) -> Vec<PathBuf> {
-    let dir = data_dir().join("pictures");
-    let one = |(name, picture): (&PathBuf, &String)| {
+fn keep(dir: &Path, names: &[PathBuf], pictures: &[Option<String>]) -> Vec<PathBuf> {
+    let one = |(name, picture): (&PathBuf, &Option<String>)| {
+        let Some(picture) = picture else {
+            return Some(name.clone());
+        };
         let kind = name.extension().and_then(|e| e.to_str()).unwrap_or("png");
         let file = dir.join(format!("{}.{kind}", uuid::Uuid::new_v4()));
-        let written = std::fs::create_dir_all(&dir)
+        let written = std::fs::create_dir_all(dir)
             .and_then(|()| std::fs::write(&file, STANDARD.decode(picture).unwrap_or_default()));
         written
             .map_err(|e| eprintln!("{}: {e}", file.display()))
@@ -337,6 +312,22 @@ pub(crate) fn answer(name: &str, args: Value) -> Result<Value> {
         "search" => search::answer(function, args),
         _ => only_there(name, args),
     }
+}
+
+/// Looks in the sessions that are kept on this computer for the app.
+#[cfg(unix)]
+fn find(ids: Vec<String>, text: &str) -> Vec<crate::session::Found> {
+    let home = daemon::home();
+    let file = |id: String| {
+        let file = session_dir(&home, &id).join("events.jsonl");
+        (id, file)
+    };
+    crate::session::find(ids.into_iter().map(file), text)
+}
+
+#[cfg(not(unix))]
+fn find(_: Vec<String>, _: &str) -> Vec<crate::session::Found> {
+    vec![]
 }
 
 /// What the app only asks of another computer, since it does it in its own way here.
@@ -362,6 +353,10 @@ fn only_there(name: &str, args: Value) -> Result<Value> {
                 host::write(&to.join("context.json"), std::fs::read(context)?)?;
             }
             to_value(crate::store::copy_agents(&from, &to)?)?
+        }
+        "find in sessions" => {
+            let (ids, text): (Vec<String>, String) = from_value(args)?;
+            to_value(find(ids, &text))?
         }
         "delete session" => {
             let (id,): (String,) = from_value(args)?;

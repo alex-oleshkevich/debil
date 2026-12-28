@@ -52,6 +52,8 @@ fn works_in_a_folder_on_another_computer() {
         std::env::set_var("DEBIL_SERVER_DIR", &bin);
         std::env::set_var("HOME", &root);
         std::env::set_var("SHELL", "/bin/sh");
+        // The server stays for a moment when this is over.
+        std::env::set_var("DEBIL_SERVER_REST", "1");
         for name in [
             "XDG_CACHE_HOME",
             "XDG_DATA_HOME",

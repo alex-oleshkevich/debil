@@ -1,6 +1,6 @@
 //! Ctrl/Cmd+K: commands, sessions and messages. Ctrl/Cmd+P: files by name.
 
-use crate::model::{Hit, Model};
+use crate::model::{Hit, Link, Model};
 use crate::pane::Kind;
 use crate::settings_view::Section;
 use crate::shell::{Page, Shell};
@@ -261,7 +261,7 @@ pub fn open(
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
-    let commands = vec![
+    let mut commands = vec![
         action("New session", IconName::SquarePen, NewSessionAction),
         action("Open folder…", IconName::FolderOpen, OpenFolder),
         action("Folder on a server…", IconName::Server, OpenOnServer),
@@ -380,6 +380,20 @@ pub fn open(
         ),
     ];
     let list = model.read(cx);
+    for host in list.servers() {
+        let (icon, name) = (crate::remote::host_icon(&host), visible(host.name()));
+        if matches!(list.link(&host), Some(Link::Away(_))) {
+            let host = host.clone();
+            let label = format!("Connect to {name}");
+            commands.push(entry(label, icon.clone(), move |shell, _, cx| {
+                shell.model.read(cx).connect(&host)
+            }));
+        }
+        let label = format!("Take the sessions on {name} out of the list, they stay there");
+        commands.push(entry(label, icon, move |shell, _, cx| {
+            shell.model.read(cx).forget_server(&host)
+        }));
+    }
     let mut sessions: Vec<_> = list.sessions.iter().filter(|s| !s.meta.archived).collect();
     sessions.sort_by_key(|s| std::cmp::Reverse(s.meta.updated));
     let sessions: Vec<Entry> = sessions

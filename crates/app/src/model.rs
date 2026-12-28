@@ -19,9 +19,13 @@ use debil_core::pull::{self, Pull};
 use debil_core::review::{Reviews, Saved};
 use debil_core::rules::{RuleStore, Subject};
 use debil_core::runtime::Runtime;
-use debil_core::server::{self, Ask, Client, Do, News, NewSession, Parts, Queued, Setup, Start, Told};
+pub use debil_core::server::Link;
+use debil_core::server::{
+    self, Ask, Client, Do, News, NewSession, Parts, Queued, Setup, Start, Told,
+};
 pub use debil_core::server::{Back, Place, Sessions, Taken, Tally, slug_of, unseen, wants_long_plan};
-use debil_core::session::{Remember, Session, When, first_line};
+pub use debil_core::session::Found as Hit;
+use debil_core::session::{Remember, Session, When, find};
 use debil_core::speech::{self, SpeechModel};
 use debil_core::store::{
     Arena, SessionMeta, Space, Store, Team, Tuning, broken, now, read_json, write_json,
@@ -39,13 +43,8 @@ use tokio::sync::{mpsc::UnboundedReceiver, oneshot};
 /// What is new in the browser is shown at most this often.
 const COALESCE: Duration = Duration::from_millis(33);
 
-/// A message with the words that were searched for.
-#[derive(Clone)]
-pub struct Hit {
-    pub session: String,
-    pub item: String,
-    pub line: String,
-}
+/// A search does not wait longer for other computers.
+const SEARCH: Duration = Duration::from_secs(5);
 
 pub enum ModelEvent {
     /// The transcript of this session changed.
@@ -292,9 +291,11 @@ impl Model {
             store: store.clone(),
             rules: rules.clone(),
             runtime: runtime.clone(),
+            rest: None,
         };
         let (client, mut told) = Client::here(parts, debil_core::calls::as_lines());
-        let start = match told.blocking_recv() {
+        let first = told.blocking_recv().map(|told| client.hear(told));
+        let start = match first.into_iter().flatten().next() {
             Some(Told::Start(start)) => start,
             _ => Start::default(),
         };
@@ -360,6 +361,10 @@ impl Model {
         };
         model.listen(told, cx);
         model.tell_setup();
+        model.client.reach();
+        if let Some(dir) = &model.draft.dir {
+            model.meet(dir);
+        }
         model.load_keys(cx);
         model.load_logins(renewed, cx);
         model.load_forges(cx);
@@ -1111,8 +1116,16 @@ impl Model {
     }
 
     fn hear(&mut self, told: Told, cx: &mut Context<Self>) {
+        for told in self.client.hear(told) {
+            self.take(told, cx);
+        }
+    }
+
+    fn take(&mut self, told: Told, cx: &mut Context<Self>) {
         match told {
-            Told::Start(_) => {}
+            // Whoever asked has it already, and the way to a server is known by the client.
+            Told::Answer(..) => return,
+            Told::Start(_) | Told::There(..) | Told::Link(..) => {}
             Told::Session { update, quiet } => {
                 let id = update.session.clone();
                 self.sessions.follow(*update);
@@ -1141,7 +1154,6 @@ impl Model {
                 };
                 cx.emit(ModelEvent::Files(session));
             }
-            Told::Answer(number, answer) => return self.client.settle(number, answer),
             Told::News(news) => self.hear_news(news, cx),
         }
         cx.notify();
@@ -1266,6 +1278,15 @@ impl Model {
     }
 
     pub fn answer(&self, id: &str, request: &str, answer: Answer, remember: Remember) {
+        // What the person allows for longer is kept here, also for sessions on other computers.
+        let session = self.session(id).filter(|_| self.client.host_of(id).is_some());
+        if let Some((Some(place), rules)) = session.map(|s| s.lasting(request, &answer, remember)) {
+            for rule in rules {
+                if let Err(error) = self.rules.add(&place, rule) {
+                    log::error!("a rule could not be saved: {error:#}");
+                }
+            }
+        }
         let request = request.to_owned();
         self.to(
             id,
@@ -2159,52 +2180,76 @@ impl Model {
         within: impl Fn(&SessionMeta) -> bool,
         cx: &mut Context<Self>,
     ) -> Task<Vec<Hit>> {
-        let needle = text.to_lowercase();
-        // As it is written in the file.
-        let quoted = serde_json::to_string(&needle).unwrap_or_default();
-        let quoted = quoted.trim_matches('"').to_owned();
-        let files: Vec<(String, PathBuf)> = self
-            .sessions
-            .iter()
-            .filter(|s| within(&s.meta))
-            .map(|s| {
-                let id = s.meta.id.clone();
-                let file = self.store.session_dir(&id).join("events.jsonl");
-                (id, file)
-            })
-            .collect();
+        let mut here = Vec::new();
+        let mut there: BTreeMap<Host, Vec<String>> = BTreeMap::new();
+        for session in self.sessions.iter().filter(|s| within(&s.meta)) {
+            let id = session.meta.id.clone();
+            match self.client.host_of(&id) {
+                Some(host) => there.entry(host).or_default().push(id),
+                None => {
+                    let file = self.store.session_dir(&id).join("events.jsonl");
+                    here.push((id, file));
+                }
+            }
+        }
+        // Nobody is asked for a password because of a search.
+        there.retain(|host, _| host.is_connected());
+        let text = text.to_owned();
         cx.background_spawn(async move {
-            let mut found = Vec::new();
-            for (id, file) in files {
-                let Ok(text) = std::fs::read_to_string(&file) else {
-                    continue;
-                };
-                // Most sessions are ruled out without reading them as JSON.
-                if !text.to_lowercase().contains(&quoted) {
-                    continue;
-                }
-                let hit = text.lines().rev().find_map(|line| {
-                    let Ok(Event::Item(item)) = serde_json::from_str(line) else {
-                        return None;
-                    };
-                    let (Body::User(Prompt { text, .. }) | Body::Assistant { text }) = item.body
-                    else {
-                        return None;
-                    };
-                    let line = text.lines().find(|l| l.to_lowercase().contains(&needle))?;
-                    Some((item.id, first_line(line, 100)))
+            let (said, answers) = std::sync::mpsc::channel();
+            for (host, ids) in there {
+                let (said, text) = (said.clone(), text.clone());
+                std::thread::spawn(move || {
+                    let found = host.call::<Vec<Hit>>("find in sessions", (ids, text));
+                    let found = found.inspect_err(|e| log::warn!("{}: {e:#}", host.name()));
+                    let _ = said.send(found.unwrap_or_default());
                 });
-                found.extend(hit.map(|(item, line)| Hit {
-                    session: id,
-                    item,
-                    line,
-                }));
-                if found.len() >= 30 {
-                    break;
-                }
+            }
+            drop(said);
+            let mut found = find(here, &text);
+            let end = Instant::now() + SEARCH;
+            while let Ok(more) =
+                answers.recv_timeout(end.saturating_duration_since(Instant::now()))
+            {
+                found.extend(more);
             }
             found
         })
+    }
+
+    // ---- Servers on other computers ----
+
+    /// How it stands with the server that has this session. `None` if it is here.
+    pub fn link_of(&self, session: &str) -> Option<(Host, Link)> {
+        let host = self.client.host_of(session)?;
+        let link = self.client.link(&host)?;
+        Some((host, link))
+    }
+
+    pub fn link(&self, host: &Host) -> Option<Link> {
+        self.client.link(host)
+    }
+
+    /// The computers with sessions of their own that are known here.
+    pub fn servers(&self) -> Vec<Host> {
+        self.client.hosts()
+    }
+
+    /// The person may be asked for a password.
+    pub fn connect(&self, host: &Host) {
+        self.client.connect(host);
+    }
+
+    /// Its sessions leave the list. They go on there and come back once it is used again.
+    pub fn forget_server(&self, host: &Host) {
+        self.client.forget(host);
+    }
+
+    /// The next session may be on another computer, which can have sessions already.
+    pub fn meet(&self, dir: &Path) {
+        if let Some(host) = host::of(dir) {
+            self.client.meet(&host);
+        }
     }
 
     pub fn running(&self) -> usize {

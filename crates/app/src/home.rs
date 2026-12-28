@@ -120,6 +120,7 @@ impl Home {
         self.model.update(cx, |model, cx| {
             cx.emit(ModelEvent::Draft);
             model.draft.dir = Some(dir.into());
+            model.meet(dir);
             model.draft.extra.clear();
             model.draft.place = Place::Local;
             model.draft.parent = None;
