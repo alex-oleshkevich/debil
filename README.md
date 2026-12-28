@@ -55,7 +55,7 @@ What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [doc
   Design Mode changes text, colours and spacing on the page and hands the changes to an agent. The developer tools are those of Chrome.
 - An Android emulator that you and the agent use together: a live screen, touches and keys, the log beside it, and a note when an app
   crashes. Agents press elements by name, type, read the log, install and start apps, after you allow it, and wait while you touch the
-  screen. It needs the Android SDK and a virtual device; nothing of it is downloaded.
+  screen or have taken it over. It needs the Android SDK and a virtual device; nothing of it is downloaded.
 - Computer use: an agent looks at the screen and uses the mouse and keyboard, after you allow it. It reads
   buttons and fields by name where programs tell them, and can be kept to one program.
 - Terminal apps (TUI) on a screen that you and the agent share: it reads the text and the colours, presses keys, clicks, waits for a text and

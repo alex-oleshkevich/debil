@@ -203,7 +203,12 @@ impl Hub {
                 .context("This emulator is not open in this session. Use open first.")?
             }
         };
-        let before = live.now().log.total;
+        let before = {
+            let mut now = live.now();
+            now.used.insert(session.into());
+            now.log.total
+        };
+        self.touch();
         let (mut text, picture) = self.work_on(&live, session, action, args).await?;
         let now = live.now();
         for crash in now.log.crashes.iter().filter(|c| c.number > before) {
