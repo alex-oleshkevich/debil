@@ -1,7 +1,7 @@
 //! What language servers know, shown in the editor: problems, completions, definitions,
 //! uses, renaming, formatting and quick fixes.
 
-use crate::editor::{EditorView, Side, read_text, with_ends};
+use crate::editor::{Around, EditorView, Side, read_text, with_ends};
 use crate::model::{Model, ModelEvent};
 use crate::question::prompt_text;
 use crate::shell::agree;
@@ -1146,6 +1146,16 @@ impl EditorView {
         )
     }
 
+    /// Makes room for a list that was not searched for.
+    fn show_found(&mut self, cx: &mut Context<Self>) {
+        self.side = Side::Search;
+        self.tree_open = true;
+        self.listing = true;
+        if self.outside {
+            self.tell(Around::Found, cx);
+        }
+    }
+
     /// Lists where the name at the cursor is used.
     pub(crate) fn find_uses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let word = self.word_here(cx);
@@ -1159,9 +1169,7 @@ impl EditorView {
             return;
         };
         let root = self.root.clone().unwrap_or_default();
-        self.side = Side::Search;
-        self.tree_open = true;
-        self.listing = true;
+        self.show_found(cx);
         self.hits.clear();
         self.found = Some(Found::Uses(word));
         self.searching = true;
@@ -1477,9 +1485,7 @@ impl EditorView {
                         .child(count(IconName::TriangleAlert, warnings, p.orange)),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.side = Side::Search;
-                    this.tree_open = true;
-                    this.listing = true;
+                    this.show_found(cx);
                     this.list_problems(cx);
                 }))
         });

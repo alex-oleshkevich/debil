@@ -8,7 +8,7 @@ use crate::home::{Home, typed_path};
 use crate::model::{Back, Model, ModelEvent, ago};
 use crate::palette;
 use crate::pane::Kind;
-use crate::places::Place;
+use crate::places::{List, Place};
 use crate::question::{Question, no_folder, prompt_text};
 use crate::session_view::{SessionView, go_back};
 use crate::sessions_page::SessionsPage;
@@ -154,6 +154,8 @@ pub struct Shell {
     pub list_scroll: ScrollHandle,
     tabs_scroll: ScrollHandle,
     pub sidebar_open: bool,
+    /// What the column there lists.
+    pub list: List,
     /// Groups of the sidebar that are folded.
     pub folded: HashSet<String>,
     pub(crate) home: Entity<Home>,
@@ -215,6 +217,7 @@ impl Shell {
             ide,
             last_work: Page::Home,
             sidebar_open: true,
+            list: List::default(),
             folded: HashSet::new(),
             home,
             settings,
@@ -696,7 +699,7 @@ impl Shell {
         lead.map(|(_, id)| id.clone()).or(ids.last().cloned())
     }
 
-    fn front(&self) -> Option<Entity<SessionView>> {
+    pub fn front(&self) -> Option<Entity<SessionView>> {
         self.sessions.get(&self.front_id()?).cloned()
     }
 
@@ -1652,6 +1655,17 @@ impl Shell {
         list
     }
 
+    /// Whether a session with room for panels is in front.
+    fn is_beside(&self) -> bool {
+        self.place() == Place::Agents && self.front().is_some()
+    }
+
+    pub fn toggle_beside(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_front(window, cx, move |view, window, cx| {
+            view.toggle_tab(kind, window, cx)
+        });
+    }
+
     fn show_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         if !self.ide {
             self.set_ide(true, window, cx);
@@ -2079,9 +2093,10 @@ impl Render for Shell {
                     }))
             })
             .child(content);
-        // The other places need the room for lists of their own.
-        let sidebar = self.sidebar_open && self.place() == Place::Agents;
-        let body = if sidebar {
+        if self.column_is_old(cx) {
+            cx.defer_in(window, |this, window, cx| this.point_column(window, cx));
+        }
+        let body = if let Some(list) = self.column() {
             let width = self.model.read(cx).settings.sidebar.width;
             let model = self.model.clone();
             h_resizable("sidebar-split")
@@ -2090,7 +2105,7 @@ impl Render for Shell {
                         .size(px(width.unwrap_or(288) as f32))
                         .size_range(px(220.)..px(480.))
                         .fixed()
-                        .child(self.sidebar(cx)),
+                        .child(self.left(list, cx)),
                 )
                 .child(resizable_panel().child(main))
                 .on_resize(move |state, _, cx| {
@@ -2205,9 +2220,15 @@ impl Render for Shell {
                 this.show_beside(Kind::Browser, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ShowExplorer, window, cx| {
-                this.show_side(Side::Explorer, window, cx)
+                match this.is_beside() {
+                    true => this.toggle_list(List::Files, window, cx),
+                    false => this.show_side(Side::Explorer, window, cx),
+                }
             }))
             .on_action(cx.listener(|this, _: &ShowDebugger, window, cx| {
+                if this.is_beside() {
+                    return this.toggle_beside(Kind::Debugger, window, cx);
+                }
                 let on = !this.ide || !this.editor.read(cx).debug_open;
                 if !this.ide {
                     this.set_ide(true, window, cx);
@@ -2216,6 +2237,10 @@ impl Render for Shell {
                     .update(cx, |editor, cx| editor.show_debugger(on, cx))
             }))
             .on_action(cx.listener(|this, _: &FindInFiles, window, cx| {
+                if this.is_beside() {
+                    this.show_list(List::Search, window, cx);
+                    return this.write_search(window, cx);
+                }
                 this.show_side(Side::Search, window, cx)
             }))
             // The keyboard may be elsewhere, such as when these come from a menu.
