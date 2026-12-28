@@ -86,6 +86,10 @@ pub struct Screen {
     pub frames: u64,
     /// An agent wants to go on and waits for the person.
     pub waiting: bool,
+    /// The person has taken it over. Agents wait until it is handed back.
+    pub taken: bool,
+    /// An agent uses it.
+    pub used: bool,
     pub mark: Option<Mark>,
     /// Grows with the log.
     pub lines: u64,
@@ -136,6 +140,10 @@ struct Now {
     touched: Option<Instant>,
     /// The session whose person has a finger down, and where.
     held: Option<(String, (f32, f32))>,
+    /// The session whose person has taken it over.
+    taken: Option<String>,
+    /// The sessions whose agent uses it.
+    used: HashSet<String>,
     waiting: usize,
     /// The newest list that the agent of each session got.
     elements: HashMap<String, Vec<tree::Element>>,
@@ -159,6 +167,14 @@ struct Live {
 impl Live {
     fn now(&self) -> MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The session does not show it any more.
+    fn part(&self, session: &str) {
+        self.let_go(session);
+        let mut now = self.now();
+        now.taken.take_if(|who| who == session);
+        now.used.remove(session);
     }
 
     /// Lifts the finger of a person who cannot do it any more.
@@ -218,8 +234,11 @@ impl Live {
                 self.0.changed.send_replace(());
             }
         }
-        let busy =
-            |now: &Now| now.held.is_some() || now.touched.is_some_and(|at| at.elapsed() < QUIET);
+        let busy = |now: &Now| {
+            now.taken.is_some()
+                || now.held.is_some()
+                || now.touched.is_some_and(|at| at.elapsed() < QUIET)
+        };
         let mut waiting = None;
         let started = Instant::now();
         loop {
@@ -361,6 +380,8 @@ impl Hub {
             frame: now.frame.clone(),
             frames: now.frames,
             waiting: now.waiting > 0,
+            taken: now.taken.is_some(),
+            used: !now.used.is_empty(),
             mark: now.mark.clone(),
             lines: now.log.turn,
         })
@@ -401,7 +422,7 @@ impl Hub {
         if let Some(old) = old.filter(|old| *old != avd.id)
             && let Some(live) = state.live.get(&old)
         {
-            live.let_go(session);
+            live.part(session);
         }
         let known = state.live.get(&avd.id);
         if let Some(live) = known.filter(|live| !matches!(live.now().phase, Phase::Failed(_))) {
@@ -423,6 +444,8 @@ impl Hub {
                 log: log::Log::default(),
                 touched: None,
                 held: None,
+                taken: None,
+                used: HashSet::new(),
                 waiting: 0,
                 elements: HashMap::new(),
                 pictures: HashMap::new(),
@@ -445,7 +468,9 @@ impl Hub {
 
     /// The session has no use for its device any more. The device goes on.
     pub fn leave(&self, session: &str) {
-        self.let_go(session);
+        if let Some(live) = self.live(session) {
+            live.part(session);
+        }
         let mut state = self.state();
         state.chosen.remove(session);
         state.offered.remove(session);
@@ -496,11 +521,36 @@ impl Hub {
         let _ = live.person.send(input);
     }
 
-    /// The person is done with the screen, so the agent does not have to wait.
-    pub fn give_back(&self, session: &str) {
-        if let Some(live) = self.live(session) {
-            live.now().touched = None;
+    /// Agents that have ended their turn do not use the device of this session any more.
+    pub fn forget_idle(&self, session: &str, works: impl Fn(&str) -> bool) {
+        let Some(live) = self.live(session) else {
+            return;
+        };
+        let mut now = live.now();
+        let before = now.used.len();
+        now.used.retain(|who| works(who));
+        let changed = now.used.len() != before;
+        drop(now);
+        if changed {
+            self.touch();
         }
+    }
+
+    /// Keeps the agents off the screen until it is handed back.
+    pub fn take_over(&self, session: &str) {
+        if let Some(live) = self.live(session) {
+            live.now().taken = Some(session.into());
+        }
+        self.touch();
+    }
+
+    /// The person is done with the screen, so the agents do not have to wait.
+    pub fn hand_back(&self, session: &str) {
+        if let Some(live) = self.live(session) {
+            let mut now = live.now();
+            (now.taken, now.touched) = (None, None);
+        }
+        self.touch();
     }
 
     pub fn rotate(self: &Arc<Self>, session: &str) {
