@@ -1150,10 +1150,7 @@ impl EditorView {
     fn show_found(&mut self, cx: &mut Context<Self>) {
         self.side = Side::Search;
         self.tree_open = true;
-        self.listing = true;
-        if self.outside {
-            self.tell(Around::Found, cx);
-        }
+        self.tell(Around::Found, cx);
     }
 
     /// Lists where the name at the cursor is used.

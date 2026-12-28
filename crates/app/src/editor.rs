@@ -1,4 +1,5 @@
-//! Files of one folder with an editor: a tab beside a session, or the whole IDE view.
+//! Files of one folder with an editor: the whole IDE view, or what is behind the tabs of the
+//! files beside a session.
 
 use crate::lines::Line;
 use crate::changes::Changes;
@@ -109,6 +110,10 @@ pub(crate) struct OpenFile {
     pub indentation: TabSize,
     /// Text with a look of its own is shown as that, not as text.
     pub preview: bool,
+    /// Where that is scrolled to.
+    pub scroll: ScrollHandle,
+    /// Of its tab beside a session, which has more than the text in it.
+    pub focus: FocusHandle,
     /// That look, for Markdown.
     pub page: Entity<TextViewState>,
     /// What is on disk, as far as we know.
@@ -148,9 +153,6 @@ pub enum Side {
     Wiki,
 }
 
-/// Below this the list of files and the text do not fit beside each other.
-const SLIM: Pixels = px(460.);
-
 pub struct EditorView {
     pub(crate) next: Option<NextEdit>,
     pub(crate) next_task: Task<()>,
@@ -158,15 +160,11 @@ pub struct EditorView {
     /// The session whose files these are, for "add to chat".
     session: Option<WeakEntity<SessionView>>,
     session_id: Option<String>,
-    /// A tab beside a session: only the tree and the file.
-    compact: bool,
+    /// Beside a session. Every file is a tab of its own there, and the lists are in the column
+    /// on the left of the window.
+    pub(crate) compact: bool,
     pub(crate) side: Side,
     pub(crate) tree_open: bool,
-    /// Without the room for both, the list is shown instead of the file.
-    pub(crate) listing: bool,
-    /// The list is in the column on the left of the window.
-    pub(crate) outside: bool,
-    width: Rc<Cell<Pixels>>,
     pub(crate) root: Option<PathBuf>,
     /// Folders the session works in besides `root`.
     pub(crate) extra: Vec<PathBuf>,
@@ -199,7 +197,6 @@ pub struct EditorView {
     pub(crate) rewriting: Option<Task<()>>,
     pub(crate) explained: Option<Explained>,
     pub(crate) finder: Option<Finder>,
-    pub(crate) page_scroll: ScrollHandle,
     pub(crate) focus: FocusHandle,
     changes: Option<Entity<Changes>>,
     pub(crate) review: Option<(Entity<ReviewBar>, Subscription)>,
@@ -219,7 +216,9 @@ pub struct EditorView {
     pub(crate) _debug: Task<()>,
     _load: Task<()>,
     /// Files being read, with the place to show in them.
-    opens: HashMap<PathBuf, (Option<Position>, Task<()>)>,
+    pub(crate) opens: HashMap<PathBuf, (Option<Position>, Task<()>)>,
+    /// Why files with a tab are not shown.
+    pub(crate) failed: HashMap<PathBuf, String>,
     /// The file someone asked for last. Others do not come to the front.
     wanted: Option<PathBuf>,
     _reload: Task<()>,
@@ -243,8 +242,15 @@ pub enum Around {
     Open(Kind),
     /// Something is there, but nobody asked for it.
     Offer(Kind),
-    /// The program under the debugger stands at a line of a file.
-    Stands,
+    /// A file wants its tab in front.
+    File(PathBuf),
+    /// The program under the debugger stands in this file.
+    Stands(PathBuf),
+    /// A file was read, and its tab can show it.
+    Read(PathBuf),
+    Closed(PathBuf),
+    /// From the first place to the second one.
+    Moved(PathBuf, PathBuf),
     /// There is something in the list of results.
     Found,
     /// A command for the terminal.
@@ -499,7 +505,7 @@ fn language_of(path: &Path) -> Language {
     Language::from_str(known)
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default();
     name.to_string_lossy().into_owned()
 }
@@ -614,6 +620,28 @@ fn indentation(text: &str) -> TabSize {
     }
 }
 
+impl OpenFile {
+    /// What is wrong with what is on disk.
+    pub(crate) fn hint(&self) -> Option<String> {
+        let text = match (self.gone, self.stale) {
+            (true, _) => "The file was deleted on disk. Saving writes it again.",
+            (_, true) => "The file changed on disk since you opened it",
+            _ => return None,
+        };
+        Some(text.to_owned())
+    }
+}
+
+/// The name of a file, with its folder if another one has the same name.
+pub(crate) fn short_name<'a>(path: &Path, mut open: impl Iterator<Item = &'a Path>) -> String {
+    let name = file_name(path);
+    let twice = open.any(|other| other != path && file_name(other) == name);
+    match path.parent().filter(|_| twice) {
+        Some(folder) => format!("{name} · {}", file_name(folder)),
+        None => name,
+    }
+}
+
 impl EditorView {
     pub fn new(
         model: Entity<Model>,
@@ -694,9 +722,6 @@ impl EditorView {
             compact,
             side: Side::Explorer,
             tree_open: true,
-            listing: false,
-            outside: false,
-            width: Rc::new(Cell::new(px(1000.))),
             root: None,
             extra: vec![],
             branch: None,
@@ -717,7 +742,6 @@ impl EditorView {
             rewriting: None,
             explained: None,
             finder: None,
-            page_scroll: ScrollHandle::new(),
             tab_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             changes: None,
@@ -734,6 +758,7 @@ impl EditorView {
             _debug: Task::ready(()),
             _load: Task::ready(()),
             opens: HashMap::new(),
+            failed: HashMap::new(),
             wanted: None,
             _reload: Task::ready(()),
             saves: HashMap::new(),
@@ -824,14 +849,8 @@ impl EditorView {
         self.show_side(side, window, cx);
     }
 
-    /// A tab in a narrow split, with room for the list or the file but not for both.
-    fn is_slim(&self) -> bool {
-        self.compact && self.width.get() < SLIM
-    }
-
     pub fn show_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_open = self.side != side || !self.tree_open || side == Side::Search;
-        self.listing = self.tree_open;
         if side != self.side && !matches!(side, Side::Explorer | Side::Search) {
             // The editor goes away, and with it what had the keyboard.
             self.focus.focus(window, cx);
@@ -1380,12 +1399,13 @@ impl EditorView {
         if !self.shows_file() {
             self.side = Side::Explorer;
         }
-        // From the column on the left, the file may not be on screen at all.
-        if self.outside && !self.quiet {
-            self.tell(Around::Open(Kind::Files), cx);
-        }
+        // Its tab is there at once, also if it takes a while to read it.
+        let asks = match self.quiet {
+            true => Around::Stands(path.clone()),
+            false => Around::File(path.clone()),
+        };
+        self.tell(asks, cx);
         self.hide_pages();
-        self.listing = false;
         self.wanted = Some(path.clone());
         self.model.update(cx, |model, _| model.looked_at(&path));
         if let Some(index) = self.open.iter().position(|f| f.path == path) {
@@ -1397,7 +1417,27 @@ impl EditorView {
             *at = place.or(*at);
             return;
         }
-        let (folders, quiet) = (self.folders(), self.quiet);
+        self.read(path, place, self.quiet, window, cx);
+    }
+
+    /// Reads a file that has its tab already, from the last start.
+    pub(crate) fn bring_back(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let known = self.open.iter().any(|f| f.path == path) || self.opens.contains_key(path);
+        if !known && !self.failed.contains_key(path) {
+            self.read(path.to_owned(), None, true, window, cx);
+        }
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        path: PathBuf,
+        place: Option<Position>,
+        quiet: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.failed.remove(&path);
+        let folders = self.folders();
         let key = path.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             // What is used once the dialog or menu that led here is gone.
@@ -1434,7 +1474,15 @@ impl EditorView {
             stamp,
         } = match loaded {
             Ok(loaded) => loaded,
-            Err(error) => return self.say(Level::Warning, error, cx),
+            // The tab says why, since a server may only be out of reach for now.
+            Err(error) if self.compact && self.wanted.as_ref() != Some(&path) => {
+                self.failed.insert(path, error);
+                return cx.notify();
+            }
+            Err(error) => {
+                self.tell(Around::Closed(path), cx);
+                return self.say(Level::Warning, error, cx);
+            }
         };
         let language = language_of(&path);
         let other = look.map(|look| match look {
@@ -1547,6 +1595,8 @@ impl EditorView {
             indentation,
             // A place in a table is a line of its text.
             preview: is_table(&path) && place.is_none(),
+            scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
             page: cx.new(|cx| TextViewState::markdown("", cx)),
             at: (0, text.len()),
             rewrite: None,
@@ -1568,6 +1618,7 @@ impl EditorView {
         let index = self.open.len() - 1;
         self.mark_changes(cx);
         self.start_helping(index, cx);
+        self.tell(Around::Read(self.open[index].path.clone()), cx);
         let front = self.wanted.as_ref() == Some(&self.open[index].path);
         if front {
             self.active = index;
@@ -1586,7 +1637,7 @@ impl EditorView {
     }
 
     /// Unfolds the tree up to the open file.
-    fn reveal(&self, cx: &mut Context<Self>) {
+    pub(crate) fn reveal(&self, cx: &mut Context<Self>) {
         if let Some(file) = self.open.get(self.active) {
             let id = SharedString::from(file.path.display().to_string());
             self.tree.update(cx, |tree, cx| {
@@ -1599,10 +1650,12 @@ impl EditorView {
 
     /// Gives the keyboard to what is in front.
     pub(crate) fn focus_file(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.open.get(self.active);
-        match text.filter(|f| f.other.is_none() && !f.preview) {
-            Some(file) => file.editor.focus_handle(cx).focus(window, cx),
-            None => self.focus.focus(window, cx),
+        match self.open.get(self.active) {
+            Some(file) if file.other.is_none() && !file.preview => {
+                file.editor.focus_handle(cx).focus(window, cx)
+            }
+            Some(file) if self.compact => file.focus.focus(window, cx),
+            _ => self.focus.focus(window, cx),
         }
     }
 
@@ -1811,11 +1864,13 @@ impl EditorView {
 
     pub(crate) fn drop_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_helping(index, cx);
-        self.open.remove(index);
+        let file = self.open.remove(index);
         if self.active > index || self.active == self.open.len() {
             self.active = self.active.saturating_sub(1);
         }
         match self.open.is_empty() {
+            // The panels know which tab comes next, and give it the keyboard.
+            _ if self.compact => self.tell(Around::Closed(file.path), cx),
             true => self.focus.focus(window, cx),
             false => self.go_to(None, window, cx),
         }
@@ -1835,20 +1890,9 @@ impl EditorView {
             .iter()
             .enumerate()
             .map(|(index, file)| {
-                let (path, mut name) = (file.path.clone(), file_name(&file.path));
-                let mut others = self.open.iter().filter(|f| f.path != path);
-                if others.any(|f| file_name(&f.path) == name)
-                    && let Some(folder) = path.parent()
-                {
-                    name = format!("{name} · {}", file_name(folder));
-                }
-                let hint = if file.gone {
-                    "The file was deleted on disk. Saving writes it again.".to_owned()
-                } else if file.stale {
-                    "The file changed on disk since you opened it".to_owned()
-                } else {
-                    host::shown(&path)
-                };
+                let path = file.path.clone();
+                let name = short_name(&path, self.open.iter().map(|f| &*f.path));
+                let hint = file.hint().unwrap_or_else(|| host::shown(&path));
                 let on = index == self.active && !self.shows_pages();
                 h_flex()
                     .id(("file", index))
@@ -1878,7 +1922,7 @@ impl EditorView {
                     })
                     .child(visible(&name))
                     .when(file.dirty, |this| this.child(dot(p.orange)))
-                    .when(file.stale || file.gone, |this| {
+                    .when(file.hint().is_some(), |this| {
                         let icon = Icon::new(IconName::TriangleAlert).xsmall();
                         this.child(icon.text_color(p.orange))
                     })
@@ -1906,9 +1950,6 @@ impl EditorView {
             })
             .collect();
         let has_file = !self.open.is_empty() && !self.shows_pages();
-        let preview = (self.open.get(self.active))
-            .filter(|file| has_look(&file.path))
-            .map(|file| (file.preview, is_table(&file.path), is_diagram(&file.path)));
         h_flex()
             .flex_none()
             .w_full()
@@ -1916,20 +1957,6 @@ impl EditorView {
             .bg(p.bar)
             .border_b_1()
             .border_color(p.line)
-            .when(self.is_slim() && !self.outside, |this| {
-                this.child(
-                    h_flex().flex_none().pl_1().child(
-                        quiet("list-files", cx)
-                            .xsmall()
-                            .icon(IconName::FolderTree)
-                            .tooltip("Show the list of files")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.listing = true;
-                                cx.notify();
-                            })),
-                    ),
-                )
-            })
             .child(
                 h_flex()
                     .id("file-tabs")
@@ -1942,71 +1969,75 @@ impl EditorView {
                     .children(tabs)
                     .children(self.pages_tab(cx)),
             )
-            .when(has_file, |this| {
-                this.child(
-                    h_flex()
-                        .flex_none()
-                        .px_1()
-                        // Otherwise it is in the bar at the bottom.
-                        .children((self.compact).then(|| self.language_status(cx)).flatten())
-                        .children(preview.map(|(on, table, drawn)| {
-                            quiet("preview", cx)
-                                .xsmall()
-                                .icon(if on { IconName::Pencil } else { IconName::Eye })
-                                .tooltip(if on {
-                                    "Edit the text"
-                                } else if table {
-                                    "Show it as a table"
-                                } else if drawn {
-                                    "Show the picture"
-                                } else {
-                                    "Show it as a page"
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(file) = this.open.get_mut(this.active) {
-                                        file.preview = !on;
-                                        this.focus_file(window, cx);
-                                        cx.notify();
-                                    }
-                                }))
-                        }))
-                        .child(
-                            quiet("inline-command", cx)
-                                .xsmall()
-                                .icon(IconName::WandSparkles)
-                                .loading(self.rewriting.is_some())
-                                .tooltip_with_action(
-                                    "Change with a description",
-                                    &InlineCommand,
-                                    None,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.inline_command(window, cx)
-                                })),
-                        )
-                        .child(
-                            quiet("add-to-chat", cx)
-                                .xsmall()
-                                .icon(IconName::MessageSquarePlus)
-                                .tooltip_with_action(
-                                    "Add selection to the message",
-                                    &AddToChat,
-                                    None,
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.add_to_chat(window, cx)),
-                                ),
-                        )
-                        .child(
-                            quiet("save-file", cx)
-                                .xsmall()
-                                .icon(IconName::Save)
-                                .tooltip_with_action("Save", &SaveFile, None)
-                                .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                        ),
-                )
-            })
+            .when(has_file, |this| this.child(self.tools(cx)))
             .into_any_element()
+    }
+
+    /// What can be done with the file, on the right above it.
+    pub(crate) fn tools(&self, cx: &mut Context<Self>) -> Div {
+        let preview = (self.open.get(self.active))
+            .filter(|file| has_look(&file.path))
+            .map(|file| (file.preview, is_table(&file.path), is_diagram(&file.path)));
+        h_flex()
+            .flex_none()
+            .px_1()
+            // Otherwise it is in the bar at the bottom.
+            .children((self.compact).then(|| self.language_status(cx)).flatten())
+            .children(preview.map(|(on, table, drawn)| {
+                quiet("preview", cx)
+                    .xsmall()
+                    .icon(if on { IconName::Pencil } else { IconName::Eye })
+                    .tooltip(if on {
+                        "Edit the text"
+                    } else if table {
+                        "Show it as a table"
+                    } else if drawn {
+                        "Show the picture"
+                    } else {
+                        "Show it as a page"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(file) = this.open.get_mut(this.active) {
+                            file.preview = !on;
+                            this.focus_file(window, cx);
+                            cx.notify();
+                        }
+                    }))
+            }))
+            .child(
+                quiet("inline-command", cx)
+                    .xsmall()
+                    .icon(IconName::WandSparkles)
+                    .loading(self.rewriting.is_some())
+                    .tooltip_with_action(
+                        "Change with a description",
+                        &InlineCommand,
+                        None,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.inline_command(window, cx)
+                    })),
+            )
+            .child(
+                quiet("add-to-chat", cx)
+                    .xsmall()
+                    .icon(IconName::MessageSquarePlus)
+                    .tooltip_with_action(
+                        "Add selection to the message",
+                        &AddToChat,
+                        None,
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.add_to_chat(window, cx)),
+                    ),
+            )
+            .child(
+                quiet("save-file", cx)
+                    .xsmall()
+                    .icon(IconName::Save)
+                    .tooltip_with_action("Save", &SaveFile, None)
+                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+            )
     }
 
     /// Icons on the far left of the IDE view.
@@ -2214,7 +2245,7 @@ impl EditorView {
                 h_flex()
                     .id("explorer-head")
                     .context_menu(move |menu, _, cx| file_menu(menu, &view, top.clone(), true, cx))
-                    .map(|this| match self.outside {
+                    .map(|this| match self.compact {
                         true => this.h(HEADER).border_b_1().border_color(p.line),
                         false => this.h(px(34.)),
                     })
@@ -2551,10 +2582,10 @@ impl EditorView {
             self.page_view(file, cx)
         };
         div()
-            .id(("look", self.active))
+            .id("look")
             .flex_1()
             .min_h_0()
-            .track_scroll(&self.page_scroll)
+            .track_scroll(&file.scroll)
             .overflow_y_scroll()
             .child(
                 div()
@@ -2585,23 +2616,42 @@ impl EditorView {
             }
             .into_any_element();
         };
-        let crumbs = self.short(&file.path).replace('/', " › ");
         v_flex()
             .size_full()
             .child(self.tabs(cx))
-            .when(!self.compact, |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .px_3()
-                        .h(px(24.))
-                        .line_height(px(24.))
-                        .truncate()
-                        .text_size(crate::theme::scaled(12.))
-                        .text_color(p.soft)
-                        .child(visible(&crumbs)),
-                )
-            })
+            .child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .h(px(24.))
+                    .line_height(px(24.))
+                    .truncate()
+                    .text_size(crate::theme::scaled(12.))
+                    .text_color(p.soft)
+                    .child(self.crumbs(&file.path)),
+            )
+            .child(self.body(file, true, window, cx))
+            .into_any_element()
+    }
+
+    /// The folders a file is in, and its name.
+    pub(crate) fn crumbs(&self, path: &Path) -> String {
+        visible(&self.short(path).replace('/', " › "))
+    }
+
+    /// The file itself, which has to be the active one for now. `front` is false if it only is
+    /// that while it is drawn.
+    pub(crate) fn body(
+        &self,
+        file: &OpenFile,
+        front: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .when_some(file.other.clone(), |this, other| {
                 let view = match other {
                     Other::Picture(picture) => picture.into_any_element(),
@@ -2623,19 +2673,21 @@ impl EditorView {
                         // The editor itself does not notice that the pointer left it.
                         .on_hover({
                             let (editor, view) = (file.editor.clone(), cx.weak_entity());
+                            let path = file.path.clone();
                             move |over: &bool, _, cx| {
                                 if !over {
                                     editor.update(cx, |e, cx| e.clear_diagnostic_popover(cx));
-                                    let _ = view.update(cx, |this, cx| this.over_gutter(None, cx));
+                                    let _ = view.update(cx, |this, cx| this.over_gutter(&path, None, cx));
                                 }
                             }
                         })
                         // Nor that there is no text below the last line, where it shows the last problem.
                         .on_mouse_move({
                             let (editor, view) = (file.editor.clone(), cx.weak_entity());
+                            let path = file.path.clone();
                             move |event, _, cx| {
                                 let at = Some(event.position);
-                                let _ = view.update(cx, |this, cx| this.over_gutter(at, cx));
+                                let _ = view.update(cx, |this, cx| this.over_gutter(&path, at, cx));
                                 editor.update(cx, |editor, cx| {
                                     let end = editor.text().len();
                                     let end = editor.range_to_bounds(&(end..end));
@@ -2718,7 +2770,8 @@ impl EditorView {
                             this.child(part_buttons(file, cx.weak_entity()))
                         })
                         .children(self.next_card(cx))
-                        .children(self.rewrite_card(cx))
+                        // What is being written is for the file with the cursor.
+                        .children((front || self.decides()).then(|| self.rewrite_card(cx)).flatten())
                         .children(self.explained_card(&file.path, cx)),
                 )
             })
@@ -2789,8 +2842,7 @@ impl Render for EditorView {
             Side::Search => Some(self.results(cx)),
             _ => None,
         }
-        .filter(|_| (self.tree_open || self.is_slim()) && !self.outside);
-        let nothing = self.open.is_empty() && !self.shows_pages();
+        .filter(|_| self.tree_open);
         let pages = self.pages_shown(window, cx);
         let content = match self.side {
             Side::Source => match &self.changes {
@@ -2838,10 +2890,6 @@ impl Render for EditorView {
         };
         let content = match side {
             None => content,
-            Some(side) if self.is_slim() => match self.listing || nothing {
-                true => div().size_full().bg(p.bar).child(side).into_any_element(),
-                false => content,
-            },
             Some(side) if is_small(window) => h_resizable("editor-side-small")
                 .child(
                     resizable_panel()
@@ -2859,10 +2907,10 @@ impl Render for EditorView {
                 )
                 .child(resizable_panel().child(content))
                 .into_any_element(),
-            Some(side) => h_resizable(if self.compact { "tab-files" } else { "editor-files" })
+            Some(side) => h_resizable("editor-files")
             .child(
                 resizable_panel()
-                    .size(px(if self.compact { 190. } else { 240. }))
+                    .size(px(240.))
                     .size_range(px(120.)..px(480.))
                     .fixed()
                     .child(
@@ -2884,9 +2932,7 @@ impl Render for EditorView {
             .cloned();
         let below = match shell {
             Some(terminal) => Some(terminal.into_any_element()),
-            None if self.debug_open && !self.compact => {
-                Some(self.debug.clone().into_any_element())
-            }
+            None if self.debug_open => Some(self.debug.clone().into_any_element()),
             None => None,
         };
         let content = match below {
@@ -2912,24 +2958,35 @@ impl Render for EditorView {
                 )
                 .into_any_element(),
         };
-        let (view, width) = (cx.weak_entity(), self.width.clone());
-        let measure = canvas(
-            move |bounds, window, _| {
-                let before = width.replace(bounds.size.width);
-                if (before < SLIM) != (bounds.size.width < SLIM) {
-                    window.on_next_frame(move |_, cx| {
-                        let _ = view.update(cx, |_, cx| cx.notify());
-                    });
-                }
-            },
-            |_, _, _, _| {},
-        );
-        debug_keys(v_flex(), cx.weak_entity())
+        self.keys(v_flex(), cx)
             .size_full()
             .relative()
-            .child(measure.absolute().size_full())
-            .key_context("Files")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if this.shows_pages() {
+                    this.close_pages(window, cx);
+                } else if this.open.is_empty() {
+                    cx.propagate();
+                } else {
+                    this.close_active(window, cx);
+                }
+            }))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(div().flex_1().min_w_0().h_full().child(content)),
+            )
+            .into_any_element()
+    }
+}
+
+impl EditorView {
+    /// What the keys do in a file, wherever it is shown.
+    pub(crate) fn keys(&self, part: Div, cx: &mut Context<Self>) -> Div {
+        debug_keys(part, cx.weak_entity())
+            .key_context("Files")
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &AddToChat, window, cx| this.add_to_chat(window, cx)))
             .on_action(cx.listener(|this, _: &debugger::TogglePoint, _, cx| this.toggle_point(cx)))
@@ -3009,24 +3066,6 @@ impl Render for EditorView {
                 this.step_part(true, window, cx)
             }))
             .on_action(cx.listener(|this, _: &FormatFile, window, cx| this.format_file(window, cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                if this.shows_pages() {
-                    this.close_pages(window, cx);
-                } else if this.open.is_empty() {
-                    cx.propagate();
-                } else {
-                    this.close_active(window, cx);
-                }
-            }))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .when(self.compact, |this| this.border_t_1().border_color(p.line))
-                    .child(div().flex_1().min_w_0().h_full().child(content)),
-            )
-            .into_any_element()
     }
 }
 

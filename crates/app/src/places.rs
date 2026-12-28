@@ -140,45 +140,28 @@ impl Shell {
         match self.column() == Some(list) {
             true => {
                 self.sidebar_open = false;
-                self.point_column(window, cx);
                 cx.notify();
             }
             false => self.show_list(list, window, cx),
         }
     }
 
-    /// The files behind the column. They show no list of their own then.
+    /// The session whose files the column lists.
     fn listed(&self) -> Option<Entity<SessionView>> {
         let files = matches!(self.column(), Some(List::Files | List::Search));
         self.front().filter(|_| files)
     }
 
-    /// Whether the column is about another session than the one in front.
+    /// Whether the files of the session in front were not read yet.
     pub fn column_is_old(&self, cx: &App) -> bool {
         let listed = self.listed();
-        let missing = (listed.as_ref()).is_some_and(|view| view.read(cx).files(cx).is_none());
-        missing
-            || self.sessions.values().any(|view| {
-                let files = view.read(cx).files(cx);
-                files.is_some_and(|f| f.read(cx).outside != (Some(view) == listed.as_ref()))
-            })
+        listed.is_some_and(|view| view.read(cx).files(cx).is_none())
     }
 
     pub fn point_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let listed = self.listed();
-        if let Some(view) = &listed {
+        if let Some(view) = self.listed() {
             let pane = view.update(cx, |view, cx| view.pane(cx));
             pane.update(cx, |pane, cx| drop(pane.editor(window, cx)));
-        }
-        for view in self.sessions.values() {
-            let on = Some(view) == listed.as_ref();
-            if let Some(files) = view.read(cx).files(cx) {
-                files.update(cx, |files, cx| {
-                    if std::mem::replace(&mut files.outside, on) != on {
-                        cx.notify();
-                    }
-                });
-            }
         }
         cx.notify();
     }
@@ -206,7 +189,7 @@ impl Shell {
             // With the keyboard in it, the key closes the column and not the session.
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 this.sidebar_open = false;
-                this.point_column(window, cx);
+                cx.notify();
                 if let Some(view) = this.front() {
                     view.update(cx, |view, cx| view.focus(window, cx));
                 }
