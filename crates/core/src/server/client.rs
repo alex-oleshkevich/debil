@@ -55,6 +55,12 @@ pub struct Client {
     old: RefCell<HashMap<String, PathBuf>>,
 }
 
+/// The computer whose own server has the sessions in this folder. Containers are on this
+/// computer and lose what is in them when they are built again, so theirs are kept here.
+fn server_of(path: &Path) -> Option<Host> {
+    host::of(path).filter(|host| !host.is_container())
+}
+
 /// Who has to hear of something.
 enum Way {
     Here,
@@ -107,6 +113,9 @@ impl Client {
 
     /// Another computer the person works with.
     pub fn meet(&self, host: &Host) {
+        if host.is_container() {
+            return;
+        }
         let mut far = self.far.borrow_mut();
         far.entry(host.clone()).or_insert_with(|| Known {
             to: There::start(
@@ -169,21 +178,21 @@ impl Client {
             Ask::Setup(_) | Ask::Looking(_) => Way::All,
             Ask::Renew(_) | Ask::CloseIdle | Ask::Restart(_) => Way::All,
             Ask::To(id, _) => having(&|known| known.sessions.contains(id)),
-            Ask::Create(new, _) => place(host::of(&new.dir)),
-            Ask::Distrust(dir) | Ask::AddSpace(dir) => place(host::of(dir)),
+            Ask::Create(new, _) => place(server_of(&new.dir)),
+            Ask::Distrust(dir) | Ask::AddSpace(dir) => place(server_of(dir)),
             Ask::TakeWorktree(tree, ..) => {
                 let kept = self.old.borrow().values().any(|dir| dir.starts_with(&tree.path));
-                place(host::of(&tree.origin).filter(|_| !kept))
+                place(server_of(&tree.origin).filter(|_| !kept))
             }
-            Ask::Automation(job) => place(host::of(&job.dir)),
+            Ask::Automation(job) => place(server_of(&job.dir)),
             Ask::DropAutomation(id) | Ask::RunAutomation(id) => {
                 having(&|known| known.automations.iter().any(|a| a.id == *id))
             }
             Ask::RenameSpace(id, _) | Ask::FoldSpace(id, _) | Ask::DropSpace(id) => {
                 having(&|known| known.spaces.iter().any(|s| s.id == *id))
             }
-            Ask::Did(doing) => host::of(doing.place()).map_or(Way::Here, Way::Both),
-            Ask::Wrote(path) => host::of(path).map_or(Way::Here, Way::Both),
+            Ask::Did(doing) => server_of(doing.place()).map_or(Way::Here, Way::Both),
+            Ask::Wrote(path) => server_of(path).map_or(Way::Here, Way::Both),
         }
     }
 
@@ -229,7 +238,7 @@ impl Client {
 
     /// An automation runs where its folder is, which may be another one than before.
     fn move_automation(&self, job: &Automation) {
-        let there = host::of(&job.dir);
+        let there = server_of(&job.dir);
         let (id, mut old) = (&job.id, Vec::new());
         if there.is_some() && self.automations.borrow().iter().any(|a| a.id == *id) {
             old.push(None);
@@ -308,7 +317,7 @@ impl Client {
             return;
         };
         let mut old = self.old.borrow_mut();
-        match host::of(dir) {
+        match server_of(dir) {
             Some(_) => old.insert(update.session.clone(), dir.into()),
             None => old.remove(&update.session),
         };
@@ -378,7 +387,7 @@ impl Client {
     /// Before servers kept running, all automations were started from here.
     fn bring_automations(&self, host: &Host) {
         let own = self.automations.borrow().clone();
-        for job in own.into_iter().filter(|a| host::of(&a.dir).as_ref() == Some(host)) {
+        for job in own.into_iter().filter(|a| server_of(&a.dir).as_ref() == Some(host)) {
             self.tell(Ask::Automation(job));
         }
     }

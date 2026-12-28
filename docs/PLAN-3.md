@@ -55,6 +55,8 @@ Each one leaves an app that works, with all tests passing.
 **In the window**
 
 - `Client` knows which computer a session, a space or an automation is on, and sends each request there. `Model` sees one list.
+- **Sessions in a container stay in the app**, as those of a local folder do. A container is on this computer, and what is in it is lost when it is
+  built again. Its agents still run inside.
 - The last known list of every server is kept here, so it can be seen without a connection.
 - At the start it connects to servers with sessions that are not done, but only if ssh needs no password. Otherwise the first click connects.
 - After a loss it tries again by itself. Meanwhile the session says that the agent goes on there.
