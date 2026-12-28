@@ -55,7 +55,7 @@ pub fn set_up(
     cx.set_quit_mode(QuitMode::Explicit);
     cx.on_window_closed(|cx, id| {
         let model = cx.global::<Windows>().model.clone();
-        model.update(cx, |model, _| model.visible.remove(&id));
+        model.update(cx, |model, _| model.shows(id, None));
         cx.global_mut::<Windows>()
             .open
             .retain(|o| o.window.window_id() != id);
@@ -283,8 +283,8 @@ fn answer(response: SystemNotificationResponse, cx: &mut App) {
         // An answer to a question that is gone by now changes nothing.
         Some((request, answer)) => {
             let model = cx.global::<Windows>().model.clone();
-            model.update(cx, |model, cx| {
-                model.answer(&id, request, answer, Remember::Once, cx)
+            model.update(cx, |model, _| {
+                model.answer(&id, request, answer, Remember::Once)
             });
         }
         None => bring(Some(Start::Session(id)), cx),

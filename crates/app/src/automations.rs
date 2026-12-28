@@ -7,6 +7,7 @@ use crate::ui::*;
 use debil_core::automation::{Automation, Schedule, local};
 use debil_core::event::{Mode, TurnEnd};
 use debil_core::provider::supported_modes;
+use debil_core::server::Ask;
 use debil_core::session::workspace_name;
 use debil_core::store::now;
 use gpui_kit::assets::IconName;
@@ -187,7 +188,7 @@ impl AutomationsView {
                     .tooltip("Run now")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.model
-                            .update(cx, |model, cx| model.run_automation(&run, cx))
+                            .update(cx, |model, _| model.tell(Ask::RunAutomation(run.clone())))
                     })),
             )
             .child(
@@ -206,9 +207,8 @@ impl AutomationsView {
                             window,
                             cx,
                             move |_, cx| {
-                                model.update(cx, |model, cx| {
-                                    model.automations.retain(|a| a.id != id);
-                                    model.save_automations(cx);
+                                model.update(cx, |model, _| {
+                                    model.tell(Ask::DropAutomation(id.clone()));
                                 })
                             },
                         );
@@ -220,14 +220,14 @@ impl AutomationsView {
                     .accessibility_label(format!("Enable {}", job.name))
                     .on_change(cx.listener(move |this, on: &bool, _, cx| {
                         let on = *on;
-                        this.model.update(cx, |model, cx| {
-                            if let Some(job) = model.automations.iter_mut().find(|a| a.id == toggle)
-                            {
+                        this.model.update(cx, |model, _| {
+                            let job = model.automations.iter().find(|a| a.id == toggle);
+                            if let Some(mut job) = job.cloned() {
                                 job.enabled = on;
                                 // An interval starts to count now.
                                 job.from = now();
+                                model.tell(Ask::Automation(job));
                             }
-                            model.save_automations(cx);
                         });
                     })),
             )
@@ -397,18 +397,9 @@ impl Form {
                 cx.notify();
             }
             Ok(mut job) => {
-                self.model.update(cx, |model, cx| {
+                self.model.update(cx, |model, _| {
                     job.from = now();
-                    match model.automations.iter_mut().find(|a| a.id == job.id) {
-                        Some(old) => {
-                            // It may have run while the form was open.
-                            job.last_run = old.last_run;
-                            job.last_session = old.last_session.clone();
-                            *old = job;
-                        }
-                        None => model.automations.push(job),
-                    }
-                    model.save_automations(cx);
+                    model.tell(Ask::Automation(job));
                 });
                 window.close_dialog(cx);
             }

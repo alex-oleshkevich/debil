@@ -4,6 +4,7 @@ use crate::editor::EditorView;
 use crate::model::Model;
 use crate::next_edit::NextEdit;
 use crate::shell::{Shell, confirm};
+use debil_core::doings::Doing;
 use debil_core::store::Store;
 use gpui_kit::component::{Root, WindowExt as _};
 // Not everything: `test` of the kit would take the place of the usual one.
@@ -217,7 +218,10 @@ fn an_open_file_follows_its_new_name(cx: &mut TestAppContext) {
     assert!(from.exists());
     desk.keys("ctrl-s");
     let model = desk.act(|view, _, _| view.model.clone());
-    let told = model.read_with(desk.cx, |model, _| model.doings.touched("s", &from));
+    let told = model.read_with(desk.cx, |model, _| {
+        let edited = |d: &Doing| matches!(d, Doing::Edited(path, _) if *path == from);
+        model.did.iter().any(edited)
+    });
     assert!(told, "agents hear of what was saved");
     let new = to.clone();
     desk.act(|view, window, cx| view.move_file(from.clone(), new, window, cx));

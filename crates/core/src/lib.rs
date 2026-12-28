@@ -34,6 +34,7 @@ pub mod runtime;
 pub mod safety;
 pub mod sandbox;
 pub mod serve;
+pub mod server;
 pub mod session;
 pub mod single;
 pub mod speech;

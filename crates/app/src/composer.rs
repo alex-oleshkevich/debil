@@ -15,6 +15,7 @@ use debil_core::event::Prompt;
 use debil_core::event::*;
 use debil_core::price;
 use debil_core::provider::{self, acp::allows_everything};
+use debil_core::server::Do;
 use debil_core::session::{Session, When, workspace_name};
 use debil_core::store::{Team, Tuning};
 use debil_core::tools;
@@ -477,7 +478,7 @@ impl Composer {
                 cx.notify();
             }
             Target::Session(id) => {
-                model.with(&id, cx, |s, store| s.set_mode(mode, store));
+                model.to(&id, Do::Mode(mode));
             }
         });
     }
@@ -532,7 +533,7 @@ impl Composer {
                 m.draft.team = team;
                 cx.notify();
             }
-            Target::Session(id) => m.set_models(&id, model, team, cx),
+            Target::Session(id) => m.set_models(&id, model, team),
         });
     }
 
@@ -661,7 +662,7 @@ impl Composer {
             Target::Session(id) => id.as_str(),
             Target::Home => "",
         };
-        let sessions = model.session_names(own).into_iter();
+        let sessions = model.sessions.names(own).into_iter();
         named(
             IconName::MessageSquare,
             "session",
@@ -982,7 +983,7 @@ impl Composer {
             && last > 0
         {
             let model = self.model.clone();
-            let prompt = model.update(cx, |m, cx| m.edit_queued(&id, Some(last - 1), cx));
+            let prompt = model.update(cx, |m, _| m.edit_queued(&id, Some(last - 1)));
             if let Some(prompt) = prompt {
                 self.insert(prompt, window, cx);
             }
@@ -1351,11 +1352,7 @@ impl Composer {
                                         return;
                                     };
                                     let mode = id.clone();
-                                    this.model.update(cx, |m, cx| {
-                                        m.with(&session, cx, |s, store| {
-                                            s.set_agent_mode(mode, store)
-                                        })
-                                    });
+                                    this.model.read(cx).to(&session, Do::AgentMode(mode));
                                 });
                             });
                             let ours = if risky { Mode::Bypass } else { Mode::Code };
@@ -1418,12 +1415,8 @@ impl Composer {
                             let (model, session) = (model.clone(), session.clone());
                             let id = option.id.clone();
                             move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                let (id, value) = (id.clone(), value.clone());
-                                model.update(cx, |m, cx| {
-                                    m.with(&session, cx, |s, store| {
-                                        s.set_agent_option(id, value, store)
-                                    })
-                                });
+                                let option = Do::AgentOption(id.clone(), value.clone());
+                                model.read(cx).to(&session, option);
                             }
                         };
                         let name = visible(&option.name);

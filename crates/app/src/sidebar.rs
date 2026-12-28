@@ -9,6 +9,7 @@ use crate::shell::{Page, Shell};
 use crate::theme::{HEADER, palette};
 use crate::ui::*;
 use debil_core::config::{Filter, Grouping, Sidebar};
+use debil_core::server::Ask;
 use debil_core::session::{Session, State, workspace_name};
 use debil_core::store::now;
 use gpui_kit::assets::IconName;
@@ -348,7 +349,10 @@ impl Shell {
                 match &toggle_space {
                     Some(id) => this
                         .model
-                        .update(cx, |model, cx| model.toggle_space(id, cx)),
+                        .update(cx, |model, _| {
+                            let folded = model.space(id).is_some_and(|s| s.collapsed);
+                            model.tell(Ask::FoldSpace(id.clone(), !folded))
+                        }),
                     None => {
                         if !this.folded.remove(&toggle) {
                             this.folded.insert(toggle.clone());
