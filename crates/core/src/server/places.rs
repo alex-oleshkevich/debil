@@ -303,7 +303,7 @@ impl Server {
     }
 
     /// Deletes pasted pictures of a session that no other one shows.
-    fn drop_pictures(&self, session: &Session) {
+    pub(super) fn drop_pictures(&self, session: &Session) {
         let dir = self.store.root.join("attachments");
         let sent = session.items.iter().filter_map(|item| match &item.body {
             Body::User(prompt) => Some(prompt),

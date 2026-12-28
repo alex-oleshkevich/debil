@@ -51,8 +51,26 @@ pub struct Client {
     spaces: RefCell<Vec<Space>>,
     automations: RefCell<Vec<Automation>>,
     far: RefCell<BTreeMap<Host, Known>>,
-    /// Sessions that are kept here though they work on another computer, and where.
-    old: RefCell<HashMap<String, PathBuf>>,
+    /// Sessions that are kept here though they work on another computer.
+    old: RefCell<HashMap<String, Old>>,
+    moving: RefCell<HashMap<String, Moving>>,
+    /// Those that could not move. The next connection tries again.
+    stay: RefCell<HashSet<String>>,
+}
+
+struct Old {
+    dir: PathBuf,
+    /// A window shows its transcript.
+    loaded: bool,
+}
+
+/// A session on its way to the server that works on it.
+struct Moving {
+    host: Host,
+    /// The request that has to be answered first.
+    step: u64,
+    /// What was asked of it meanwhile.
+    held: Vec<(u64, bool, Ask)>,
 }
 
 /// The computer whose own server has the sessions in this folder. Containers are on this
@@ -100,13 +118,16 @@ impl Client {
             automations: RefCell::default(),
             far: RefCell::default(),
             old: RefCell::default(),
+            moving: RefCell::default(),
+            stay: RefCell::default(),
         };
         (client, told)
     }
 
     /// Shows what was known of other computers, and connects to those that ask for nothing.
     pub fn reach(&self) {
-        for host in self.lender.hosts() {
+        let old = self.old.borrow().values().filter_map(|old| server_of(&old.dir)).collect();
+        for host in [self.lender.hosts(), old].concat() {
             self.meet(&host);
         }
     }
@@ -181,7 +202,7 @@ impl Client {
             Ask::Create(new, _) => place(server_of(&new.dir)),
             Ask::Distrust(dir) | Ask::AddSpace(dir) => place(server_of(dir)),
             Ask::TakeWorktree(tree, ..) => {
-                let kept = self.old.borrow().values().any(|dir| dir.starts_with(&tree.path));
+                let kept = self.old.borrow().values().any(|old| old.dir.starts_with(&tree.path));
                 place(server_of(&tree.origin).filter(|_| !kept))
             }
             Ask::Automation(job) => place(server_of(&job.dir)),
@@ -197,7 +218,7 @@ impl Client {
     }
 
     fn send(&self, wanted: Option<oneshot::Sender<Result<String, String>>>, ask: Ask) {
-        let number = self.next.replace(self.next.get() + 1);
+        let number = self.number();
         let wants = wanted.is_some();
         if let Some(wanted) = wanted {
             self.waiting.borrow_mut().insert(number, wanted);
@@ -207,6 +228,19 @@ impl Client {
         }
         if let Ask::Automation(job) = &ask {
             self.move_automation(job);
+        }
+        self.pass(number, wants, ask);
+    }
+
+    fn number(&self) -> u64 {
+        self.next.replace(self.next.get() + 1)
+    }
+
+    fn pass(&self, number: u64, wants: bool, ask: Ask) {
+        if let Ask::To(id, _) = &ask
+            && let Some(moving) = self.moving.borrow_mut().get_mut(id)
+        {
+            return moving.held.push((number, wants, ask));
         }
         let way = self.way(&ask);
         if let Way::There(host) | Way::Both(host) = &way {
@@ -250,7 +284,7 @@ impl Client {
         }
         for place in old {
             let drop = Ask::DropAutomation(id.clone());
-            let number = self.next.replace(self.next.get() + 1);
+            let number = self.number();
             let _ = match place {
                 Some(to) => to.send(To::Ask(number, false, drop)).is_ok(),
                 None => self.here.send(Heard::Ask(OWN, 0, drop)).is_ok(),
@@ -288,6 +322,9 @@ impl Client {
                 vec![self.all_automations()]
             }
             Told::Answer(number, answer) => {
+                if self.step(number, &answer) {
+                    return vec![];
+                }
                 self.settle(number, answer.clone());
                 vec![Told::Answer(number, answer)]
             }
@@ -295,16 +332,26 @@ impl Client {
                 if let Some(known) = self.far.borrow_mut().get_mut(&host) {
                     known.link = link.clone();
                 }
-                if link == Link::Connected {
-                    self.bring_automations(&host);
+                match link {
+                    Link::Connected => {
+                        self.bring_automations(&host);
+                        self.bring_sessions(&host);
+                    }
+                    Link::Away(_) => self.give_up(&host),
+                    Link::Connecting => {}
                 }
                 vec![Told::Link(host, link)]
             }
             Told::There(host, told) => self.hear_from(&host, *told),
             told => {
                 match &told {
+                    // What is still said about it here is older.
+                    Told::Session { update, .. } if self.host_of(&update.session).is_some() => {
+                        return vec![];
+                    }
                     Told::Session { update, .. } => self.note(update),
                     Told::Gone(id) => drop(self.old.borrow_mut().remove(id)),
+                    Told::News(News::Ended(id)) => self.move_after(id),
                     _ => {}
                 }
                 vec![told]
@@ -318,9 +365,140 @@ impl Client {
         };
         let mut old = self.old.borrow_mut();
         match server_of(dir) {
-            Some(_) => old.insert(update.session.clone(), dir.into()),
+            Some(_) => {
+                let (dir, loaded) = (dir.into(), update.is_loaded());
+                old.insert(update.session.clone(), Old { dir, loaded })
+            }
             None => old.remove(&update.session),
         };
+    }
+
+    // ---- Sessions from before servers kept them ----
+
+    fn bring_sessions(&self, host: &Host) {
+        self.stay.borrow_mut().clear();
+        let spaces = self.spaces.borrow().clone();
+        for space in spaces.into_iter().filter(|s| server_of(&s.dir).as_ref() == Some(host)) {
+            self.tell_server(host, Ask::BringSpace(space), false);
+        }
+        self.move_next(host);
+    }
+
+    fn tell_server(&self, host: &Host, ask: Ask, wants: bool) -> u64 {
+        let number = self.number();
+        if let Some(known) = self.far.borrow().get(host) {
+            let _ = known.to.send(To::Ask(number, wants, ask));
+        }
+        number
+    }
+
+    /// One after the other, so that the connection is of use for other things as well.
+    fn move_next(&self, host: &Host) {
+        if self.moving.borrow().values().any(|moving| moving.host == *host) {
+            return;
+        }
+        let next = {
+            let (old, stay) = (self.old.borrow(), self.stay.borrow());
+            let mut mine = old.iter().filter(|(_, old)| server_of(&old.dir).as_ref() == Some(host));
+            mine.find(|(id, _)| !stay.contains(*id)).map(|(id, _)| id.clone())
+        };
+        let Some(id) = next else {
+            let mut spaces = self.spaces.borrow().clone();
+            spaces.retain(|s| server_of(&s.dir).as_ref() == Some(host));
+            if !spaces.is_empty() {
+                let _ = self.here.send(Heard::Ask(OWN, 0, Ask::LeaveSpaces(host.clone())));
+            }
+            return;
+        };
+        let step = self.number();
+        let moving = Moving {
+            host: host.clone(),
+            step,
+            held: vec![],
+        };
+        self.moving.borrow_mut().insert(id.clone(), moving);
+        let _ = self.here.send(Heard::Ask(OWN, step, Ask::Pack(id)));
+    }
+
+    /// One that was at work can move now.
+    fn move_after(&self, id: &str) {
+        let host = self.old.borrow().get(id).and_then(|old| server_of(&old.dir));
+        if let Some(host) = host
+            && self.link(&host) == Some(Link::Connected)
+        {
+            self.stay.borrow_mut().remove(id);
+            self.move_next(&host);
+        }
+    }
+
+    /// Whether this was an answer about a session that moves, and what comes next.
+    fn step(&self, number: u64, answer: &Result<String, String>) -> bool {
+        let found = {
+            let moving = self.moving.borrow();
+            let found = moving.iter().find(|(_, moving)| moving.step == number);
+            found.map(|(id, moving)| (id.clone(), moving.host.clone()))
+        };
+        let Some((id, host)) = found else {
+            return false;
+        };
+        match answer {
+            Ok(_) => {
+                let step = self.tell_server(&host, Ask::Adopt(id.clone()), true);
+                if let Some(moving) = self.moving.borrow_mut().get_mut(&id) {
+                    moving.step = step;
+                }
+            }
+            Err(error) => {
+                log::warn!("{id} stays here for now: {error}");
+                self.stay.borrow_mut().insert(id.clone());
+                self.release(&id);
+                self.move_next(&host);
+            }
+        }
+        true
+    }
+
+    /// The same for the answer of the server it moves to. A good one says nothing new, since
+    /// the session itself came before it.
+    fn arrival(&self, number: u64, answer: &Result<String, String>) -> bool {
+        match answer {
+            Err(_) => self.step(number, answer),
+            Ok(_) => false,
+        }
+    }
+
+    fn release(&self, id: &str) {
+        let moving = self.moving.borrow_mut().remove(id);
+        for (number, wants, ask) in moving.into_iter().flat_map(|moving| moving.held) {
+            self.pass(number, wants, ask);
+        }
+    }
+
+    fn give_up(&self, host: &Host) {
+        let mut mine: Vec<String> = Vec::new();
+        for (id, moving) in &*self.moving.borrow() {
+            if moving.host == *host {
+                mine.push(id.clone());
+            }
+        }
+        mine.iter().for_each(|id| self.release(id));
+    }
+
+    /// The server there has these sessions, so they do not belong here any more.
+    fn arrived(&self, host: &Host, ids: &[String]) {
+        for id in ids {
+            let Some(old) = self.old.borrow_mut().remove(id) else {
+                continue;
+            };
+            let _ = self.here.send(Heard::Ask(OWN, 0, Ask::Moved(id.clone())));
+            if old.loaded {
+                self.tell_server(host, Ask::To(id.clone(), Do::Open), false);
+            }
+            self.release(id);
+            if self.link(host) == Some(Link::Connected) {
+                self.move_next(host);
+            }
+        }
     }
 
     fn hear_from(&self, host: &Host, told: Told) -> Vec<Told> {
@@ -341,7 +519,9 @@ impl Client {
                 }));
                 known.spaces = start.spaces;
                 known.automations = start.automations;
+                let all_ids: Vec<String> = known.sessions.iter().cloned().collect();
                 drop(far);
+                self.arrived(host, &all_ids);
                 all.extend([self.all_spaces(), self.all_automations()]);
                 return all;
             }
@@ -356,11 +536,18 @@ impl Client {
                 return vec![self.all_automations()];
             }
             Told::Answer(number, answer) => {
+                drop(far);
+                if self.arrival(number, &answer) {
+                    return vec![];
+                }
                 self.settle(number, answer.clone());
                 return vec![Told::Answer(number, answer)];
             }
             Told::Session { ref update, .. } => {
-                known.sessions.insert(update.session.clone());
+                let id = update.session.clone();
+                known.sessions.insert(id.clone());
+                drop(far);
+                self.arrived(host, &[id]);
             }
             Told::Gone(ref id) => {
                 known.sessions.remove(id);
