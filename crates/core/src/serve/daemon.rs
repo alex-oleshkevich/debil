@@ -180,6 +180,7 @@ impl Daemon {
             protocol: PROTOCOL,
             needed: needed.blocking_recv()?,
         });
+        let _ = self.heard.send(Heard::Connected(true));
         let connection = self.connections.fetch_add(1, Ordering::Relaxed);
         let mut window = None;
         // Short questions, which end with the connection.
@@ -199,6 +200,7 @@ impl Daemon {
         {
             let _ = self.heard.send(Heard::Left(window));
         }
+        let _ = self.heard.send(Heard::Connected(false));
         Ok(())
     }
 

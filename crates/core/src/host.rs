@@ -822,6 +822,14 @@ impl Host {
         }
     }
 
+    /// The next connection is a new try, also right after one that failed.
+    pub(crate) fn try_again(&self) {
+        let slot = slot(self);
+        if let Ok(mut slot) = slot.try_lock() {
+            slot.failed = None;
+        }
+    }
+
     /// Leads a port of this computer to one over there. The computer has to be connected.
     pub fn forward(&self, here: u16, port: u16) -> Result<()> {
         if !self.is_container() && control_dir().is_some() {

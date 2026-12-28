@@ -27,6 +27,9 @@ const OUTPUT_GAP: &str = "\n\n[… part of the output is not shown …]\n\n";
 pub const APP_CLOSED: &str = "The app closed while the agent was working.";
 const ANSWER_LATER: &str =
     "The app closed while the agent waited for you. It goes on once you answer.";
+const SERVER_ENDED: &str = "The server stopped while the agent was working.";
+const SERVER_WAITED: &str =
+    "The server stopped while the agent waited for you. It goes on once you answer.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum State {
@@ -195,9 +198,13 @@ impl Session {
     /// A session from disk. Its transcript is read by `load`, when first needed.
     pub fn restore(mut meta: SessionMeta, store: &Store) -> Self {
         let crashed = meta.in_turn;
+        let (closed, waited) = match crate::serve::is_away() {
+            true => (SERVER_ENDED, SERVER_WAITED),
+            false => (APP_CLOSED, ANSWER_LATER),
+        };
         if crashed {
             meta.in_turn = false;
-            meta.last_end = Some(TurnEnd::Failed(APP_CLOSED.into()));
+            meta.last_end = Some(TurnEnd::Failed(closed.into()));
             meta.unread = true;
         }
         meta.queue_paused = !meta.queue.is_empty();
@@ -209,8 +216,8 @@ impl Session {
             session.load(store);
             session.close_open_tools(ToolStatus::Stopped);
             session.push(match session.requests.is_empty() {
-                true => Event::notice(Level::Warning, APP_CLOSED),
-                false => Event::notice(Level::Info, ANSWER_LATER),
+                true => Event::notice(Level::Warning, closed),
+                false => Event::notice(Level::Info, waited),
             });
             session.flush(store);
         }

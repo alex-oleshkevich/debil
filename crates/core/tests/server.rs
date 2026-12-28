@@ -398,7 +398,13 @@ impl Desk {
         let new = Box::new(self.draft());
         let id = self.ask(Ask::Create(new, text.into())).unwrap();
         assert!(self.sessions.contains_key(&id), "the copy is there before the answer");
+        self.show(&id);
         id
+    }
+
+    /// As a page with its conversation does.
+    fn show(&mut self, id: &str) {
+        self.ask(Ask::To(id.into(), Do::Open)).unwrap();
     }
 
     fn ended(&self, id: &str) -> usize {
@@ -590,6 +596,7 @@ fn copies_side_chats_and_the_end_of_them(mut desk: Desk) {
     let copy = desk.ask(Ask::To(id.clone(), Do::Duplicate)).unwrap();
     let side = desk.ask(Ask::To(id.clone(), Do::SideChat)).unwrap();
     assert_eq!(desk.order, [side.clone(), copy.clone(), id.clone()]);
+    desk.show(&copy);
     assert_eq!(desk.said(&copy), desk.said(&id));
     assert_eq!(desk.sessions[&copy].title(), "Say hello (copy)");
     let meta = &desk.sessions[&side].meta;
@@ -606,6 +613,7 @@ fn a_worktree_comes_and_goes(mut desk: Desk) {
     std::fs::write(desk.real.join("b.txt"), "new\n").unwrap();
     let new = NewSession { place: Place::NewWorktree, ..desk.draft() };
     let id = desk.ask(Ask::Create(Box::new(new), "Fix it".into())).unwrap();
+    desk.show(&id);
     desk.mock.say.send("Fixed").unwrap();
     desk.until("the end", |d| d.ended(&id) == 1);
     let meta = desk.sessions[&id].meta.clone();
@@ -640,7 +648,6 @@ fn what_cannot_be_sent_comes_back(mut desk: Desk) {
 
 fn agents_go_on_without_a_connection(mut desk: Desk) {
     let id = desk.create("Run it");
-    desk.to(&id, Do::Open);
     desk.mock.asked.recv_timeout(PATIENCE).unwrap();
     desk.cut();
     // It gets on until it needs an answer.
@@ -712,7 +719,7 @@ fn a_server_that_was_killed_starts_again(mut desk: Desk) {
     desk.mock.say.send("1").unwrap();
     desk.until("the end", |d| d.ended(&id) == 1);
     desk.submit(&id, "two", When::Next);
-    desk.until("the turn", |d| d.sessions[&id].is_running());
+    while !desk.mock.asked.recv_timeout(PATIENCE).unwrap().contains("two") {}
     let home = desk.real.parent().unwrap().to_owned();
     let old = servers(&home);
     assert_eq!(old.len(), 1);
@@ -727,7 +734,6 @@ fn a_server_that_was_killed_starts_again(mut desk: Desk) {
     desk.mock.say.send("late").unwrap();
     desk.submit(&id, "three", When::Next);
     desk.mock.say.send("3").unwrap();
-    desk.to(&id, Do::Open);
     desk.until("the answer", |d| d.said(&id).last().is_some_and(|t| t == "3"));
     assert_eq!(desk.said(&id)[..2], ["> one", "1"]);
 }
@@ -838,12 +844,17 @@ fn older_sessions_move_to_their_server(mut desk: Desk) {
     desk.to(&one.id, Do::Open);
     let gone = |d: &Desk, id: &str| !d.root.join("data/sessions").join(id).join("meta.json").exists();
     desk.until("the move", |d| gone(d, &one.id) && gone(d, &two.id));
-    desk.until("the transcript", |d| d.said(&one.id) == ["> Look at this", "I see"]);
+    let image = |d: &Desk| match d.sessions[&one.id].items.first().map(|i| &i.body) {
+        Some(Body::User(prompt)) => prompt.images.first().cloned(),
+        _ => None,
+    };
+    // Until then it is the one from here.
+    desk.until("the transcript", |d| image(d).is_some_and(|path| host::of(&path).is_some()));
+    assert_eq!(desk.said(&one.id), ["> Look at this", "I see"]);
     assert_eq!(desk.sessions.len(), 3);
     assert!(desk.sessions[&two.id].meta.archived && desk.sessions[&one.id].title() == "Older");
     assert_eq!(desk.sessions[&one.id].meta.cwd, desk.dir);
-    let Body::User(prompt) = &desk.sessions[&one.id].items[0].body else { panic!() };
-    assert_eq!(host::read(&prompt.images[0]).unwrap(), b"a picture");
+    assert_eq!(host::read(&image(&desk).unwrap()).unwrap(), b"a picture");
     // It goes on with what the agent knew.
     while desk.mock.asked.try_recv().is_ok() {}
     desk.submit(&one.id, "Again", When::Next);
