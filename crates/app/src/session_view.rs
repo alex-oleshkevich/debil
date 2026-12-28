@@ -1,7 +1,7 @@
 //! One session: transcript, questions from the agent, tray, message box and the right pane.
 
 use crate::composer::{Composer, ComposerEvent, Target};
-use crate::editor::EditorView;
+use crate::editor::{Around, EditorView};
 use crate::model::{Model, ModelEvent, rule_text};
 use crate::pane::{Kind, Pane};
 use crate::picture::{Source, with_menu, with_menus};
@@ -664,6 +664,18 @@ impl SessionView {
         self.show(Kind::Files, window, cx);
         self.pane(cx)
             .update(cx, |pane, cx| pane.open_file(path, line, window, cx));
+    }
+
+    /// What the files ask of the panels around them.
+    pub fn around(&mut self, what: Around, window: &mut Window, cx: &mut Context<Self>) {
+        match what {
+            Around::Open(kind) => self.show(kind, window, cx),
+            Around::Offer(kind) => self.offer(kind, window, cx),
+            // Whoever looks at the debugger wants to see the line, too.
+            Around::Stands if self.shows(Kind::Debugger, cx) => self.show(Kind::Files, window, cx),
+            Around::Run(command) => self.run_beside(&command, window, cx),
+            Around::Stands | Around::Found => {}
+        }
     }
 
     /// Runs the sign-in of the agent's program in the terminal beside the conversation.

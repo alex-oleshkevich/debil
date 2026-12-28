@@ -3,9 +3,11 @@
 use crate::android_view::AndroidView;
 use crate::browser_view::BrowserView;
 use crate::changes::Changes;
-use crate::editor::EditorView;
+use crate::debugger::Apart;
+use crate::editor::{Around, EditorView};
 use crate::model::Model;
 use crate::overview::Overview;
+use crate::places::List;
 use crate::progress::Progress;
 use crate::pull_view::{PullEvent, PullView};
 use crate::session_view::{SessionView, ask};
@@ -48,11 +50,13 @@ pub enum Kind {
     Pull,
     Progress,
     Terminal,
+    Tests,
+    Debugger,
     SideChat,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Overview,
         Kind::Files,
         Kind::Browser,
@@ -62,6 +66,8 @@ impl Kind {
         Kind::Pull,
         Kind::Progress,
         Kind::Terminal,
+        Kind::Tests,
+        Kind::Debugger,
         Kind::SideChat,
     ];
 
@@ -76,6 +82,8 @@ impl Kind {
             Kind::Pull => "Pull request",
             Kind::Progress => "Progress",
             Kind::Terminal => "Terminal",
+            Kind::Tests => "Tests",
+            Kind::Debugger => "Debugger",
             Kind::SideChat => "Side chat",
         }
     }
@@ -95,6 +103,8 @@ impl Kind {
             Kind::Pull => "Checks and comments of the branch",
             Kind::Progress => "Understand the agent's history and actions",
             Kind::Terminal => "Open a terminal that belongs to this session",
+            Kind::Tests => "Run the tests and let the agent fix what fails",
+            Kind::Debugger => "Stop a program at a line and look into it",
             Kind::SideChat => "Ask questions without interrupting main agent",
         }
     }
@@ -110,13 +120,15 @@ impl Kind {
             Kind::Pull => IconName::GitPullRequest,
             Kind::Progress => IconName::TextSearch,
             Kind::Terminal => IconName::SquareTerminal,
+            Kind::Tests => IconName::FlaskConical,
+            Kind::Debugger => IconName::Bug,
             Kind::SideChat => IconName::MessageCircle,
         }
     }
 
     /// Belongs below the others, over their whole width.
     pub fn is_low(self) -> bool {
-        self == Kind::Terminal
+        matches!(self, Kind::Terminal | Kind::Tests | Kind::Debugger)
     }
 }
 
@@ -202,6 +214,8 @@ pub struct Pane {
     pull: Option<Entity<PullView>>,
     progress: Option<Entity<Progress>>,
     terminal: Option<Entity<Terminal>>,
+    tests: Option<Entity<Apart>>,
+    debugger: Option<Entity<Apart>>,
     side: Option<Entity<SessionView>>,
     /// The server makes a side chat. These questions wait for it.
     coming: Option<Vec<Prompt>>,
@@ -244,6 +258,8 @@ impl Pane {
             pull: None,
             progress: None,
             terminal: None,
+            tests: None,
+            debugger: None,
             side: None,
             coming: None,
             _save: Task::ready(()),
@@ -830,15 +846,7 @@ impl Pane {
                 self.overview
                     .get_or_insert_with(|| cx.new(|cx| Overview::new(id, model, session, cx)));
             }
-            Kind::Files => {
-                self.files.get_or_insert_with(|| {
-                    cx.new(|cx| {
-                        let mut view = EditorView::new(model, Some(session), true, window, cx);
-                        view.watch_changes(Some(id), cx);
-                        view
-                    })
-                });
-            }
+            Kind::Files => drop(self.editor(window, cx)),
             Kind::Browser => drop(self.browser(window, cx)),
             Kind::TerminalApp => drop(self.app(window, cx)),
             Kind::Android => drop(self.android(window, cx)),
@@ -867,6 +875,16 @@ impl Pane {
                     .get_or_insert_with(|| cx.new(|cx| Progress::new(id, model, cx)));
             }
             Kind::Terminal => drop(self.terminal(cx)),
+            Kind::Tests | Kind::Debugger => {
+                let files = self.editor(window, cx);
+                files.update(cx, |files, cx| files.show_debugger(true, cx));
+                let tests = kind == Kind::Tests;
+                let place = match tests {
+                    true => &mut self.tests,
+                    false => &mut self.debugger,
+                };
+                place.get_or_insert_with(|| cx.new(|cx| Apart::new(files, tests, cx)));
+            }
             Kind::SideChat => self.open_side(false, window, cx),
         }
         if let Some(slot) = self.slot_of(kind, cx) {
@@ -891,8 +909,49 @@ impl Pane {
                 let terminal = drawn(&self.terminal)?;
                 Some(div().size_full().p_2().child(terminal).into_any_element())
             }
+            Kind::Tests => drawn(&self.tests),
+            Kind::Debugger => drawn(&self.debugger),
             Kind::SideChat => drawn(&self.side),
         }
+    }
+
+    /// Whether the agent has its hands on what the panel shows.
+    pub fn is_used(&self, kind: Kind, cx: &App) -> bool {
+        let look = match kind {
+            Kind::TerminalApp => self.model.read(cx).tui.look(&self.id),
+            _ => None,
+        };
+        look.is_some_and(|look| look.used && !look.taken && look.end.is_none())
+    }
+
+    /// The files of the session. They are also behind the column on the left, the tests and the
+    /// debugger, so they may be there without a panel.
+    pub fn editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorView> {
+        if let Some(files) = &self.files {
+            return files.clone();
+        }
+        let (id, model, session) = (self.id.clone(), self.model.clone(), self.session.clone());
+        let files = cx.new(|cx| {
+            let mut view = EditorView::new(model, Some(session), true, window, cx);
+            view.watch_changes(Some(id), cx);
+            view
+        });
+        let asked = cx.subscribe_in(&files, window, |this, _, what: &Around, window, cx| {
+            let (session, shell, what) = (this.session.clone(), this.shell.clone(), what.clone());
+            // The session looks into this pane, and the window into the session.
+            window.defer(cx, move |window, cx| {
+                let _ = match what {
+                    Around::Found => {
+                        shell.update(cx, |shell, cx| shell.show_list(List::Search, window, cx))
+                    }
+                    what => session.update(cx, |session, cx| session.around(what, window, cx)),
+                };
+            });
+        });
+        asked.detach();
+        self.files = Some(files.clone());
+        self.point_files(cx);
+        files
     }
 
     fn app(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TuiView> {
@@ -958,7 +1017,12 @@ impl Pane {
         }
         match kind {
             Kind::Overview => self.overview = None,
-            Kind::Files => self.files = None,
+            Kind::Files => {
+                let lists = self.files.as_ref().is_some_and(|f| f.read(cx).outside);
+                if !lists && self.tests.is_none() && self.debugger.is_none() {
+                    self.files = None;
+                }
+            }
             Kind::Browser => {
                 self.browser = None;
                 let id = self.id.clone();
@@ -982,6 +1046,16 @@ impl Pane {
             Kind::Pull => self.pull = None,
             Kind::Progress => self.progress = None,
             Kind::Terminal => self.terminal = None,
+            Kind::Tests | Kind::Debugger => {
+                match kind {
+                    Kind::Tests => self.tests = None,
+                    _ => self.debugger = None,
+                }
+                let left = self.tests.is_some() || self.debugger.is_some();
+                if let Some(files) = self.files.clone().filter(|_| !left) {
+                    files.update(cx, |files, cx| files.show_debugger(false, cx));
+                }
+            }
             Kind::SideChat => self.side = None,
         }
         if let (Some(slot), Some(dock)) = (self.slot_of(kind, cx), self.dock.clone()) {
@@ -1270,7 +1344,7 @@ impl Render for Pane {
 mod tests {
     use super::*;
     use crate::shell::{Page, Shell};
-    use crate::{GoTo, SplitRight, ToggleAgentSide, ToggleChanges, ToggleConversation};
+    use crate::{GoTo, SplitRight, ToggleAgentSide, ToggleChanges, ToggleConversation, ToggleSidebar};
     use debil_core::session::Session;
     use debil_core::store::{SessionMeta, Store};
     // Of the kit there is one, too, which would find itself.
@@ -1582,6 +1656,63 @@ mod tests {
         bench.act(|pane, window, cx| pane.reset(window, cx));
         assert_eq!(bench.groups()[1], [Terminal]);
         assert_eq!(bench.groups().len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn tests_and_debugger_are_panels_below(cx: &mut TestAppContext) {
+        let mut bench = bench("", cx);
+        bench.act(|pane, window, cx| pane.pick(Kind::Tests, window, cx));
+        assert_eq!(bench.groups(), [[Overview], [Kind::Tests]]);
+        bench.send(crate::ShowDebugger);
+        assert_eq!(
+            bench.groups(),
+            [vec![Overview], vec![Debugger, Kind::Tests]]
+        );
+        // Both work with the files of the session, which are not on screen.
+        let files = bench.act(|pane, _, _| pane.files().unwrap());
+        assert!(bench.cx.read(|cx| files.read(cx).debug_open));
+        bench.act(|pane, window, cx| {
+            pane.pick(Files, window, cx);
+            pane.close(Files, window, cx);
+            pane.close(Debugger, window, cx);
+        });
+        assert!(bench.cx.read(|cx| files.read(cx).debug_open));
+        assert_eq!(bench.act(|pane, _, _| pane.files()), Some(files.clone()));
+        bench.act(|pane, window, cx| pane.close(Kind::Tests, window, cx));
+        assert!(!bench.cx.read(|cx| files.read(cx).debug_open));
+        assert_eq!(bench.groups(), [[Overview]]);
+    }
+
+    #[gpui_kit::test]
+    fn the_column_lists_the_files_of_the_session(cx: &mut TestAppContext) {
+        let mut bench = bench("", cx);
+        let column = |bench: &mut Bench| bench.cx.read(|cx| bench.shell.read(cx).column());
+        assert_eq!(column(&mut bench), Some(List::Sessions));
+        bench.send(crate::ShowExplorer);
+        assert_eq!(column(&mut bench), Some(List::Files));
+        assert_eq!(bench.groups(), [[Overview]]);
+        let files = bench.act(|pane, _, _| pane.files().unwrap());
+        assert!(bench.cx.read(|cx| files.read(cx).outside));
+        // A file from there opens its panel.
+        let file = bench._folder.path().canonicalize().unwrap();
+        let file = file.join("project/a.txt");
+        files.update_in(bench.cx, |files, window, cx| {
+            files.open_file(file, None, window, cx)
+        });
+        bench.settle();
+        assert_eq!(bench.groups(), [[Files, Overview]]);
+        bench.send(crate::FindInFiles);
+        assert_eq!(column(&mut bench), Some(List::Search));
+        assert!(!bench.writing());
+        // The key closes the column that has the keyboard, not the session.
+        bench.keys("ctrl-w");
+        assert_eq!(column(&mut bench), None);
+        assert!(!bench.cx.read(|cx| files.read(cx).outside));
+        assert!(bench.writing());
+        // Without a session in front there is only the list of sessions.
+        bench.send(ToggleSidebar);
+        bench.keys("ctrl-n");
+        assert_eq!(column(&mut bench), Some(List::Sessions));
     }
 
     #[gpui_kit::test]

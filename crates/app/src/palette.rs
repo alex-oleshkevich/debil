@@ -310,6 +310,8 @@ pub fn open(
         beside(Kind::TerminalApp),
         beside(Kind::Android),
         beside(Kind::Files),
+        beside(Kind::Tests),
+        beside(Kind::Debugger),
         beside(Kind::Pull),
         beside(Kind::Progress),
         beside(Kind::SideChat),

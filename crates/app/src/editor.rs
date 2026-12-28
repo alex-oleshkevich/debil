@@ -4,7 +4,7 @@ use crate::lines::Line;
 use crate::changes::Changes;
 use crate::codemap_view::CodemapView;
 use crate::csv_view::{self, is_table};
-use crate::debugger::{self, Beside, DebugPanel, Dots, menu_beside};
+use crate::debugger::{self, Beside, DebugPanel, Dots, debug_keys, menu_beside};
 use crate::diagram::diagram;
 use crate::explorer::{DraggedFile, file_menu, tab_menu};
 use crate::edit::Edit;
@@ -14,6 +14,7 @@ use crate::language::{self, Found, Ghost, Helper, Shown};
 use crate::model::{Model, ModelEvent};
 use crate::next_edit::NextEdit;
 use crate::page::{Finder, is_diagram};
+use crate::pane::Kind;
 use crate::pdf_view::{self, PdfView, is_pdf};
 use crate::picture::{PictureView, Source};
 use crate::player::{Player, is_media};
@@ -23,7 +24,7 @@ use crate::session_view::SessionView;
 use crate::shell::{agree, confirm, save_or_lose};
 use crate::symbols::Explained;
 use crate::terminal::{self, Terminal};
-use crate::theme::palette;
+use crate::theme::{HEADER, palette};
 use crate::ui::*;
 use crate::wiki::{OpenLink, WikiView};
 use crate::{
@@ -32,7 +33,6 @@ use crate::{
     OpenBrowser, ShowDebugger, StopTurn, ToggleTerminal,
 };
 use debil_core::config::Backend;
-use debil_core::debug::Step;
 use debil_core::diff::Place;
 use debil_core::doings::Doing;
 use debil_core::event::{Level, Prompt};
@@ -164,6 +164,8 @@ pub struct EditorView {
     pub(crate) tree_open: bool,
     /// Without the room for both, the list is shown instead of the file.
     pub(crate) listing: bool,
+    /// The list is in the column on the left of the window.
+    pub(crate) outside: bool,
     width: Rc<Cell<Pixels>>,
     pub(crate) root: Option<PathBuf>,
     /// Folders the session works in besides `root`.
@@ -233,6 +235,23 @@ pub struct EditorView {
 pub struct ToChat(pub Prompt);
 
 impl EventEmitter<ToChat> for EditorView {}
+
+/// What the files beside a session ask of the panels around them.
+#[derive(Clone, Debug)]
+pub enum Around {
+    /// Someone wants to see this panel.
+    Open(Kind),
+    /// Something is there, but nobody asked for it.
+    Offer(Kind),
+    /// The program under the debugger stands at a line of a file.
+    Stands,
+    /// There is something in the list of results.
+    Found,
+    /// A command for the terminal.
+    Run(String),
+}
+
+impl EventEmitter<Around> for EditorView {}
 
 /// Folders first, then files, both by name.
 fn tree_items(files: &[PathBuf], root: &Path, unfolded: &HashSet<String>) -> Vec<TreeItem> {
@@ -605,7 +624,7 @@ impl EditorView {
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search in files"));
         let tree = cx.new(|cx| TreeState::new(cx));
-        let (debug, debugged) = Self::debug_panel(&model, window, cx);
+        let (debug, debugged) = Self::debug_panel(&model, compact, window, cx);
         let lenses_on = model.read(cx).settings.lenses;
         let subscriptions = vec![
             debugged,
@@ -676,6 +695,7 @@ impl EditorView {
             side: Side::Explorer,
             tree_open: true,
             listing: false,
+            outside: false,
             width: Rc::new(Cell::new(px(1000.))),
             root: None,
             extra: vec![],
@@ -1169,9 +1189,14 @@ impl EditorView {
             let text = "The terminal cannot go there, because the name of the folder has control characters.";
             return self.say(Level::Warning, text, cx);
         }
+        let Ok(line) = shlex::try_join(["cd", "--", &*dir]) else {
+            return;
+        };
+        if self.compact {
+            return self.tell(Around::Run(line), cx);
+        }
         (self.terminal_open, self.debug_open) = (true, false);
-        if let (Some(terminal), Ok(line)) = (self.terminal(cx), shlex::try_join(["cd", "--", &*dir]))
-        {
+        if let Some(terminal) = self.terminal(cx) {
             terminal.update(cx, |terminal, cx| {
                 terminal.run(&line, cx);
                 terminal.focus(window, cx);
@@ -1354,6 +1379,10 @@ impl EditorView {
     ) {
         if !self.shows_file() {
             self.side = Side::Explorer;
+        }
+        // From the column on the left, the file may not be on screen at all.
+        if self.outside && !self.quiet {
+            self.tell(Around::Open(Kind::Files), cx);
         }
         self.hide_pages();
         self.listing = false;
@@ -1887,7 +1916,7 @@ impl EditorView {
             .bg(p.bar)
             .border_b_1()
             .border_color(p.line)
-            .when(self.is_slim(), |this| {
+            .when(self.is_slim() && !self.outside, |this| {
                 this.child(
                     h_flex().flex_none().pl_1().child(
                         quiet("list-files", cx)
@@ -2104,6 +2133,34 @@ impl EditorView {
             .into_any_element()
     }
 
+    /// The list of files or what was found, for the column on the left of the window.
+    pub fn column(&self, side: Side, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let Some(root) = &self.root else {
+            return div().into_any_element();
+        };
+        if side != Side::Search {
+            return self.explorer(root, cx);
+        }
+        let head = h_flex()
+            .flex_none()
+            .h(HEADER)
+            .px_3()
+            .border_b_1()
+            .border_color(p.line)
+            .font_medium()
+            .child("Search");
+        v_flex()
+            .size_full()
+            .child(head)
+            .child(div().flex_1().min_h_0().child(self.results(cx)))
+            .into_any_element()
+    }
+
+    pub fn write_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.focus_handle(cx).focus(window, cx);
+    }
+
     fn explorer(&self, root: &Path, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let view = cx.weak_entity();
@@ -2157,7 +2214,10 @@ impl EditorView {
                 h_flex()
                     .id("explorer-head")
                     .context_menu(move |menu, _, cx| file_menu(menu, &view, top.clone(), true, cx))
-                    .h(px(34.))
+                    .map(|this| match self.outside {
+                        true => this.h(HEADER).border_b_1().border_color(p.line),
+                        false => this.h(px(34.)),
+                    })
                     .flex_none()
                     .px_3()
                     .text_size(crate::theme::scaled(13.))
@@ -2729,7 +2789,7 @@ impl Render for EditorView {
             Side::Search => Some(self.results(cx)),
             _ => None,
         }
-        .filter(|_| self.tree_open || self.is_slim());
+        .filter(|_| (self.tree_open || self.is_slim()) && !self.outside);
         let nothing = self.open.is_empty() && !self.shows_pages();
         let pages = self.pages_shown(window, cx);
         let content = match self.side {
@@ -2824,7 +2884,7 @@ impl Render for EditorView {
             .cloned();
         let below = match shell {
             Some(terminal) => Some(terminal.into_any_element()),
-            None if self.debug_open => {
+            None if self.debug_open && !self.compact => {
                 Some(self.debug.clone().into_any_element())
             }
             None => None,
@@ -2864,7 +2924,7 @@ impl Render for EditorView {
             },
             |_, _, _, _| {},
         );
-        v_flex()
+        debug_keys(v_flex(), cx.weak_entity())
             .size_full()
             .relative()
             .child(measure.absolute().size_full())
@@ -2872,31 +2932,6 @@ impl Render for EditorView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &AddToChat, window, cx| this.add_to_chat(window, cx)))
-            .on_action(cx.listener(Self::start_or_go_on))
-            .on_action(cx.listener(|this, _: &debugger::RunTests, window, cx| {
-                this.show_tests(true, cx);
-                let tests = this.debug.read(cx).tests().clone();
-                tests.update(cx, |tests, cx| tests.start(window, cx));
-            }))
-            .on_action(cx.listener(|this, _: &debugger::StopDebug, _, cx| {
-                this.debug.update(cx, |panel, cx| panel.stop(cx))
-            }))
-            .on_action(cx.listener(|this, _: &debugger::RestartDebug, window, cx| {
-                this.debug.update(cx, |panel, cx| panel.keep_command(window, cx));
-                this.start_debug(window, cx)
-            }))
-            .on_action(
-                cx.listener(|this, _: &debugger::PauseDebug, _, cx| this.step_debug(Step::Pause, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &debugger::StepOver, _, cx| this.step_debug(Step::Over, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &debugger::StepInto, _, cx| this.step_debug(Step::Into, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &debugger::StepOut, _, cx| this.step_debug(Step::Out, cx)),
-            )
             .on_action(cx.listener(|this, _: &debugger::TogglePoint, _, cx| this.toggle_point(cx)))
             .on_action(cx.listener(|this, _: &debugger::SwitchPoint, _, cx| this.switch_point(cx)))
             .on_action(

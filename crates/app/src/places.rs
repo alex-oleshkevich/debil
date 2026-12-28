@@ -2,7 +2,9 @@
 
 use crate::model::Model;
 use crate::needs;
+use crate::editor::Side;
 use crate::pane::Kind;
+use crate::session_view::SessionView;
 use crate::shell::{Page, Shell};
 use crate::theme::{STATUS_BAR, palette};
 use crate::ui::*;
@@ -48,6 +50,16 @@ impl Place {
             Place::Settings => "Settings",
         }
     }
+}
+
+/// What the column on the left lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum List {
+    #[default]
+    Sessions,
+    /// Of the session in front.
+    Files,
+    Search,
 }
 
 /// A small word or number in the status bar that does something.
@@ -101,6 +113,106 @@ impl Shell {
             Place::Settings => Page::Settings,
         };
         self.open(page, window, cx);
+    }
+
+    /// What the column on the left shows, if it is there. The other places need the room for
+    /// lists of their own.
+    pub fn column(&self) -> Option<List> {
+        let there = self.sidebar_open && self.place() == Place::Agents;
+        there.then_some(match self.front() {
+            Some(_) => self.list,
+            None => List::Sessions,
+        })
+    }
+
+    pub fn show_list(&mut self, list: List, window: &mut Window, cx: &mut Context<Self>) {
+        (self.list, self.sidebar_open) = (list, true);
+        self.point_column(window, cx);
+        cx.notify();
+    }
+
+    /// Shows a list, or hides the column if it is there already.
+    pub fn toggle_list(&mut self, list: List, window: &mut Window, cx: &mut Context<Self>) {
+        if self.place() != Place::Agents {
+            self.go(Place::Agents, window, cx);
+            return self.show_list(list, window, cx);
+        }
+        match self.column() == Some(list) {
+            true => {
+                self.sidebar_open = false;
+                self.point_column(window, cx);
+                cx.notify();
+            }
+            false => self.show_list(list, window, cx),
+        }
+    }
+
+    /// The files behind the column. They show no list of their own then.
+    fn listed(&self) -> Option<Entity<SessionView>> {
+        let files = matches!(self.column(), Some(List::Files | List::Search));
+        self.front().filter(|_| files)
+    }
+
+    /// Whether the column is about another session than the one in front.
+    pub fn column_is_old(&self, cx: &App) -> bool {
+        let listed = self.listed();
+        let missing = (listed.as_ref()).is_some_and(|view| view.read(cx).files(cx).is_none());
+        missing
+            || self.sessions.values().any(|view| {
+                let files = view.read(cx).files(cx);
+                files.is_some_and(|f| f.read(cx).outside != (Some(view) == listed.as_ref()))
+            })
+    }
+
+    pub fn point_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let listed = self.listed();
+        if let Some(view) = &listed {
+            let pane = view.update(cx, |view, cx| view.pane(cx));
+            pane.update(cx, |pane, cx| drop(pane.editor(window, cx)));
+        }
+        for view in self.sessions.values() {
+            let on = Some(view) == listed.as_ref();
+            if let Some(files) = view.read(cx).files(cx) {
+                files.update(cx, |files, cx| {
+                    if std::mem::replace(&mut files.outside, on) != on {
+                        cx.notify();
+                    }
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// The keyboard goes to the words to search for, if they are on screen.
+    pub fn write_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let list = self.listed().filter(|_| self.list == List::Search);
+        if let Some(files) = list.and_then(|view| view.read(cx).files(cx)) {
+            files.update(cx, |files, cx| files.write_search(window, cx));
+        }
+    }
+
+    /// The column on the left: the sessions, or the files of the one in front.
+    pub fn left(&mut self, list: List, cx: &mut Context<Self>) -> AnyElement {
+        let side = match list {
+            List::Sessions => return self.sidebar(cx).into_any_element(),
+            List::Files => Side::Explorer,
+            List::Search => Side::Search,
+        };
+        let files = self.listed().and_then(|view| view.read(cx).files(cx));
+        let list = files.map(|files| files.update(cx, |files, cx| files.column(side, cx)));
+        div()
+            .size_full()
+            .bg(palette(cx).bar)
+            // With the keyboard in it, the key closes the column and not the session.
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                this.sidebar_open = false;
+                this.point_column(window, cx);
+                if let Some(view) = this.front() {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }))
+            .children(list)
+            .into_any_element()
     }
 
     /// How many sessions wait for an answer, on every page. A click goes to the next one.
@@ -211,9 +323,11 @@ impl Shell {
         let at_work = |s: &&Session| s.state() == State::Running;
         let working = model.sessions.iter().filter(at_work).count();
         let here = matches!(self.place(), Place::Agents | Place::Editor);
-        let list = self.sidebar_open && self.place() == Place::Agents;
+        let column = self.column();
         let beside = agents.and_then(|s| self.sessions.get(&s.meta.id));
-        let terminal = beside.is_some_and(|v| v.read(cx).shows(Kind::Terminal, cx));
+        let shows = |kind| beside.is_some_and(|v| v.read(cx).shows(kind, cx));
+        let terminal = shows(Kind::Terminal);
+        let (tests, debugger) = (shows(Kind::Tests), shows(Kind::Debugger));
         let chat = beside.map(|view| view.read(cx).chat_shown());
         h_flex()
             .id("status-bar")
@@ -231,19 +345,33 @@ impl Shell {
                     "status-sessions",
                     IconName::MessagesSquare,
                     "List of sessions",
-                    list,
+                    column == Some(List::Sessions),
                     cx,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
-                    let there = this.place() == Place::Agents;
-                    this.sidebar_open = !there || !this.sidebar_open;
-                    if !there {
-                        this.go(Place::Agents, window, cx);
-                    }
-                    cx.notify();
+                    this.toggle_list(List::Sessions, window, cx)
                 }))
                 .test_support(),
             )
+            .when(beside.is_some(), |this| {
+                let files = column == Some(List::Files);
+                let search = column == Some(List::Search);
+                this.child(
+                    sign("status-files", IconName::Folder, "Files of the session", files, cx)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_list(List::Files, window, cx)
+                        }))
+                        .test_support(),
+                )
+                .child(
+                    sign("status-search", IconName::Search, "Search in files", search, cx)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_list(List::Search, window, cx);
+                            this.write_search(window, cx);
+                        }))
+                        .test_support(),
+                )
+            })
             .children(server.map(|(icon, name)| {
                 h_flex()
                     .px(px(7.))
@@ -288,6 +416,17 @@ impl Shell {
                         })
                         .test_support(),
                 )
+            })
+            .when(beside.is_some(), |this| {
+                let panel = |id, kind: Kind, on| {
+                    sign(id, kind.icon(), kind.label(), on, cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_beside(kind, window, cx)
+                        }))
+                        .test_support()
+                };
+                this.child(panel("status-tests", Kind::Tests, tests))
+                    .child(panel("status-debugger", Kind::Debugger, debugger))
             })
             .children(chat.map(|on| {
                 sign("status-chat", IconName::Bot, "Conversation", on, cx)

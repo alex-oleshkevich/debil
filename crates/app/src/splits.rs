@@ -15,7 +15,7 @@ use gpui_kit::base::dock::{
 use gpui_kit::base::{Placement, cached_unless_a11y};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Sizable as _, h_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -335,6 +335,8 @@ impl Skin {
             self.pane.clone(),
         );
         let filled = group.is_zoomed();
+        let pane = self.pane.upgrade();
+        let used = pane.is_some_and(|pane| pane.read(cx).is_used(kind, cx));
         let (drag, target) = (group.drag_panel(ix, cx), group.clone());
         let (dragged, from) = (self.dragged.clone(), group.node());
         h_flex()
@@ -370,6 +372,11 @@ impl Skin {
                         .h(px(2.))
                         .bg(p.blue),
                 )
+            })
+            .when(used, |this| {
+                let sign = div().id("used").flex_none();
+                let icon = Icon::new(IconName::Bot).xsmall().text_color(p.blue);
+                this.child(sign.child(icon).tooltip(tip("The agent is using it")))
             })
             .child(kind.label())
             // The others keep their room for the name.
