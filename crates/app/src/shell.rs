@@ -8,8 +8,8 @@ use crate::home::{Home, typed_path};
 use crate::model::{Back, Model, ModelEvent, ago};
 use crate::palette;
 use crate::pane::Kind;
+use crate::places::Place;
 use crate::question::{Question, no_folder, prompt_text};
-use crate::rail::Place;
 use crate::session_view::{SessionView, go_back};
 use crate::sessions_page::SessionsPage;
 use crate::settings_view::{Section, SettingsView};
@@ -25,12 +25,11 @@ use debil_core::{host, store};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Icon, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use serde::{Deserialize, Serialize};
@@ -145,7 +144,6 @@ pub struct Shell {
     pub ide: bool,
     /// The page of the agents that was open last, for the way back from another place.
     pub last_work: Page,
-    menu_bar: Entity<AppMenuBar>,
     next_tab: usize,
     saved_tabs: SavedTabs,
     /// The first window keeps its tabs for the next start.
@@ -154,7 +152,7 @@ pub struct Shell {
     pub reveal: bool,
     pub list_scroll: ScrollHandle,
     tabs_scroll: ScrollHandle,
-    sidebar_open: bool,
+    pub sidebar_open: bool,
     /// Groups of the sidebar that are folded.
     pub folded: HashSet<String>,
     pub(crate) home: Entity<Home>,
@@ -215,7 +213,6 @@ impl Shell {
             tabs_scroll: ScrollHandle::new(),
             ide,
             last_work: Page::Home,
-            menu_bar: AppMenuBar::new(cx),
             sidebar_open: true,
             folded: HashSet::new(),
             home,
@@ -1660,41 +1657,6 @@ impl Shell {
         list
     }
 
-    /// Search for commands, sessions and files, in the middle of the title bar.
-    fn search_field(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let p = colors(cx);
-        h_flex()
-            .id("search")
-            .role(Role::Button)
-            .aria_label("Search")
-            .w(px(if narrow { 200. } else { 380. }))
-            .flex_shrink(1.)
-            .min_w(px(90.))
-            .h(px(24.))
-            .px(px(8.))
-            .gap(px(7.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(p.line)
-            .bg(p.bar)
-            .text_size(crate::theme::scaled(12.5))
-            .text_color(p.faint)
-            .hover(|style| style.bg(p.card).text_color(p.soft))
-            .child(Icon::new(IconName::Search).xsmall())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child("Search or run a command"),
-            )
-            .child(cap(crate::keys::shown("debil::OpenPalette", cx), cx))
-            // The title bar would take it for a drag of the window.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenPalette), cx))
-            .test_support()
-    }
-
     fn show_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         if !self.ide {
             self.set_ide(true, window, cx);
@@ -1703,69 +1665,43 @@ impl Shell {
             .update(cx, |editor, cx| editor.show_side(side, window, cx));
     }
 
-    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = colors(cx);
-        let tab = &self.tabs[self.tab];
-        let (first, last) = (tab.position == 0, tab.position + 1 == tab.history.len());
-        let narrow = window.viewport_size().width < px(1100.) || self.tabs.len() > 1;
-        let agents = self.place() == Place::Agents;
         let bar = TitleBar::new().h(TITLE_BAR).bg(p.chrome);
         // Its own cross would close the window without asking.
         #[cfg(not(target_os = "macos"))]
         let bar = bar.on_close_window(|_, window, cx| window.dispatch_action(Box::new(Quit), cx));
         // Out of the flow, or many tabs would make the bar wider than the window.
+        let left = self.model.read(cx).settings.agent_left;
         let row = h_flex()
-                .absolute()
-                .inset_0()
-                .pr_2()
-                .gap(px(2.))
-                .when(!cfg!(target_os = "macos"), |this| {
-                    // The bar takes all it gets, so its width follows the size of the text.
-                    let width = cx.theme().font_size * (196. / 16.);
-                    this.child(div().flex_none().w(width).child(self.menu_bar.clone()))
-                })
-                .when(agents, |this| {
-                    this.child(
-                        quiet("sidebar", cx)
-                            .icon(IconName::PanelLeft)
-                            .tooltip_with_action("List of sessions", &ToggleSidebar, None)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(ToggleSidebar), cx)
-                            }),
-                    )
-                })
-                .child(
-                    quiet("back", cx)
-                        .icon(IconName::ArrowLeft)
-                        .tooltip_with_action("Back", &GoBack, None)
-                        .disabled(first)
-                        .on_click(cx.listener(|this, _, window, cx| this.travel(-1, window, cx))),
-                )
-                .child(
-                    quiet("forward", cx)
-                        .icon(IconName::ArrowRight)
-                        .tooltip_with_action("Forward", &GoForward, None)
-                        .disabled(last)
-                        .on_click(cx.listener(|this, _, window, cx| this.travel(1, window, cx))),
-                )
-                .child(
-                    h_flex()
-                        .id("window-tabs")
-                        .role(Role::TabList)
-                        .flex_1()
-                        .min_w_0()
-                        .pl_2()
-                        .gap_1()
-                        .overflow_x_scroll()
-                        .track_scroll(&self.tabs_scroll)
-                        .children(self.window_tabs(cx)),
-                )
-                .child(self.search_field(narrow, cx))
-                // Tabs need the room; a rest stays to take hold of the window.
-                .child(div().map(|this| match self.tabs.len() {
-                    1 => this.flex_1(),
-                    _ => this.flex_none().w(px(48.)),
-                }));
+            .absolute()
+            .inset_0()
+            .pl(px(4.))
+            .pr_2()
+            .gap(px(4.))
+            .child(
+                quiet("menu", cx)
+                    .icon(IconName::Menu)
+                    .accessibility_label("Menu")
+                    .dropdown_menu(move |menu, window, cx| {
+                        crate::menus::all(menu, left, window, cx)
+                    }),
+            )
+            .child(self.whereabouts(cx))
+            .child(
+                h_flex()
+                    .id("window-tabs")
+                    .role(Role::TabList)
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.tabs_scroll)
+                    .children(self.window_tabs(cx)),
+            )
+            // Tabs may fill the row; a rest stays to take hold of the window.
+            .child(div().flex_none().w(px(48.)))
+            .children(self.waiting(cx));
         bar.child(div().relative().size_full().child(row))
     }
 
@@ -1867,30 +1803,29 @@ impl Shell {
                 None => self.home.clone().into_any_element(),
             };
             // Panels keep their size when the window gets smaller, so a small one has its own.
-            let (split, beside) = match is_small(window) {
-                true => ("ide-split-small", 320.),
-                false => ("ide-split", 460.),
+            let left = self.model.read(cx).settings.agent_left;
+            let (split, beside) = match (is_small(window), left) {
+                (true, false) => ("ide-split-small", 320.),
+                (false, false) => ("ide-split", 460.),
+                (true, true) => ("ide-split-small-left", 320.),
+                (false, true) => ("ide-split-left", 460.),
             };
-            return h_resizable(split)
-                .child(
-                    resizable_panel()
-                        .size_range(px(320.)..px(4000.))
-                        .child(self.editor.clone()),
-                )
-                .child(
-                    resizable_panel()
-                        .size(px(beside))
-                        .size_range(px(320.)..px(1200.))
-                        .fixed()
-                        .child(
-                            div()
-                                .size_full()
-                                .border_l_1()
-                                .border_color(p.line)
-                                .child(session),
-                        ),
-                )
-                .into_any_element();
+            let line = div().size_full().border_l_1().border_color(p.line);
+            let editor = resizable_panel().size_range(px(320.)..px(4000.));
+            let chat = resizable_panel()
+                .size(px(beside))
+                .size_range(px(320.)..px(1200.))
+                .fixed();
+            let group = h_resizable(split);
+            return match left {
+                true => group
+                    .child(chat.child(session))
+                    .child(editor.child(line.child(self.editor.clone()))),
+                false => group
+                    .child(editor.child(self.editor.clone()))
+                    .child(chat.child(line.child(session))),
+            }
+            .into_any_element();
         }
         let view = |view: Option<AnyElement>| view.unwrap_or_else(|| div().into_any_element());
         match self.page() {
@@ -1911,8 +1846,12 @@ impl Shell {
         if m.control || m.alt || m.platform {
             return;
         }
-        let pane = self.front().map(|view| view.read(cx).root.clone());
-        if !self.focus.is_focused(window) && !pane.is_some_and(|pane| pane.is_focused(window)) {
+        let idle = self.front().is_some_and(|view| {
+            let view = view.read(cx);
+            let pane = view.pane.as_ref().map(|pane| pane.read(cx));
+            view.root.is_focused(window) || pane.is_some_and(|pane| pane.is_idle(window, cx))
+        });
+        if !self.focus.is_focused(window) && !idle {
             return;
         }
         let Some(text) = event
@@ -2278,9 +2217,8 @@ impl Render for Shell {
                 if !this.ide {
                     this.set_ide(true, window, cx);
                 }
-                this.editor.update(cx, |editor, cx| {
-                    editor.show_debugger(on, cx)
-                })
+                this.editor
+                    .update(cx, |editor, cx| editor.show_debugger(on, cx))
             }))
             .on_action(cx.listener(|this, _: &FindInFiles, window, cx| {
                 this.show_side(Side::Search, window, cx)
@@ -2316,6 +2254,21 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &TogglePane, window, cx| {
                 this.on_front(window, cx, |view, window, cx| view.toggle_pane(window, cx))
             }))
+            .on_action(cx.listener(|this, _: &ToggleConversation, window, cx| {
+                this.on_front(window, cx, |view, window, cx| view.toggle_chat(window, cx))
+            }))
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+                this.on_front(window, cx, |view, window, cx| view.split_right(window, cx))
+            }))
+            .on_action(cx.listener(|this, _: &ResetPanels, window, cx| {
+                this.on_front(window, cx, |view, window, cx| view.reset_panels(window, cx))
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAgentSide, _, cx| {
+                this.model.update(cx, |model, cx| {
+                    model.settings.agent_left = !model.settings.agent_left;
+                    model.save_settings(cx);
+                });
+            }))
             .on_action(cx.listener(|this, _: &OpenModels, window, cx| {
                 let composer = match this.page() {
                     Page::Home => Some(this.home.read(cx).composer.clone()),
@@ -2339,16 +2292,8 @@ impl Render for Shell {
                     this.go(*place, window, cx);
                 }
             }))
-            .child(keeps_focus(self.title_bar(window, cx)))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .items_stretch()
-                    .child(keeps_focus(self.rail(cx)).h_full())
-                    .child(div().flex_1().min_w_0().h_full().child(body)),
-            )
+            .child(keeps_focus(self.title_bar(cx)))
+            .child(div().flex_1().min_h_0().w_full().child(body))
             .child(keeps_focus(self.status_bar(cx)))
     }
 }

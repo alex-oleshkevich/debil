@@ -1,19 +1,20 @@
-//! The edges of the window: the rail with the places on the left and the status bar below.
+//! The places of the app, and the edges of the window that lead to them and tell how it is.
 
 use crate::model::Model;
 use crate::needs;
+use crate::pane::Kind;
 use crate::shell::{Page, Shell};
-use crate::theme::{RAIL, STATUS_BAR, palette};
+use crate::theme::{STATUS_BAR, palette};
 use crate::ui::*;
 use crate::*;
 use debil_core::host;
-use debil_core::session::{Session, State};
+use debil_core::session::{Session, State, workspace_name};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
-/// The places of the rail, in the order of Ctrl+1, Ctrl+2 and so on.
+/// In the order of Ctrl+1, Ctrl+2 and so on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     Agents,
@@ -36,15 +37,15 @@ impl Place {
         Place::Settings,
     ];
 
-    fn look(self) -> (&'static str, IconName) {
+    pub fn label(self) -> &'static str {
         match self {
-            Place::Agents => ("Agents", IconName::Bot),
-            Place::Editor => ("Editor", IconName::FileCode),
-            Place::Wiki => ("Wiki", IconName::BookOpen),
-            Place::Codemaps => ("Codemaps", IconName::Waypoints),
-            Place::Automations => ("Automations", IconName::Clock),
-            Place::Customize => ("Customize", IconName::Blocks),
-            Place::Settings => ("Settings", IconName::Settings),
+            Place::Agents => "Agents",
+            Place::Editor => "Editor",
+            Place::Wiki => "Wiki",
+            Place::Codemaps => "Codemaps",
+            Place::Automations => "Automations",
+            Place::Customize => "Customize",
+            Place::Settings => "Settings",
         }
     }
 }
@@ -61,6 +62,17 @@ fn cell(id: &'static str, tip: impl Into<SharedString>, cx: &App) -> Stateful<Di
         .gap(px(5.))
         .hover(|style| style.bg(p.fill_hover).text_color(p.text))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+}
+
+/// A picture in the status bar that shows or hides a part of the window.
+fn sign(id: &'static str, icon: IconName, tip: &'static str, on: bool, cx: &App) -> Stateful<Div> {
+    let p = palette(cx);
+    cell(id, tip, cx)
+        .aria_selected(on)
+        .h(px(22.))
+        .rounded(px(4.))
+        .when(on, |this| this.bg(p.fill_hover).text_color(p.blue))
+        .child(Icon::new(icon).size(px(14.)))
 }
 
 impl Shell {
@@ -91,73 +103,74 @@ impl Shell {
         self.open(page, window, cx);
     }
 
-    pub fn rail(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// How many sessions wait for an answer, on every page. A click goes to the next one.
+    pub fn waiting(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = palette(cx);
-        let waiting = needs::list(self.model.read(cx)).len();
-        let here = self.place();
-        let item = |place: Place, cx: &mut Context<Self>| {
-            let (label, icon) = place.look();
-            let on = place == here;
-            let badge = (place == Place::Agents && waiting > 0).then(|| {
-                div()
-                    .absolute()
-                    .top(px(-8.))
-                    .right(px(-9.))
-                    .min_w(px(16.))
-                    .h(px(16.))
-                    .px(px(4.))
-                    .rounded_full()
-                    .bg(p.orange)
-                    .text_color(p.page)
-                    .text_size(px(10.5))
-                    .line_height(px(16.))
-                    .text_center()
-                    .font_semibold()
-                    .child(waiting.to_string())
-            });
-            let name = match waiting {
-                n if n > 0 && place == Place::Agents => format!("{label}, {n} waiting for you"),
-                _ => label.to_owned(),
-            };
-            h_flex()
-                .id(label)
-                .role(Role::Tab)
-                .tab_index(0)
-                .focus_visible(move |style| style.bg(p.blue.opacity(0.16)))
-                .aria_label(name)
-                .aria_selected(on)
-                .size(px(32.))
-                .justify_center()
-                .rounded(px(5.))
-                .text_color(if on { p.text } else { p.soft })
-                .when(on, |this| this.bg(p.fill_hover))
-                .hover(|style| style.bg(p.fill_hover).text_color(p.text))
-                .tooltip(tip(label))
-                .child(
-                    div()
-                        .relative()
-                        .child(Icon::new(icon).size(px(16.)))
-                        .children(badge),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| this.go(place, window, cx)))
-                .test_support()
+        let text = match needs::list(self.model.read(cx)).len() {
+            0 => return None,
+            1 => "1 waits for you".to_owned(),
+            n => format!("{n} wait for you"),
         };
-        let [top @ .., settings] = Place::ALL;
-        v_flex()
-            .id("rail")
-            .role(Role::TabList)
+        let key = crate::keys::shown("debil::NextWaiting", cx);
+        Some(
+            cell("waiting", "Go to the next one", cx)
+                .flex_none()
+                .h(px(24.))
+                .rounded(px(4.))
+                .text_size(crate::theme::scaled(13.))
+                .text_color(p.orange)
+                .font_medium()
+                .child(dot(p.orange))
+                .child(text)
+                .child(cap(key, cx))
+                // The title bar would take it for a drag of the window.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| this.next_waiting(window, cx)))
+                .test_support()
+                .into_any_element(),
+        )
+    }
+
+    /// The name of the project with its branch, or of the place that has none.
+    pub fn whereabouts(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let model = self.model.read(cx);
+        let session = self.front_id().and_then(|id| model.session(&id));
+        let place = self.place();
+        let (name, branch) = match (place, session) {
+            (Place::Agents | Place::Editor, Some(session)) => (
+                workspace_name(session.meta.project()),
+                model.branches.get(&session.meta.id).cloned(),
+            ),
+            (Place::Agents | Place::Editor, None) => {
+                let dir = model.draft.dir.as_deref();
+                (dir.map_or_else(String::new, workspace_name), None)
+            }
+            // The page itself begins with its name.
+            _ => Default::default(),
+        };
+        h_flex()
             .flex_none()
-            .w(RAIL)
-            .h_full()
-            .items_center()
-            .py(px(6.))
-            .gap(px(4.))
-            .bg(p.chrome)
-            .border_r_1()
-            .border_color(p.line)
-            .children(top.map(|place| item(place, cx)))
-            .child(div().flex_1())
-            .child(item(settings, cx))
+            .max_w(px(420.))
+            .pl(px(6.))
+            .pr(px(8.))
+            .gap(px(14.))
+            .text_size(crate::theme::scaled(13.))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_medium()
+                    .child(visible(&name)),
+            )
+            .children(branch.map(|branch| {
+                h_flex()
+                    .min_w_0()
+                    .gap(px(5.))
+                    .text_color(p.soft)
+                    .child(Icon::new(IconName::GitBranch).xsmall().flex_none())
+                    .child(div().min_w_0().truncate().child(visible(&branch)))
+            }))
             .into_any_element()
     }
 
@@ -193,12 +206,15 @@ impl Shell {
             .and_then(host::of)
             .map(|host| (crate::remote::host_icon(&host), host.name().to_owned()));
         let agents = session.filter(|_| !self.ide);
-        let branch = agents.and_then(|s| model.branches.get(&s.meta.id)).cloned();
         let tally = session.and_then(|s| model.tallies.get(&s.meta.id)).copied();
         let usage = agents.map(|s| s.meta.usage).filter(|u| u.context > 0);
-        let waiting = needs::list(model).len();
         let at_work = |s: &&Session| s.state() == State::Running;
         let working = model.sessions.iter().filter(at_work).count();
+        let here = matches!(self.place(), Place::Agents | Place::Editor);
+        let list = self.sidebar_open && self.place() == Place::Agents;
+        let beside = agents.and_then(|s| self.sessions.get(&s.meta.id));
+        let terminal = beside.is_some_and(|v| v.read(cx).shows(Kind::Terminal, cx));
+        let chat = beside.map(|view| view.read(cx).chat_shown());
         h_flex()
             .id("status-bar")
             .flex_none()
@@ -210,6 +226,24 @@ impl Shell {
             .border_color(p.line)
             .text_size(crate::theme::scaled(12.))
             .text_color(p.soft)
+            .child(
+                sign(
+                    "status-sessions",
+                    IconName::MessagesSquare,
+                    "List of sessions",
+                    list,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let there = this.place() == Place::Agents;
+                    this.sidebar_open = !there || !this.sidebar_open;
+                    if !there {
+                        this.go(Place::Agents, window, cx);
+                    }
+                    cx.notify();
+                }))
+                .test_support(),
+            )
             .children(server.map(|(icon, name)| {
                 h_flex()
                     .px(px(7.))
@@ -218,13 +252,6 @@ impl Shell {
                     .child(visible(&name))
             }))
             .children(left)
-            .children(branch.map(|branch| {
-                h_flex()
-                    .px(px(7.))
-                    .gap(px(5.))
-                    .child(Icon::new(IconName::GitBranch).xsmall())
-                    .child(visible(&branch))
-            }))
             .children(tally.filter(|t| t.files > 0).map(|tally| {
                 cell("status-changes", "Show the changes", cx)
                     .child(match tally.files {
@@ -239,21 +266,6 @@ impl Shell {
             }))
             .child(div().flex_1())
             .children(right)
-            .when(waiting > 0, |this| {
-                let text = match waiting {
-                    1 => "1 waits for you".to_owned(),
-                    n => format!("{n} wait for you"),
-                };
-                this.child(
-                    cell("status-waiting", "Go to the next one", cx)
-                        .text_color(p.orange)
-                        .font_medium()
-                        .child(dot(p.orange))
-                        .child(text)
-                        .on_click(cx.listener(|this, _, window, cx| this.next_waiting(window, cx)))
-                        .test_support(),
-                )
-            })
             .when(working > 0, |this| {
                 this.child(h_flex().px(px(7.)).child(match working {
                     1 => "1 agent working".to_owned(),
@@ -266,6 +278,23 @@ impl Shell {
                     window => format!("Context {}%", usage.context * 100 / window.max(1)),
                 };
                 h_flex().px(px(7.)).child(text)
+            }))
+            .when(here, |this| {
+                let icon = IconName::SquareTerminal;
+                this.child(
+                    sign("status-terminal", icon, "Terminal", terminal, cx)
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(ToggleTerminal), cx)
+                        })
+                        .test_support(),
+                )
+            })
+            .children(chat.map(|on| {
+                sign("status-chat", IconName::Bot, "Conversation", on, cx)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleConversation), cx)
+                    })
+                    .test_support()
             }))
             .into_any_element()
     }

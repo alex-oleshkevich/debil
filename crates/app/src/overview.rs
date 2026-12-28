@@ -65,7 +65,8 @@ impl Overview {
             None => "Set a limit",
         };
         h_flex()
-            .gap_2()
+            .gap_x_2()
+            .flex_wrap()
             .child(
                 div()
                     .flex_none()
@@ -73,7 +74,7 @@ impl Overview {
                     .text_color(palette(cx).faint)
                     .child("Cost"),
             )
-            .child(div().flex_1().min_w_0().child(text))
+            .child(div().flex_1().min_w(px(100.)).child(text))
             .child(
                 quiet("limit", cx)
                     .xsmall()

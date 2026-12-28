@@ -146,6 +146,9 @@ pub enum Side {
     Wiki,
 }
 
+/// Below this the list of files and the text do not fit beside each other.
+const SLIM: Pixels = px(460.);
+
 pub struct EditorView {
     pub(crate) next: Option<NextEdit>,
     pub(crate) next_task: Task<()>,
@@ -157,6 +160,9 @@ pub struct EditorView {
     compact: bool,
     pub(crate) side: Side,
     pub(crate) tree_open: bool,
+    /// Without the room for both, the list is shown instead of the file.
+    pub(crate) listing: bool,
+    width: Rc<Cell<Pixels>>,
     pub(crate) root: Option<PathBuf>,
     /// Folders the session works in besides `root`.
     pub(crate) extra: Vec<PathBuf>,
@@ -667,6 +673,8 @@ impl EditorView {
             compact,
             side: Side::Explorer,
             tree_open: true,
+            listing: false,
+            width: Rc::new(Cell::new(px(1000.))),
             root: None,
             extra: vec![],
             branch: None,
@@ -794,8 +802,14 @@ impl EditorView {
         self.show_side(side, window, cx);
     }
 
+    /// A tab in a narrow split, with room for the list or the file but not for both.
+    fn is_slim(&self) -> bool {
+        self.compact && self.width.get() < SLIM
+    }
+
     pub fn show_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_open = self.side != side || !self.tree_open || side == Side::Search;
+        self.listing = self.tree_open;
         if side != self.side && !matches!(side, Side::Explorer | Side::Search) {
             // The editor goes away, and with it what had the keyboard.
             self.focus.focus(window, cx);
@@ -1340,6 +1354,7 @@ impl EditorView {
             self.side = Side::Explorer;
         }
         self.hide_pages();
+        self.listing = false;
         self.wanted = Some(path.clone());
         self.model.update(cx, |model, _| model.looked_at(&path));
         if let Some(index) = self.open.iter().position(|f| f.path == path) {
@@ -1870,6 +1885,20 @@ impl EditorView {
             .bg(p.bar)
             .border_b_1()
             .border_color(p.line)
+            .when(self.is_slim(), |this| {
+                this.child(
+                    h_flex().flex_none().pl_1().child(
+                        quiet("list-files", cx)
+                            .xsmall()
+                            .icon(IconName::FolderTree)
+                            .tooltip("Show the list of files")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.listing = true;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
             .child(
                 h_flex()
                     .id("file-tabs")
@@ -2698,7 +2727,8 @@ impl Render for EditorView {
             Side::Search => Some(self.results(cx)),
             _ => None,
         }
-        .filter(|_| self.tree_open);
+        .filter(|_| self.tree_open || self.is_slim());
+        let nothing = self.open.is_empty() && !self.shows_pages();
         let pages = self.pages_shown(window, cx);
         let content = match self.side {
             Side::Source => match &self.changes {
@@ -2746,6 +2776,10 @@ impl Render for EditorView {
         };
         let content = match side {
             None => content,
+            Some(side) if self.is_slim() => match self.listing || nothing {
+                true => div().size_full().bg(p.bar).child(side).into_any_element(),
+                false => content,
+            },
             Some(side) if is_small(window) => h_resizable("editor-side-small")
                 .child(
                     resizable_panel()
@@ -2816,8 +2850,22 @@ impl Render for EditorView {
                 )
                 .into_any_element(),
         };
+        let (view, width) = (cx.weak_entity(), self.width.clone());
+        let measure = canvas(
+            move |bounds, window, _| {
+                let before = width.replace(bounds.size.width);
+                if (before < SLIM) != (bounds.size.width < SLIM) {
+                    window.on_next_frame(move |_, cx| {
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        );
         v_flex()
             .size_full()
+            .relative()
+            .child(measure.absolute().size_full())
             .key_context("Files")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save(window, cx)))

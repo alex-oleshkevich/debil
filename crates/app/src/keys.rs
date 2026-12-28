@@ -53,7 +53,8 @@ pub const LIST: [(&str, &[(&str, Keys)]); 7] = [
             ("Mark as done", Of("debil::MarkDone")),
             ("Copy a link to it", Of("debil::CopyLink")),
             ("Changes", Of("debil::ToggleChanges")),
-            ("Right panel", Of("debil::TogglePane")),
+            ("Panels beside it", Of("debil::TogglePane")),
+            ("Split to the right", Of("debil::SplitRight")),
             ("Terminal", Of("debil::ToggleTerminal")),
             ("Allow a request", Of("debil::AllowRequest")),
             ("Always allow it", Of("debil::AllowAlways")),
@@ -150,7 +151,7 @@ pub const LIST: [(&str, &[(&str, Keys)]); 7] = [
 ];
 
 /// What VS Code and its relatives call the same thing.
-const ELSEWHERE: [(&str, &str); 17] = [
+const ELSEWHERE: [(&str, &str); 18] = [
     ("workbench.action.quickOpen", "debil::OpenFile"),
     ("workbench.action.showCommands", "debil::OpenPalette"),
     ("workbench.action.findInFiles", "debil::FindInFiles"),
@@ -164,6 +165,7 @@ const ELSEWHERE: [(&str, &str); 17] = [
         "debil::ToggleTerminal",
     ),
     ("workbench.action.closeActiveEditor", "debil::CloseTab"),
+    ("workbench.action.splitEditor", "debil::SplitRight"),
     ("workbench.action.navigateBack", "debil::GoBack"),
     ("workbench.action.navigateForward", "debil::GoForward"),
     ("workbench.action.quit", "debil::Quit"),
