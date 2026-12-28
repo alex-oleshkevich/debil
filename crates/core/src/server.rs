@@ -490,7 +490,7 @@ impl Server {
             // From now on only what changes is told.
             session.update();
         }
-        let server = Rc::new_cyclic(|me| {
+        Rc::new_cyclic(|me| {
             RefCell::new(Self {
                 me: me.clone(),
                 store,
@@ -515,8 +515,7 @@ impl Server {
                 news: vec![],
                 unanswered: Unanswered::default(),
             })
-        });
-        server
+        })
     }
 
     /// Runs something slow beside everything else, and then goes on with what came of it.

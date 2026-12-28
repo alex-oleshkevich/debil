@@ -219,7 +219,8 @@ struct Desk {
     _folder: Option<tempfile::TempDir>,
 }
 
-const PATIENCE: Duration = Duration::from_secs(10);
+/// Many servers are copied and started at once, on a computer that may be busy with other things.
+const PATIENCE: Duration = Duration::from_secs(40);
 
 fn git(dir: &Path, args: &[&str]) {
     let run = std::process::Command::new("git").args(args).current_dir(dir).output();
@@ -673,6 +674,7 @@ fn agents_go_on_without_a_connection(mut desk: Desk) {
     // An app that is started now shows what it knew.
     let mut desk = desk.restart();
     assert_eq!(desk.sessions[&id].title(), "Run it");
+    assert!(desk.sessions[&id].is_running());
     assert_eq!(desk.sessions[&id].items.len(), 0);
     desk.to(&id, Do::Open);
     desk.back();
