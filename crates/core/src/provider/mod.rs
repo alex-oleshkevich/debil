@@ -102,7 +102,7 @@ impl SessionSpec {
         let folders = std::iter::once(&self.cwd).chain(&self.extra);
         let mut folders = folders.map(|dir| crate::rules::resolve(dir, dir));
         let folder = folders.find(|dir| path.starts_with(dir));
-        folder.is_some_and(|dir| crate::tools::kept_back(&dir, &path))
+        folder.is_some_and(|dir| crate::search::kept_back(&dir, &path))
     }
 
     /// What the files for agents say, for an agent that does not know them by itself.

@@ -171,7 +171,7 @@ impl Server {
         self.change(id, |meta| meta.seen_all(&dir, tree.clone()));
         let (id, owner) = (id.to_owned(), id.to_owned());
         self.later(
-            move || git::keep(&dir, &owner, &[&tree]),
+            move || git::keep(&dir, &owner, &[tree]),
             move |this, kept| {
                 if let Err(error) = kept {
                     this.message(Level::Error, format!("{error:#}"));
@@ -196,7 +196,7 @@ impl Server {
                     Taken::Part(part) => git::take_part(&dir, base, part),
                     Taken::Files(from, paths) => git::take_files(&dir, base, from, paths),
                 }?;
-                git::keep(&dir, &owner, &[&tree])?;
+                git::keep(&dir, &owner, std::slice::from_ref(&tree))?;
                 anyhow::Ok(tree)
             }
         };

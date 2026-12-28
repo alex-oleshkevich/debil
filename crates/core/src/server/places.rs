@@ -73,7 +73,7 @@ fn prepare(
                         .map_err(|e| format!("{e:#}"))?;
                     if let Err(error) = customize::after_worktree(&dir, &tree.path, trusted) {
                         let _ = git::drop_worktree(&dir, &tree);
-                        return Err(error);
+                        return Err(format!("{error:#}"));
                     }
                     if dirty > 0 {
                         let files = match dirty {
@@ -238,7 +238,7 @@ impl Server {
             let (id, names) = (new.clone(), names.clone());
             self.copying.insert(id.clone());
             self.later(
-                move || host.call::<()>("session.copy", names),
+                move || host.call::<()>("copy session", names),
                 move |this, copied| {
                     this.copying.remove(&id);
                     if let Err(error) = copied {
@@ -357,7 +357,7 @@ impl Server {
         let (dir, own) = (self.store.session_dir(id), id.to_owned());
         let work = move || {
             let there = far.filter(host::Host::is_connected);
-            let there = there.map(|host| host.call::<Vec<String>>("session.delete", (&own,)));
+            let there = there.map(|host| host.call::<Vec<String>>("delete session", (&own,)));
             let mut saved = delete_session(&dir)?;
             saved.extend(there.transpose()?.unwrap_or_default());
             anyhow::Ok(saved)

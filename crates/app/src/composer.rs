@@ -18,7 +18,7 @@ use debil_core::provider::{self, acp::allows_everything};
 use debil_core::server::Do;
 use debil_core::session::{Session, When, workspace_name};
 use debil_core::store::{Team, Tuning};
-use debil_core::tools;
+use debil_core::search;
 use debil_core::{git, host};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{
@@ -589,7 +589,7 @@ impl Composer {
         if kind == Some('@') && self.files.0 != folders {
             self.files = (folders.clone(), vec![]);
             let work = cx.background_spawn(async move {
-                let files = tools::files_in(&folders, MAX_FILES);
+                let files = search::files_in(&folders, MAX_FILES);
                 let above = files.iter().flat_map(|f| f.ancestors().skip(1));
                 let above = above.filter(|dir| !dir.as_os_str().is_empty());
                 let above: BTreeSet<PathBuf> = above.map(Path::to_owned).collect();

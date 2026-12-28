@@ -50,7 +50,7 @@ debil (GPUI)
 ```
 
 - **A path tells its computer.** `/ssh:me@server/home/me/app` is an ordinary path to everything that only keeps it: sessions,
-  workspaces, rules, trust. The functions that touch a disk look at the start and ask the server instead.
+  workspaces, rules, trust. `core::calls` looks at the start and asks the server, or calls the function here. Nothing else has to know.
 - **`debil-server`** is a program without a window, built from `debil-core`. The app copies it to `~/.cache/debil/server-<hash>`
   the first time, over the same connection (`docker exec` for a container). The hash is that of the file, so app and server always fit together. It needs
   no port, no root and no internet.
