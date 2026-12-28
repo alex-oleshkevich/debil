@@ -1,10 +1,11 @@
-//! The panels of a session: files, browser, changes, progress, terminal and side chat.
+//! The panels of a session: its open files, browser, changes, progress, terminal and side chat.
 
 use crate::android_view::AndroidView;
 use crate::browser_view::BrowserView;
 use crate::changes::Changes;
 use crate::debugger::Apart;
-use crate::editor::{Around, EditorView};
+use crate::editor::{Around, EditorView, short_name};
+use crate::file_page::FilePage;
 use crate::model::Model;
 use crate::overview::Overview;
 use crate::places::List;
@@ -19,6 +20,7 @@ use crate::tui_view::TuiView;
 use crate::ui::*;
 use crate::{CloseTab, TogglePane};
 use debil_core::event::{Level, Prompt};
+use debil_core::host;
 use debil_core::server::Do;
 use debil_core::store;
 use gpui_kit::assets::IconName;
@@ -32,7 +34,7 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -42,7 +44,10 @@ const SETTLE: Duration = Duration::from_millis(300);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Overview,
+    /// The list of files, which is in the column on the left and not a panel.
     Files,
+    /// A file that is open. The pane knows which one has this number.
+    File(u32),
     Browser,
     TerminalApp,
     Android,
@@ -75,6 +80,7 @@ impl Kind {
         match self {
             Kind::Overview => "Overview",
             Kind::Files => "Files",
+            Kind::File(_) => "File",
             Kind::Browser => "Browser",
             Kind::TerminalApp => "Terminal app",
             Kind::Android => "Android",
@@ -88,14 +94,19 @@ impl Kind {
         }
     }
 
-    pub fn named(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.label() == name)
+    /// What tells its tab from the others.
+    pub fn key(self) -> String {
+        match self {
+            Kind::File(number) => format!("File {number}"),
+            _ => self.label().into(),
+        }
     }
 
     pub fn about(self) -> &'static str {
         match self {
             Kind::Overview => "Tasks, changed files and use of this session",
             Kind::Files => "Browse and edit files in this workspace",
+            Kind::File(_) => "A file of this workspace",
             Kind::Browser => "Browse any site in a tab on your machine",
             Kind::TerminalApp => "Try a terminal program together with the agent",
             Kind::Android => "Run apps in an emulator you share with the agent",
@@ -113,6 +124,7 @@ impl Kind {
         match self {
             Kind::Overview => IconName::LayoutList,
             Kind::Files => IconName::Folder,
+            Kind::File(_) => IconName::FileCode,
             Kind::Browser => IconName::Globe,
             Kind::TerminalApp => IconName::AppWindow,
             Kind::Android => IconName::Smartphone,
@@ -150,17 +162,26 @@ struct SavedPane {
     /// Those out of sight, which keep their place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hidden: Vec<Kind>,
+    /// The files of the tabs, by their numbers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    files: BTreeMap<u32, PathBuf>,
 }
 
 impl SavedPane {
     fn layout(self) -> Option<Layout> {
         // Earlier versions had one group only, also for the terminal.
         let one = low_apart(self.tabs, self.active);
-        // A side chat is a conversation of its own, which would begin anew.
-        let mut seen = vec![Kind::SideChat];
-        self.layout.unwrap_or(one).cleaned(&mut seen)
+        let layout = self.layout.unwrap_or(one);
+        let mut seen = NOT_KEPT.to_vec();
+        let lost = |kind: &Kind| matches!(kind, Kind::File(n) if !self.files.contains_key(n));
+        seen.extend(layout.kinds().into_iter().filter(lost));
+        layout.cleaned(&mut seen)
     }
 }
+
+/// A side chat is a conversation of its own, which would begin anew. The list of files was a
+/// panel in earlier versions.
+const NOT_KEPT: [Kind; 2] = [Kind::SideChat, Kind::Files];
 
 /// All of them in one group, except for those that belong below it.
 fn low_apart(tabs: Vec<Kind>, active: Option<Kind>) -> Layout {
@@ -207,6 +228,9 @@ pub struct Pane {
     fresh: Option<Kind>,
     overview: Option<Entity<Overview>>,
     files: Option<Entity<EditorView>>,
+    /// The files that have a tab, and what is in the tabs that were seen.
+    paths: BTreeMap<u32, PathBuf>,
+    pages: BTreeMap<u32, Entity<FilePage>>,
     browser: Option<Entity<BrowserView>>,
     app: Option<Entity<TuiView>>,
     android: Option<Entity<AndroidView>>,
@@ -251,6 +275,8 @@ impl Pane {
             fresh: None,
             overview: None,
             files: None,
+            paths: BTreeMap::new(),
+            pages: BTreeMap::new(),
             browser: None,
             app: None,
             android: None,
@@ -284,7 +310,7 @@ impl Pane {
         found.cloned()
     }
 
-    fn kind_of(&self, id: PanelId, cx: &App) -> Option<Kind> {
+    pub fn kind_of(&self, id: PanelId, cx: &App) -> Option<Kind> {
         let slot = self.slots.iter().find(|slot| panel(slot) == id);
         slot.map(|slot| slot.read(cx).kind)
     }
@@ -315,6 +341,7 @@ impl Pane {
         let saved: SavedPanes = store::read_json(&file).unwrap_or_default();
         let saved = saved.0.get(&self.id).cloned().unwrap_or_default();
         let hidden = saved.hidden.clone();
+        self.paths.extend(saved.files.clone());
         if let Some(layout) = saved.layout() {
             self.arrange(&layout, window, cx);
             for slot in &self.slots {
@@ -323,6 +350,8 @@ impl Pane {
             }
             self.show_some(cx);
         }
+        let there = |n: &u32| self.slots.iter().any(|slot| slot.read(cx).kind == Kind::File(*n));
+        self.paths.retain(|n, _| there(n));
         let changed = cx.subscribe_in(&dock, window, |this, _, event, window, cx| {
             if matches!(event, DockEvent::LayoutChanged) {
                 this.save_soon(window, cx);
@@ -478,6 +507,11 @@ impl Pane {
             cx.notify();
         });
         self.save_soon(window, cx);
+    }
+
+    /// The next tab goes to this group.
+    pub fn aim(&mut self, node: Option<NodeId>) {
+        self.last.set(node.or(self.last.get()));
     }
 
     /// Opens a panel as a tab of this group.
@@ -711,7 +745,7 @@ impl Pane {
         let file = self.model.read(cx).store.root.join("panes.json");
         let mut saved: SavedPanes = store::read_json(&file).unwrap_or_default();
         let layout = Layout::of(&dock.read(cx).dump(cx).center);
-        let layout = layout.cleaned(&mut vec![Kind::SideChat]);
+        let layout = layout.cleaned(&mut NOT_KEPT.to_vec());
         let slots = self.slots.iter().map(|slot| slot.read(cx));
         let now = SavedPane {
             tabs: layout.as_ref().map(Layout::kinds).unwrap_or_default(),
@@ -722,6 +756,11 @@ impl Pane {
                 Layout::Split { .. } => true,
                 Layout::Tabs { tabs, .. } => tabs.iter().any(|kind| kind.is_low()),
             }),
+            // A name that is not text would keep all of it from being written.
+            files: (self.paths.iter())
+                .filter(|(_, path)| path.to_str().is_some())
+                .map(|(n, path)| (*n, path.clone()))
+                .collect(),
         };
         if saved.0.get(&self.id) == Some(&now) {
             return;
@@ -748,6 +787,13 @@ impl Pane {
 
     /// Brings a panel to the front, and the keyboard to it if there is something to type into.
     pub fn open(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        if kind == Kind::Files {
+            let shell = self.shell.clone();
+            // The window looks into this pane.
+            return window.defer(cx, move |window, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.show_list(List::Files, window, cx));
+            });
+        }
         if kind.is_low() && self.chosen.is_none() {
             self.dock(window, cx);
             // Alone it would have the whole height.
@@ -803,6 +849,11 @@ impl Pane {
                     side.update(cx, |side, cx| side.focus(window, cx));
                 }
             }
+            Kind::File(n) => {
+                if let Some((files, path)) = self.files.clone().zip(self.paths.get(&n)) {
+                    files.update(cx, |files, cx| files.enter_file(path, window, cx));
+                }
+            }
             _ => {}
         }
     }
@@ -818,7 +869,6 @@ impl Pane {
 
     fn refresh(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         match kind {
-            Kind::Files => self.point_files(cx),
             Kind::Changes => {
                 if let Some(changes) = &self.changes {
                     changes.update(cx, |changes, cx| changes.refresh(cx));
@@ -846,7 +896,17 @@ impl Pane {
                 self.overview
                     .get_or_insert_with(|| cx.new(|cx| Overview::new(id, model, session, cx)));
             }
-            Kind::Files => drop(self.editor(window, cx)),
+            Kind::Files => {}
+            Kind::File(n) => {
+                let Some(path) = self.paths.get(&n).cloned() else {
+                    return;
+                };
+                let files = self.editor(window, cx);
+                files.update(cx, |files, cx| files.bring_back(&path, window, cx));
+                self.pages
+                    .entry(n)
+                    .or_insert_with(|| cx.new(|cx| FilePage::new(files, path, cx)));
+            }
             Kind::Browser => drop(self.browser(window, cx)),
             Kind::TerminalApp => drop(self.app(window, cx)),
             Kind::Android => drop(self.android(window, cx)),
@@ -898,7 +958,8 @@ impl Pane {
         }
         match kind {
             Kind::Overview => drawn(&self.overview),
-            Kind::Files => drawn(&self.files),
+            Kind::Files => None,
+            Kind::File(n) => drawn(&self.pages.get(&n).cloned()),
             Kind::Browser => drawn(&self.browser),
             Kind::TerminalApp => drawn(&self.app),
             Kind::Android => drawn(&self.android),
@@ -925,7 +986,7 @@ impl Pane {
     }
 
     /// The files of the session. They are also behind the column on the left, the tests and the
-    /// debugger, so they may be there without a panel.
+    /// debugger, so they stay when the last tab of a file is closed.
     pub fn editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorView> {
         if let Some(files) = &self.files {
             return files.clone();
@@ -949,6 +1010,8 @@ impl Pane {
             });
         });
         asked.detach();
+        // Tabs that are not in front change, too, such as when a file is gone.
+        cx.observe(&files, |_, _, cx| cx.notify()).detach();
         self.files = Some(files.clone());
         self.point_files(cx);
         files
@@ -1009,18 +1072,15 @@ impl Pane {
 
     pub fn close(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         self.dragged.set(None);
-        // Its unsaved text would be gone without a word.
-        if kind == Kind::Files && self.unsaved(cx) > 0 {
-            return self.model.update(cx, |model, cx| {
-                model.message(Level::Warning, "Save or close the changed files first.", cx)
-            });
-        }
         match kind {
             Kind::Overview => self.overview = None,
-            Kind::Files => {
-                let lists = self.files.as_ref().is_some_and(|f| f.read(cx).outside);
-                if !lists && self.tests.is_none() && self.debugger.is_none() {
-                    self.files = None;
+            Kind::Files => return,
+            Kind::File(n) => {
+                if let Some((files, path)) = self.files.clone().zip(self.paths.get(&n)) {
+                    // Changes that are not saved are asked about first. The tab goes after that.
+                    if files.update(cx, |files, cx| files.close_tab(path, window, cx)) {
+                        return;
+                    }
                 }
             }
             Kind::Browser => {
@@ -1058,7 +1118,19 @@ impl Pane {
             }
             Kind::SideChat => self.side = None,
         }
-        if let (Some(slot), Some(dock)) = (self.slot_of(kind, cx), self.dock.clone()) {
+        self.take_away(kind, window, cx);
+    }
+
+    /// Takes the tab itself away, and gives the keyboard to what comes next.
+    fn take_away(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        if let Kind::File(n) = kind {
+            self.paths.remove(&n);
+            self.pages.remove(&n);
+        }
+        let slot = self.slot_of(kind, cx);
+        let had = (slot.as_ref())
+            .is_some_and(|slot| slot.read(cx).focus.contains_focused(window, cx));
+        if let (Some(slot), Some(dock)) = (slot, self.dock.clone()) {
             let filled = dock.read(cx).is_zoomed();
             // The library hands the keyboard on to the next panel.
             dock.update(cx, |dock, cx| {
@@ -1070,6 +1142,12 @@ impl Pane {
             if filled && !dock.read(cx).is_zoomed() {
                 self.cover(false, cx);
             }
+        }
+        if had && self.is_empty(cx) {
+            let session = self.session.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = session.update(cx, |session, cx| session.focus(window, cx));
+            });
         }
         self.save_soon(window, cx);
         cx.notify();
@@ -1083,11 +1161,122 @@ impl Pane {
             return cx.propagate();
         };
         self.close(kind, window, cx);
-        if self.is_empty(cx) {
-            let session = self.session.clone();
-            window.defer(cx, move |window, cx| {
-                let _ = session.update(cx, |session, cx| session.focus(window, cx));
-            });
+    }
+
+    // ---- The tabs of files ----
+
+    fn file_kind(&self, path: &Path) -> Option<Kind> {
+        let (n, _) = self.paths.iter().find(|(_, other)| *other == path)?;
+        Some(Kind::File(*n))
+    }
+
+    pub fn path(&self, kind: Kind) -> Option<&Path> {
+        match kind {
+            Kind::File(n) => self.paths.get(&n).map(PathBuf::as_path),
+            _ => None,
+        }
+    }
+
+    /// Gives a file its tab, unless it has one.
+    pub fn show_file(
+        &mut self,
+        path: PathBuf,
+        front: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The numbers of the last start have to be known first.
+        self.dock(window, cx);
+        let kind = self.file_kind(&path).unwrap_or_else(|| {
+            let last = self.paths.last_key_value().map_or(0, |(n, _)| *n);
+            self.paths.insert(last + 1, path);
+            Kind::File(last + 1)
+        });
+        match front {
+            true => self.open(kind, window, cx),
+            false => self.offer(kind, false, window, cx),
+        }
+    }
+
+    /// Keeps the tab of a file up to date with the file.
+    pub fn file_changed(&mut self, what: Around, window: &mut Window, cx: &mut Context<Self>) {
+        match what {
+            Around::Read(path) => {
+                let Some(kind) = self.file_kind(&path) else {
+                    return;
+                };
+                // Someone went to the tab while there was nothing to write in.
+                let slot = self.slot_of(kind, cx);
+                if slot.is_some_and(|slot| slot.read(cx).focus.is_focused(window)) {
+                    self.enter(kind, window, cx);
+                }
+            }
+            Around::Closed(path) => {
+                if let Some(kind) = self.file_kind(&path) {
+                    self.take_away(kind, window, cx);
+                }
+            }
+            Around::Moved(from, to) => {
+                let Some(Kind::File(n)) = self.file_kind(&from) else {
+                    return;
+                };
+                if let Some(page) = self.pages.get(&n) {
+                    page.update(cx, |page, _| page.path = to.clone());
+                }
+                self.paths.insert(n, to);
+                self.save_soon(window, cx);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// The name of a tab, what more there is to say about it, and whether it has changes that
+    /// are not saved or something is wrong with it.
+    pub fn title(&self, kind: Kind, cx: &App) -> Title {
+        let Some(path) = self.path(kind) else {
+            return Title {
+                name: kind.label().into(),
+                ..Default::default()
+            };
+        };
+        let files = self.files.as_ref().map(|files| files.read(cx));
+        let file = files.and_then(|files| files.open.iter().find(|f| f.path == path));
+        let wrong = file.and_then(|file| file.hint());
+        Title {
+            name: visible(&short_name(path, self.paths.values().map(PathBuf::as_path))).into(),
+            unsaved: file.is_some_and(|file| file.dirty),
+            wrong: wrong.is_some(),
+            hint: Some(wrong.unwrap_or_else(|| host::shown(path)).into()),
+        }
+    }
+
+    /// Closes other files in the group of this one: all of them, or those to the right. Files
+    /// with changes that are not saved stay.
+    pub fn close_files(
+        &mut self,
+        kind: Kind,
+        right: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.slot_of(kind, cx).map(|slot| panel(&slot));
+        let groups = self.groups(cx);
+        let group = groups.iter().find(|g| g.panels.iter().any(|p| Some(*p) == id));
+        let Some((group, files)) = group.zip(self.files.clone()) else {
+            return;
+        };
+        let kinds = group.panels.iter().filter_map(|id| self.kind_of(*id, cx));
+        let mut kinds: Vec<_> = kinds.collect();
+        let own = kinds.iter().position(|other| *other == kind);
+        kinds.drain(..own.filter(|_| right).map_or(0, |at| at + 1));
+        kinds.retain(|other| {
+            let path = self.path(*other).filter(|_| *other != kind);
+            path.is_some_and(|path| files.read(cx).is_saved(path))
+        });
+        self.pick(kind, window, cx);
+        for kind in kinds {
+            self.close(kind, window, cx);
         }
     }
 
@@ -1147,11 +1336,10 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(files) = self.files.clone() {
-            files.update(cx, |files, cx| {
-                files.open_file(path.into(), line, window, cx)
-            });
-        }
+        let files = self.editor(window, cx);
+        files.update(cx, |files, cx| {
+            files.open_file(path.into(), line, window, cx)
+        });
     }
 
     pub fn open_side(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1296,6 +1484,7 @@ impl Pane {
                     .tooltip("Open a tab")
                     .dropdown_menu(move |menu, _, _| {
                         let view = view.clone();
+                        let menu = splits::find_file(menu, view.clone(), None);
                         splits::kinds(menu, move |kind, window, cx| {
                             let _ = view.update(cx, |this, cx| this.pick(kind, window, cx));
                         })
@@ -1313,6 +1502,15 @@ impl Pane {
             )
             .into_any_element()
     }
+}
+
+/// What the tab of a panel says.
+#[derive(Default)]
+pub struct Title {
+    pub name: SharedString,
+    pub hint: Option<SharedString>,
+    pub unsaved: bool,
+    pub wrong: bool,
 }
 
 /// How the library calls a panel.
@@ -1367,6 +1565,7 @@ mod tests {
         let dir = folder.path().canonicalize().unwrap().join("project");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "one").unwrap();
+        std::fs::write(dir.join("b.txt"), "two").unwrap();
         let store = Store::open(folder.path().join("data")).unwrap();
         let file = store.root.join("panes.json");
         if !saved.is_empty() {
@@ -1426,6 +1625,20 @@ mod tests {
 
         fn keys(&mut self, keys: &str) {
             self.cx.simulate_keystrokes(keys);
+            self.settle();
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            let folder = self._folder.path().canonicalize().unwrap();
+            folder.join("project").join(name)
+        }
+
+        /// Opens a file as a click on its name in the conversation does.
+        fn edit(&mut self, name: &str) {
+            let path = self.path(name);
+            self.view.update_in(self.cx, |view, window, cx| {
+                view.open_file(&path, None, window, cx)
+            });
             self.settle();
         }
 
@@ -1497,14 +1710,14 @@ mod tests {
             pane.pick(Changes, window, cx);
             pane.pick(Progress, window, cx);
             pane.split(Progress, Placement::Right, window, cx);
-            pane.pick(Files, window, cx);
-            pane.split(Files, Placement::Bottom, window, cx);
+            pane.pick(Pull, window, cx);
+            pane.split(Pull, Placement::Bottom, window, cx);
         });
-        let now = [vec![Changes, Overview], vec![Progress], vec![Files]];
+        let now = [vec![Changes, Overview], vec![Progress], vec![Pull]];
         assert_eq!(bench.groups(), now);
         let saved = bench.saved();
-        assert_eq!(saved.tabs, [Overview, Changes, Progress, Files]);
-        assert_eq!(saved.active, Some(Files));
+        assert_eq!(saved.tabs, [Overview, Changes, Progress, Pull]);
+        assert_eq!(saved.active, Some(Pull));
         let Some(Layout::Split { down, sizes, parts }) = &saved.layout else {
             panic!("{saved:?}");
         };
@@ -1523,13 +1736,13 @@ mod tests {
     #[gpui_kit::test]
     fn a_panel_that_is_moved_stays_the_same(cx: &mut TestAppContext) {
         let mut bench = bench("", cx);
-        bench.act(|pane, window, cx| pane.pick(Files, window, cx));
-        let before = bench.act(|pane, _, _| pane.files.clone().unwrap().entity_id());
-        bench.act(|pane, window, cx| pane.split(Files, Placement::Left, window, cx));
-        assert_eq!(bench.groups(), [[Files], [Overview]]);
+        bench.act(|pane, window, cx| pane.pick(Changes, window, cx));
+        let before = bench.act(|pane, _, _| pane.changes.clone().unwrap().entity_id());
+        bench.act(|pane, window, cx| pane.split(Changes, Placement::Left, window, cx));
+        assert_eq!(bench.groups(), [[Changes], [Overview]]);
         bench.act(|pane, window, cx| pane.reset(window, cx));
-        assert_eq!(bench.groups(), [[Files, Overview]]);
-        let after = bench.act(|pane, _, _| pane.files.clone().unwrap().entity_id());
+        assert_eq!(bench.groups(), [[Changes, Overview]]);
+        let after = bench.act(|pane, _, _| pane.changes.clone().unwrap().entity_id());
         assert_eq!(before, after);
     }
 
@@ -1593,9 +1806,9 @@ mod tests {
         // With the button the panel comes from wherever it is, and the tab in front stays.
         bench.act(|pane, window, cx| {
             let node = pane.groups(cx)[0].node;
-            pane.open_beside(Files, node, window, cx);
+            pane.open_beside(Changes, node, window, cx);
         });
-        assert_eq!(bench.groups(), [[Overview], [Files], [Progress]]);
+        assert_eq!(bench.groups(), [[Overview], [Changes], [Progress]]);
     }
 
     #[gpui_kit::test]
@@ -1650,9 +1863,9 @@ mod tests {
         // Unless someone chooses its group.
         bench.act(|pane, window, cx| {
             let node = pane.groups(cx)[2].node;
-            pane.open_in(Files, node, window, cx);
+            pane.open_in(Pull, node, window, cx);
         });
-        assert_eq!(bench.groups()[2], [Files, Terminal]);
+        assert_eq!(bench.groups()[2], [Pull, Terminal]);
         bench.act(|pane, window, cx| pane.reset(window, cx));
         assert_eq!(bench.groups()[1], [Terminal]);
         assert_eq!(bench.groups().len(), 2);
@@ -1672,8 +1885,6 @@ mod tests {
         let files = bench.act(|pane, _, _| pane.files().unwrap());
         assert!(bench.cx.read(|cx| files.read(cx).debug_open));
         bench.act(|pane, window, cx| {
-            pane.pick(Files, window, cx);
-            pane.close(Files, window, cx);
             pane.close(Debugger, window, cx);
         });
         assert!(bench.cx.read(|cx| files.read(cx).debug_open));
@@ -1692,22 +1903,21 @@ mod tests {
         assert_eq!(column(&mut bench), Some(List::Files));
         assert_eq!(bench.groups(), [[Overview]]);
         let files = bench.act(|pane, _, _| pane.files().unwrap());
-        assert!(bench.cx.read(|cx| files.read(cx).outside));
-        // A file from there opens its panel.
-        let file = bench._folder.path().canonicalize().unwrap();
-        let file = file.join("project/a.txt");
+        // A file from there gets a tab, and the keyboard.
+        let file = bench.path("a.txt");
         files.update_in(bench.cx, |files, window, cx| {
             files.open_file(file, None, window, cx)
         });
         bench.settle();
-        assert_eq!(bench.groups(), [[Files, Overview]]);
+        assert_eq!(bench.groups(), [[File(1), Overview]]);
+        bench.keys("x");
+        assert_eq!(bench.act(|pane, _, cx| pane.unsaved(cx)), 1);
         bench.send(crate::FindInFiles);
         assert_eq!(column(&mut bench), Some(List::Search));
         assert!(!bench.writing());
         // The key closes the column that has the keyboard, not the session.
         bench.keys("ctrl-w");
         assert_eq!(column(&mut bench), None);
-        assert!(!bench.cx.read(|cx| files.read(cx).outside));
         assert!(bench.writing());
         // Without a session in front there is only the list of sessions.
         bench.send(ToggleSidebar);
@@ -1742,16 +1952,107 @@ mod tests {
     #[gpui_kit::test]
     fn unsaved_files_are_not_closed(cx: &mut TestAppContext) {
         let mut bench = bench("", cx);
-        let file = bench._folder.path().canonicalize().unwrap();
-        let file = file.join("project/a.txt");
-        bench.view.update_in(bench.cx, |view, window, cx| {
-            view.open_file(&file, None, window, cx)
-        });
-        bench.settle();
+        bench.edit("a.txt");
         bench.keys("x");
         assert_eq!(bench.act(|pane, _, cx| pane.unsaved(cx)), 1);
-        bench.act(|pane, window, cx| pane.close(Files, window, cx));
-        assert_eq!(bench.groups(), [[Files, Overview]]);
+        assert!(bench.act(|pane, _, cx| pane.title(File(1), cx).unsaved));
+        bench.keys("ctrl-w");
+        assert_eq!(bench.groups(), [[File(1), Overview]]);
+        // Neither with those around it.
+        bench.edit("b.txt");
+        bench.act(|pane, window, cx| pane.close_files(File(2), false, window, cx));
+        assert_eq!(bench.groups(), [[File(2), Overview, File(1)]]);
+    }
+
+    #[gpui_kit::test]
+    fn every_file_is_a_tab(cx: &mut TestAppContext) {
+        let mut bench = bench("", cx);
+        bench.edit("a.txt");
+        bench.edit("b.txt");
+        assert_eq!(bench.groups(), [[File(2), Overview, File(1)]]);
+        let name = bench.act(|pane, _, cx| pane.title(File(2), cx).name);
+        assert_eq!(name, "b.txt");
+        // One that is open comes to the front, it does not get another tab.
+        bench.edit("a.txt");
+        assert_eq!(bench.groups(), [[File(1), Overview, File(2)]]);
+        // Two files side by side, and the keys are for the one with the keyboard.
+        bench.keys("ctrl-\\");
+        assert_eq!(bench.groups(), [vec![File(2), Overview], vec![File(1)]]);
+        bench.keys("x ctrl-s");
+        assert_eq!(std::fs::read_to_string(bench.path("a.txt")).unwrap(), "xone");
+        bench.act(|pane, window, cx| pane.pick(File(2), window, cx));
+        bench.keys("y ctrl-s");
+        assert_eq!(std::fs::read_to_string(bench.path("b.txt")).unwrap(), "ytwo");
+        assert_eq!(std::fs::read_to_string(bench.path("a.txt")).unwrap(), "xone");
+        assert_eq!(bench.act(|pane, _, cx| pane.unsaved(cx)), 0);
+        // The next tab gets the keyboard when one is closed.
+        bench.keys("ctrl-w");
+        assert_eq!(bench.groups(), [[Overview], [File(1)]]);
+        let open = bench.act(|pane, _, cx| pane.files().unwrap().read(cx).open.len());
+        assert_eq!(open, 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_file_that_is_open_elsewhere_gets_no_second_tab(cx: &mut TestAppContext) {
+        let mut bench = bench("", cx);
+        bench.edit("a.txt");
+        bench.act(|pane, window, cx| pane.split(File(1), Placement::Right, window, cx));
+        bench.edit("a.txt");
+        assert_eq!(bench.groups(), [[Overview], [File(1)]]);
+    }
+
+    #[gpui_kit::test]
+    fn files_come_back_at_the_next_start(cx: &mut TestAppContext) {
+        let mut bench = bench("", cx);
+        bench.edit("a.txt");
+        bench.edit("b.txt");
+        bench.act(|pane, window, cx| pane.split(File(2), Placement::Right, window, cx));
+        let saved = bench.saved();
+        let (a, b) = (bench.path("a.txt"), bench.path("b.txt"));
+        assert_eq!(saved.files, BTreeMap::from([(1, a.clone()), (2, b)]));
+        bench.act(|pane, window, cx| {
+            (pane.dock, pane.files) = (None, None);
+            pane.slots.clear();
+            pane.paths.clear();
+            pane.pages.clear();
+            pane.restore(window, cx);
+        });
+        assert_eq!(bench.groups(), [vec![File(1), Overview], vec![File(2)]]);
+        let open = |bench: &mut Bench| {
+            bench.act(|pane, _, cx| pane.files().unwrap().read(cx).open.len())
+        };
+        assert_eq!(open(&mut bench), 2);
+        // A file that was renamed keeps its tab.
+        let to = bench.path("c.txt");
+        let files = bench.act(|pane, _, _| pane.files().unwrap());
+        files.update_in(bench.cx, |files, window, cx| {
+            files.move_file(a, to.clone(), window, cx)
+        });
+        bench.settle();
+        assert_eq!(bench.groups(), [vec![File(1), Overview], vec![File(2)]]);
+        let name = bench.act(|pane, _, cx| pane.title(File(1), cx).name);
+        assert_eq!(name, "c.txt");
+        assert_eq!(open(&mut bench), 2);
+        assert_eq!(bench.saved().files[&1], to);
+    }
+
+    #[gpui_kit::test]
+    fn tabs_without_their_file_do_no_harm(cx: &mut TestAppContext) {
+        let saved = r#"{"tabs": ["Files", "Overview", {"File": 1}, {"File": 7}], "active": {"File": 1},
+            "files": {"1": "/nowhere/gone.txt"}}"#;
+        let mut bench = bench(saved, cx);
+        assert_eq!(bench.groups(), [[File(1), Overview]]);
+        let why = bench.act(|pane, _, cx| pane.files().unwrap().read(cx).failed.len());
+        assert_eq!(why, 1);
+        bench.act(|pane, window, cx| pane.close(File(1), window, cx));
+        assert_eq!(bench.groups(), [[Overview]]);
+        // Nor does one that cannot be opened.
+        let gone = bench.path("gone.txt");
+        bench.view.update_in(bench.cx, |view, window, cx| {
+            view.open_file(&gone, None, window, cx)
+        });
+        bench.settle();
+        assert_eq!(bench.groups(), [[Overview]]);
     }
 
     #[gpui_kit::test]
@@ -1781,12 +2082,12 @@ mod tests {
             sizes: vec![200.],
             parts: vec![
                 tabs(&[SideChat], Some(SideChat)),
-                tabs(&[Files, Files], Some(Browser)),
-                tabs(&[Files], None),
+                tabs(&[Pull, Pull], Some(Browser)),
+                tabs(&[Pull], None),
             ],
         };
         let clean = layout.cleaned(&mut vec![SideChat]);
-        assert_eq!(clean, Some(tabs(&[Files], None)));
+        assert_eq!(clean, Some(tabs(&[Pull], None)));
         assert_eq!(tabs(&[], None).cleaned(&mut vec![]), None);
     }
 }

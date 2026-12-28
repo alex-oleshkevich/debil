@@ -58,11 +58,11 @@ impl EditorView {
             // An agent may use the debugger while the person types in another file.
             Wish::Stand(path, line) if self.debug_open && !self.is_typing(window, cx) => {
                 let at = window.focused(cx);
-                let mut files = self.open.iter().map(|file| file.editor.focus_handle(cx));
+                let mut files = (self.open.iter())
+                    .flat_map(|file| [file.editor.focus_handle(cx), file.focus.clone()]);
                 self.quiet = at.is_some_and(|at| at != self.focus && !files.any(|file| file == at));
                 self.open_file(path, Some(line), window, cx);
                 self.quiet = false;
-                self.tell(Around::Stands, cx);
             }
             Wish::Stand(..) => {}
             Wish::Show(path, line) => self.open_file(path, Some(line), window, cx),
@@ -218,8 +218,13 @@ impl EditorView {
         cx.notify();
     }
 
-    pub(crate) fn over_gutter(&self, position: Option<Point<Pixels>>, cx: &mut Context<Self>) {
-        let Some(file) = self.open.get(self.active) else {
+    pub(crate) fn over_gutter(
+        &self,
+        path: &Path,
+        position: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.open.iter().find(|file| file.path == path) else {
             return;
         };
         let row = position.and_then(|at| gutter_row(file.editor.read(cx), at));
