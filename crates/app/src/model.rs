@@ -10,7 +10,7 @@ use debil_core::browser::Hub;
 use debil_core::computer::Computer;
 use debil_core::config::{self, Agent, Backend, Settings};
 use debil_core::customize::{self, Customizations, McpServer};
-use debil_core::doings::Doings;
+use debil_core::doings::Doing;
 use debil_core::event::{Answer, Body, Event, Level, Mode, ModelInfo, Prompt, RequestKind};
 use debil_core::host::{self, Host};
 use debil_core::oauth::{self, Login};
@@ -19,56 +19,25 @@ use debil_core::pull::{self, Pull};
 use debil_core::review::{Reviews, Saved};
 use debil_core::rules::{RuleStore, Subject};
 use debil_core::runtime::Runtime;
-use debil_core::session::{Remember, Session, When, first_line, slug, workspace_name};
+use debil_core::server::{self, Ask, Client, Do, News, NewSession, Parts, Queued, Setup, Start, Told};
+pub use debil_core::server::{Back, Place, Sessions, Taken, Tally, slug_of, unseen, wants_long_plan};
+use debil_core::session::{Remember, Session, When, first_line};
 use debil_core::speech::{self, SpeechModel};
 use debil_core::store::{
-    Arena, Checkpoint, Extra, SessionMeta, Space, Spans, Store, Team, Tuning, WorktreeInfo, broken,
-    delete_session, now, read_json, read_or_keep, write_json,
+    Arena, SessionMeta, Space, Store, Team, Tuning, broken, now, read_json, write_json,
 };
-use debil_core::undo::{Put, Undo};
-use debil_core::{diff, event, git};
+use debil_core::undo::Undo;
+use debil_core::{event, git};
 use gpui_kit::*;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc::UnboundedReceiver, oneshot};
 
-/// Agent events are applied at most this often, so fast streams do not flood the window.
-const AUTOMATION_TICK: Duration = Duration::from_secs(20);
-/// Seconds after which an agent without work is ended.
-const IDLE: u64 = 2 * 60 * 60;
+/// What is new in the browser is shown at most this often.
 const COALESCE: Duration = Duration::from_millis(33);
-
-/// What files say about the words of a message.
-#[derive(Default)]
-struct Known {
-    custom: Customizations,
-    /// The instructions of the skill it starts with, or why they cannot be read.
-    skill: Option<Result<String, String>>,
-}
-
-impl Known {
-    fn read(cwd: &Path, extra: &[PathBuf], trusted: bool, backend: Backend, text: &str) -> Self {
-        let custom = customize::load_all(cwd, extra, trusted);
-        let skill = text.strip_prefix('/').and_then(|rest| {
-            // The other computer cannot be reached.
-            if host::of(cwd).is_some() && custom.skills.is_empty() && custom.rules.is_empty() {
-                let problem = custom.problems.first()?;
-                return Some(Err(format!("{problem}.")));
-            }
-            let (name, arguments) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-            // Claude Code finds the skills in its own folders by itself.
-            let own = |path: &Path| {
-                backend == Backend::Claude && path.components().any(|c| c.as_os_str() == ".claude")
-            };
-            let skill = custom.skill(name).filter(|s| !own(&s.path))?;
-            let text = skill.load(arguments);
-            Some(text.map_err(|e| format!("The skill {name} could not be read: {e:#}.")))
-        });
-        Self { custom, skill }
-    }
-}
 
 /// A message with the words that were searched for.
 #[derive(Clone)]
@@ -129,17 +98,6 @@ pub enum Fetch<T> {
     Failed(String),
 }
 
-const LONG_PLAN: &str = "\n\nThe user wants an extensive plan. Explore widely, compare different ways to do it, and ask \
-    at least one question that matters for the plan before you write it.";
-
-/// Words that ask for a plan, and for more than the usual one.
-pub fn wants_long_plan(text: &str) -> bool {
-    text.split(|c: char| !c.is_alphanumeric()).any(|word| {
-        let known = ["megaplan", "ultraplan", "masterplan"];
-        known.iter().any(|k| word.eq_ignore_ascii_case(k))
-    })
-}
-
 struct SpeechLoad {
     done: u64,
     size: u64,
@@ -168,33 +126,6 @@ pub struct Draft {
     pub arena: Option<Arena>,
 }
 
-/// What later changes in a folder are compared with, and go back to: everything as it is now,
-/// also what is not committed yet. Nothing for a folder without git.
-fn begin(dir: &Path, owner: &str) -> anyhow::Result<Option<String>> {
-    match git::root(dir) {
-        Some(_) => git::snapshot(dir, owner).map(Some),
-        None => Ok(None),
-    }
-}
-
-/// Says that changes cannot be told from what was there before.
-fn no_base(dir: &Path, error: &anyhow::Error) -> String {
-    let dir = host::shown(dir);
-    format!("The files in {dir} could not be noted, so changes cannot be rejected there: {error:#}")
-}
-
-/// A folder as it is when a session starts to work in it, and what went wrong.
-fn extra(dir: PathBuf, owner: &str) -> (Extra, Option<String>) {
-    let base = begin(&dir, owner);
-    let problem = base.as_ref().err().map(|error| no_base(&dir, error));
-    let extra = Extra {
-        base: base.unwrap_or_default(),
-        dir,
-        ..Extra::default()
-    };
-    (extra, problem)
-}
-
 /// The model that does most of the work, with its agent.
 fn tuned(agent: &str, model: Option<&str>, team: &Team) -> String {
     let model = match team {
@@ -203,101 +134,6 @@ fn tuned(agent: &str, model: Option<&str>, team: &Team) -> String {
         Team::Single => model,
     };
     format!("{agent}/{}", model.unwrap_or_default())
-}
-
-/// Where a new session works.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Place {
-    #[default]
-    Local,
-    NewWorktree,
-    Worktree(git::Worktree),
-}
-
-/// What a session changed that nobody has looked at yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Tally {
-    pub files: usize,
-    pub added: usize,
-    pub removed: usize,
-    /// Some could not be read. The Changes tab says why.
-    pub failed: bool,
-}
-
-/// What to count as looked at.
-#[derive(Clone)]
-pub enum Taken {
-    Part(diff::Part),
-    /// Some files as they are in a tree.
-    Files(String, Vec<String>),
-}
-
-/// What goes back to how it was.
-#[derive(Clone)]
-pub enum Back {
-    /// An agent's changes to some files, as they were shown.
-    Files {
-        dir: PathBuf,
-        base: Option<String>,
-        others: Vec<(String, Option<String>)>,
-        shown: String,
-        paths: Vec<String>,
-    },
-    Part(PathBuf, diff::Part),
-    /// Everything in some folders to how it was at a tree.
-    Folders(Vec<(PathBuf, String)>),
-    /// What was put back before.
-    Undo(Vec<(PathBuf, Undo)>),
-}
-
-impl Back {
-    fn folders(&self) -> Vec<PathBuf> {
-        match self {
-            Back::Files { dir, .. } | Back::Part(dir, _) => vec![dir.clone()],
-            Back::Folders(all) => all.iter().map(|(dir, _)| dir.clone()).collect(),
-            Back::Undo(all) => all.iter().map(|(dir, _)| dir.clone()).collect(),
-        }
-    }
-
-    fn run(self) -> Vec<(PathBuf, anyhow::Result<Put>)> {
-        match self {
-            Back::Files {
-                dir,
-                base,
-                others,
-                shown,
-                paths,
-            } => {
-                let put = git::differ(&dir, &shown, &paths).and_then(|new| match new.first() {
-                    Some(path) => {
-                        anyhow::bail!(
-                            "{path} has changed since the list was read. Look at it again"
-                        )
-                    }
-                    None => git::reject(&dir, base.as_deref(), &others, &paths),
-                });
-                vec![(dir, put)]
-            }
-            Back::Part(dir, part) => {
-                let put = git::undo_part(&dir, &part);
-                vec![(dir, put)]
-            }
-            Back::Folders(all) => all
-                .into_iter()
-                .map(|(dir, tree)| {
-                    let put = git::restore(&dir, Some(&tree), None);
-                    (dir, put)
-                })
-                .collect(),
-            Back::Undo(all) => all
-                .into_iter()
-                .map(|(dir, undo)| {
-                    let put = git::undo(&dir, &undo);
-                    (dir, put)
-                })
-                .collect(),
-        }
-    }
 }
 
 pub struct Model {
@@ -317,11 +153,15 @@ pub struct Model {
     pub signing_in: HashMap<String, oneshot::Sender<()>>,
     /// Messages that could not be sent, for the message box of their session.
     pub unsent: HashMap<String, Prompt>,
-    pub store: Store,
+    pub store: Arc<Store>,
     pub rules: Arc<RuleStore>,
     pub settings: Settings,
     pub config_dir: PathBuf,
-    pub sessions: Vec<Session>,
+    /// Copies of what the server has, and the way to change them.
+    pub sessions: Sessions,
+    client: Client,
+    /// What the server knows of the settings.
+    setup: RefCell<Setup>,
     pub spaces: Vec<Space>,
     pub draft: Draft,
     /// Models per agent, from the backend itself.
@@ -348,8 +188,6 @@ pub struct Model {
     pub android: Arc<debil_core::android::Hub>,
     /// What the last reject or "put files back" of a session took away.
     pub undos: HashMap<String, Vec<(PathBuf, Undo)>>,
-    /// Copies of sessions whose agent does not know the conversation yet.
-    copying: HashSet<String>,
     pub computer: Arc<Computer>,
     screen: Arc<Screen>,
     /// Programs that tell what is in their windows, for the choice of one.
@@ -363,8 +201,6 @@ pub struct Model {
     speech_load: Option<SpeechLoad>,
     /// Asks whether the window is where the mouse or the keys would go.
     pub looking: Option<UnboundedReceiver<Question>>,
-    /// Sessions whose changes are being read for a quick review.
-    reviewing: HashSet<String>,
     /// Sessions on screen right now.
     pub visible: HashMap<WindowId, HashSet<String>>,
     /// Files that were opened in an editor, the last one at the end.
@@ -374,7 +210,6 @@ pub struct Model {
     /// Agents whose key is known, and where it came from.
     pub key_source: BTreeMap<String, &'static str>,
     keys: HashMap<String, String>,
-    pumps: HashMap<String, Task<()>>,
     /// Open terminals, by session or folder.
     pub terminals: HashMap<String, WeakEntity<Terminal>>,
     /// The last suggestion for Tab failed, and the person knows.
@@ -386,11 +221,13 @@ pub struct Model {
     tab_until: Option<Instant>,
     tab_wake: Task<()>,
     pub languages: Languages,
-    pub doings: Doings,
+    /// What the server was told that the person did.
+    #[cfg(all(test, feature = "driver"))]
+    pub did: Vec<Doing>,
     /// Errors that were there before a turn, until the agent hears of new ones.
     pub(crate) known_errors: HashMap<String, HashSet<(PathBuf, String)>>,
     pub(crate) checks: HashMap<String, Task<()>>,
-    pub(crate) runtime: Runtime,
+    pub(crate) runtime: Arc<Runtime>,
 }
 
 /// Where a list is kept if it cannot be read, since the app goes on without it.
@@ -410,16 +247,6 @@ fn login_url(server: &str) -> String {
     format!("debil://mcp/{server}")
 }
 
-/// The folders of a session, each with the tree its changes count from and the agent's turns.
-pub fn unseen(meta: &SessionMeta) -> Vec<(Option<String>, Option<Spans>, PathBuf)> {
-    (meta.folders().into_iter())
-        .map(|dir| {
-            let base = meta.unseen_base(&dir);
-            (base.clone(), meta.own(&dir, base.as_ref()), dir)
-        })
-        .collect()
-}
-
 impl Model {
     pub fn new(store: Store, config_dir: PathBuf, cx: &mut Context<Self>) -> Self {
         let file = config_dir.join("settings.json");
@@ -432,13 +259,7 @@ impl Model {
         ];
         let settings = Settings::load(&file);
         let rules = Arc::new(RuleStore::load(config_dir.join("rules.json")));
-        let sessions = store.sessions();
-        let lost = store.unreadable(&sessions);
-        let sessions = sessions
-            .into_iter()
-            .map(|meta| Session::restore(meta, &store))
-            .collect();
-        let spaces = store.spaces();
+        let store = Arc::new(store);
         let first = tuned(&settings.default_agent, None, &Team::Single);
         let draft = Draft {
             tuning: settings.tunings.get(&first).cloned().unwrap_or_default(),
@@ -464,27 +285,39 @@ impl Model {
         let screen = Arc::new(screen);
         let computer = Computer::new(screen.clone());
         computer.switch(settings.computer_use);
-        runtime.computer = settings.computer_use.then(|| computer.clone());
-        let automations = read_or_keep(&store.root.join("automations.json")).unwrap_or_default();
+        runtime.computer = Some(computer.clone());
+        let renewed = runtime.renewed.take();
+        let runtime = Arc::new(runtime);
+        let parts = Parts {
+            store: store.clone(),
+            rules: rules.clone(),
+            runtime: runtime.clone(),
+        };
+        let (client, mut told) = Client::here(parts, std::env::var_os("DEBIL_LINES").is_some());
+        let start = match told.blocking_recv() {
+            Some(Told::Start(start)) => start,
+            _ => Start::default(),
+        };
         let mut model = Self {
             store,
             rules,
             settings,
             config_dir,
-            sessions,
-            spaces,
+            sessions: start.sessions.into_iter().collect(),
+            client,
+            setup: RefCell::default(),
+            spaces: start.spaces,
             draft,
             models: HashMap::new(),
             registry: Fetch::Idle,
             tallies: HashMap::new(),
-            automations,
+            automations: start.automations,
             codemaps: HashMap::new(),
             wikis: HashMap::new(),
             mapping: HashMap::new(),
             unmapped: HashMap::new(),
             hub,
             undos: HashMap::new(),
-            copying: HashSet::new(),
             computer,
             android: android.clone(),
             debugger,
@@ -496,7 +329,6 @@ impl Model {
             screen,
             programs: Vec::new(),
             visible: HashMap::new(),
-            reviewing: HashSet::new(),
             unsaved: HashMap::new(),
             touched: HashMap::new(),
             branches: HashMap::new(),
@@ -504,7 +336,8 @@ impl Model {
             topics: HashMap::new(),
             writing: HashMap::new(),
             languages: Languages::default(),
-            doings: Doings::default(),
+            #[cfg(all(test, feature = "driver"))]
+            did: vec![],
             known_errors: HashMap::new(),
             checks: HashMap::new(),
             key_source: BTreeMap::new(),
@@ -517,35 +350,22 @@ impl Model {
             signing_in: HashMap::new(),
             unsent: HashMap::new(),
             keys: HashMap::new(),
-            pumps: HashMap::new(),
             terminals: HashMap::new(),
             tab_broken: None,
             broken: broken.into_iter().flatten().collect(),
-            lost,
+            lost: start.lost,
             tab_until: None,
             tab_wake: Task::ready(()),
             runtime,
         };
+        model.listen(told, cx);
+        model.tell_setup();
         model.load_keys(cx);
-        model.load_logins(cx);
+        model.load_logins(renewed, cx);
         model.load_forges(cx);
         model.watch_browser(cx);
         crate::tui_view::watch(&model.tui, cx);
         crate::android_view::watch(android, cx);
-        model.count_recent(cx);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AUTOMATION_TICK).await;
-                let tick = this.update(cx, |this: &mut Self, cx| {
-                    this.run_due(cx);
-                    this.rest(cx);
-                });
-                if tick.is_err() {
-                    return;
-                }
-            }
-        })
-        .detach();
         model
     }
 
@@ -567,6 +387,7 @@ impl Model {
                 cx,
             );
         }
+        self.tell_setup();
         cx.notify();
     }
 
@@ -601,12 +422,7 @@ impl Model {
         if on {
             self.look_for_programs(cx);
         }
-        self.runtime.computer = on.then(|| self.computer.clone());
-        // An agent learns its tools when it starts, which it does again with the next message.
-        let idle = self.sessions.iter().filter(|s| !s.is_needed());
-        for id in idle.map(|s| s.meta.id.clone()).collect::<Vec<_>>() {
-            self.with(&id, cx, |s, _| s.close());
-        }
+        self.client.tell(Ask::CloseIdle);
     }
 
     /// How much of the speech model is here while it is being downloaded, in percent.
@@ -704,7 +520,7 @@ impl Model {
         let (id, enabled) = (agent.id.clone(), agent.enabled);
         self.forget_models(&id);
         if self.agent(&id).is_some_and(|old| *old != agent) {
-            self.renew(&id, &agent.name, cx);
+            self.client.tell(Ask::Renew(id.clone()));
         }
         match self.settings.agents.iter_mut().find(|a| a.id == id) {
             Some(old) => *old = agent,
@@ -715,20 +531,6 @@ impl Model {
         }
         self.refresh_key(&id, cx);
         self.save_settings(cx);
-    }
-
-    /// Running agents of this kind start again with their next turn, so that they notice what
-    /// has changed.
-    fn renew(&mut self, id: &str, name: &str, cx: &mut Context<Self>) {
-        let own = self.sessions.iter_mut().filter(|s| s.meta.agent == id);
-        let mut busy = false;
-        for session in own {
-            busy |= session.renew();
-        }
-        if busy {
-            let text = format!("{name} is working. What you changed counts from its next turn.");
-            self.message(Level::Info, text, cx);
-        }
     }
 
     /// An agent that is gone or switched off is not what new sessions start with.
@@ -796,6 +598,7 @@ impl Model {
                 }
                 let Some(key) = key else { return };
                 this.keys.insert(id.clone(), key);
+                this.tell_setup();
                 this.key_source.insert(id.clone(), "keyring");
                 // The list was perhaps asked for before the key was there.
                 let here = this.draft.dir.clone();
@@ -808,7 +611,11 @@ impl Model {
         .detach();
     }
 
-    fn load_logins(&mut self, cx: &mut Context<Self>) {
+    fn load_logins(
+        &mut self,
+        renewed: Option<UnboundedReceiver<oauth::Change>>,
+        cx: &mut Context<Self>,
+    ) {
         for server in self.settings.signed_in.clone() {
             let read = cx.read_credentials(&login_url(&server));
             cx.spawn(async move |this, cx| {
@@ -834,7 +641,7 @@ impl Model {
             })
             .detach();
         }
-        let Some(mut renewed) = self.runtime.renewed.take() else {
+        let Some(mut renewed) = renewed else {
             return;
         };
         cx.spawn(async move |this, cx| {
@@ -956,6 +763,7 @@ impl Model {
         self.forget_models(&id);
         if key.is_empty() {
             self.keys.remove(&id);
+            self.tell_setup();
             // Without a keyring there was nothing to delete.
             let kept = self.key_source.remove(&id) == Some("keyring")
                 || self.agent(&id).is_some_and(|a| a.stored_key == Some(true));
@@ -975,6 +783,7 @@ impl Model {
             return;
         }
         self.keys.insert(id.clone(), key.clone());
+        self.tell_setup();
         self.key_source.insert(id.clone(), "this run only");
         self.refresh_key(&id, cx);
         let write = cx.write_credentials(&url, "api-key", key.as_bytes());
@@ -1118,15 +927,9 @@ impl Model {
         let acp = |a: &&Agent| a.backend == Backend::Acp;
         let ids = self.settings.agents.iter().filter(acp).map(|a| &a.id);
         let ids: HashSet<String> = ids.cloned().collect();
-        let mut busy = 0;
-        for session in &mut self.sessions {
-            if ids.contains(&session.meta.agent) {
-                match session.is_running() {
-                    true => busy += 1,
-                    false => session.close(),
-                }
-            }
-        }
+        let mine = self.sessions.iter().filter(|s| ids.contains(&s.meta.agent));
+        let busy = mine.filter(|s| s.is_running()).count();
+        self.client.tell(Ask::Restart(ids.iter().cloned().collect()));
         self.models.retain(|(agent, _), _| !ids.contains(agent));
         self.load_registry(cx);
         let text = match busy {
@@ -1225,95 +1028,290 @@ impl Model {
         self.spaces.iter().find(|s| s.id == id)
     }
 
-    /// The space for a folder, created on first use.
-    pub fn space_for(&mut self, dir: &Path) -> String {
-        if let Some(space) = self.spaces.iter().find(|s| s.dir == dir) {
-            return space.id.clone();
+    // ---- Sessions ----
+
+    /// Asks the server for something.
+    pub fn tell(&self, ask: Ask) {
+        self.client.tell(ask);
+    }
+
+    /// Asks for something about one session. What comes of it is told later.
+    pub fn to(&self, id: &str, what: Do) {
+        self.client.tell(Ask::To(id.into(), what));
+    }
+
+    /// Asks for a session that is made from this one. It is known here once its id is.
+    pub fn new_from(
+        &self,
+        id: &str,
+        what: Do,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<String, String>> {
+        self.ask(Ask::To(id.into(), what), cx)
+    }
+
+    fn ask(&self, ask: Ask, cx: &mut Context<Self>) -> Task<Result<String, String>> {
+        let answer = self.client.ask(ask);
+        let gone = |_| Err("It was stopped.".to_owned());
+        cx.background_spawn(async move { answer.await.unwrap_or_else(gone) })
+    }
+
+    /// The server hears of settings that count there.
+    fn tell_setup(&self) {
+        let setup = Setup {
+            agents: self.settings.agents.clone(),
+            keys: self.keys.clone(),
+            spend_limit: self.settings.spend_limit,
+            tell_edits: self.settings.tell_edits,
+        };
+        if *self.setup.borrow() != setup {
+            self.client.tell(Ask::Setup(setup.clone()));
+            self.setup.replace(setup);
         }
-        let id = uuid();
-        self.spaces.push(Space {
-            id: id.clone(),
-            name: workspace_name(dir),
-            dir: dir.into(),
-            agent: None,
-            collapsed: false,
+    }
+
+    pub fn did(&mut self, doing: Option<Doing>) {
+        #[cfg(all(test, feature = "driver"))]
+        self.did.extend(doing.clone());
+        if let Some(doing) = doing {
+            self.client.tell(Ask::Did(doing));
+        }
+    }
+
+    /// The sessions that a window shows now, or that it is closed.
+    pub fn shows(&mut self, window: WindowId, ids: Option<HashSet<String>>) {
+        for id in ids.iter().flatten() {
+            self.mark_read(id);
+        }
+        let old = match ids.clone() {
+            Some(ids) => self.visible.insert(window, ids),
+            None => self.visible.remove(&window),
+        };
+        if old != ids {
+            let all = self.visible.values().flatten().cloned().collect();
+            self.client.tell(Ask::Looking(all));
+        }
+    }
+
+    fn listen(&self, mut told: UnboundedReceiver<Told>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Some(first) = told.recv().await {
+                let heard = this.update(cx, |this, cx| {
+                    this.hear(first, cx);
+                    while let Ok(next) = told.try_recv() {
+                        this.hear(next, cx);
+                    }
+                });
+                if heard.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn hear(&mut self, told: Told, cx: &mut Context<Self>) {
+        match told {
+            Told::Start(_) => {}
+            Told::Session { update, quiet } => {
+                let id = update.session.clone();
+                self.sessions.follow(*update);
+                cx.emit(ModelEvent::Transcript(id));
+                if quiet {
+                    return;
+                }
+            }
+            Told::Gone(id) => {
+                self.sessions.forget(&id);
+                self.reviews.remove(&id);
+            }
+            Told::Spaces(spaces) => self.spaces = spaces,
+            Told::Automations(automations) => self.automations = automations,
+            Told::Tally {
+                session,
+                tally,
+                files,
+                branch,
+            } => {
+                self.tallies.insert(session.clone(), tally);
+                self.touched.insert(session.clone(), files);
+                match branch {
+                    Some(branch) => self.branches.insert(session.clone(), branch),
+                    None => self.branches.remove(&session),
+                };
+                cx.emit(ModelEvent::Files(session));
+            }
+            Told::Answer(number, answer) => return self.client.settle(number, answer),
+            Told::News(news) => self.hear_news(news, cx),
+        }
+        cx.notify();
+    }
+
+    fn hear_news(&mut self, news: News, cx: &mut Context<Self>) {
+        cx.emit(match news {
+            News::Message(level, text) => return self.message(level, text, cx),
+            News::Began(id) => return self.note_errors(&id),
+            News::Ended(id) => return self.check_later(&id, cx),
+            News::Attention(id) => ModelEvent::Attention(id),
+            News::Halted(id) => ModelEvent::Halted(id),
+            News::Refused(id, prompt) => ModelEvent::Refused(id, prompt),
+            News::Unsent(id, prompt) => {
+                self.unsent.insert(id, prompt);
+                return;
+            }
+            News::Folders(id) => ModelEvent::Folders(id),
+            News::Visit(dir) => ModelEvent::Visit(dir),
+            News::PutBack(id, level, text, undo, undoing) => {
+                // What was undone needs no second way back, the message has one.
+                if undoing && level != Level::Error {
+                    self.undos.remove(&id);
+                } else if !undoing && !undo.is_empty() {
+                    self.undos.insert(id.clone(), undo.clone());
+                }
+                ModelEvent::PutBack(id, level, text, undo)
+            }
+            News::Models(agent, dir, models) => {
+                let key = (agent, host::of(&dir));
+                self.models.insert(key, Fetch::Done(models));
+                return;
+            }
         });
-        self.save_spaces();
-        id
     }
 
-    pub fn save_spaces(&self) {
-        if let Err(error) = self.store.save_spaces(&self.spaces) {
-            log::error!("spaces: {error:#}");
+    pub fn session(&self, id: &str) -> Option<&Session> {
+        self.sessions.find(id)
+    }
+
+    pub fn mark_read(&self, id: &str) {
+        if self.session(id).is_some_and(|s| s.meta.unread) {
+            self.to(id, Do::Unread(false));
         }
     }
 
-    pub fn toggle_space(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(space) = self.spaces.iter_mut().find(|s| s.id == id) {
-            space.collapsed = !space.collapsed;
+    /// Returns whether there is an agent to send it to. If not, the person was told.
+    pub fn submit(&mut self, id: &str, prompt: Prompt, when: When, cx: &mut Context<Self>) -> bool {
+        let Some(meta) = self.session(id).map(|s| &s.meta) else {
+            return false;
+        };
+        if self.agent(&meta.agent).is_none() {
+            let name = self.agent_name(&meta.agent);
+            let text = format!("The agent “{name}” is no longer set up. Add it in Settings.");
+            self.message(Level::Error, text, cx);
+            return false;
         }
-        self.save_spaces();
-        cx.notify();
+        let terminal = self.terminal_for(id, &meta.cwd, &prompt, cx);
+        self.to(
+            id,
+            Do::Submit {
+                prompt,
+                when,
+                terminal,
+            },
+        );
+        true
     }
 
-    pub fn rename_space(&mut self, id: &str, name: String, cx: &mut Context<Self>) {
-        if let Some(space) = self
-            .spaces
-            .iter_mut()
-            .find(|s| s.id == id && !name.trim().is_empty())
-        {
-            space.name = name.trim().into();
-        }
-        self.save_spaces();
-        cx.notify();
+    /// What the terminal shows, for a message that is about it.
+    fn terminal_for(&self, id: &str, dir: &Path, prompt: &Prompt, cx: &App) -> Option<String> {
+        // Programs in the tab for them draw in the colors of the window.
+        self.tui
+            .set_light(!gpui_kit::component::ActiveTheme::theme(cx).is_dark());
+        let about = prompt.text.contains("@terminal");
+        about.then(|| self.terminal_text(id, dir, cx)).flatten()
     }
 
-    /// Only the grouping goes away; sessions and files stay.
+    pub fn create_from(
+        &mut self,
+        draft: Draft,
+        prompt: Prompt,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<String, String>> {
+        let Some(dir) = draft.dir else {
+            return Task::ready(Err("Choose a folder first.".into()));
+        };
+        let terminal = self.terminal_for("", &dir, &prompt, cx);
+        let new = NewSession {
+            dir,
+            extra: draft.extra,
+            agent: draft.agent,
+            mode: draft.mode,
+            model: draft.model,
+            team: draft.team,
+            tuning: draft.tuning,
+            place: draft.place,
+            parent: draft.parent,
+            arena: draft.arena,
+            terminal,
+        };
+        self.ask(Ask::Create(Box::new(new), prompt), cx)
+    }
+
+    /// Hands out a queued message for the message box, or ends that without a change.
+    pub fn edit_queued(&self, id: &str, index: Option<usize>) -> Option<Prompt> {
+        let queued = self.queued(id, index);
+        self.to(id, Do::Edit(queued));
+        self.session(id)?.meta.queue.get(index?).cloned()
+    }
+
+    pub fn queued(&self, id: &str, index: Option<usize>) -> Option<Queued> {
+        let at = index?;
+        let text = self.session(id)?.meta.queue.get(at)?.text.clone();
+        Some(Queued { at, text })
+    }
+
+    pub fn send_now(&self, id: &str, index: usize) {
+        if let Some(queued) = self.queued(id, Some(index)) {
+            self.to(id, Do::SendNow(queued));
+        }
+    }
+
+    pub fn answer(&self, id: &str, request: &str, answer: Answer, remember: Remember) {
+        let request = request.to_owned();
+        self.to(
+            id,
+            Do::Answer {
+                request,
+                answer,
+                remember,
+            },
+        );
+    }
+
+    /// Why nobody should change files in the folders of a session now.
+    pub fn busy(&self, id: &str, folders: &[PathBuf]) -> Option<String> {
+        self.sessions.busy(id, folders)
+    }
+
+    /// The plans agents wrote, newest first, by the names of their files.
+    pub fn plans(&self) -> Vec<(String, PathBuf)> {
+        server::plans(&self.store.plans_dir())
+    }
+
+    /// Stops what every agent is at. Their sessions can go on later.
+    pub fn stop_all(&mut self, cx: &mut Context<Self>) {
+        let working = self.sessions.iter().filter(|s| s.is_working());
+        let working = working.map(|s| self.to(&s.meta.id, Do::StopAll)).count();
+        let text = match working {
+            0 => "No agent is working.".into(),
+            1 => "One agent was stopped.".into(),
+            n => format!("{n} agents were stopped."),
+        };
+        self.message(Level::Info, text, cx);
+    }
+
+    /// Saves everything and ends all agents. Blocks for a few seconds at most.
+    pub fn shutdown(&mut self) {
+        self.client.quit();
+        self.tests.kill_all();
+        self.runtime.shutdown();
+    }
+
     pub fn remove_space(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.spaces.retain(|s| s.id != id);
-        self.save_spaces();
+        self.tell(Ask::DropSpace(id.into()));
         if self.settings.sidebar.space.as_deref() == Some(id) {
             self.settings.sidebar.space = None;
             self.save_settings(cx);
         }
-        for session in self
-            .sessions
-            .iter_mut()
-            .filter(|s| s.meta.space.as_deref() == Some(id))
-        {
-            session.meta.space = None;
-            session.save_meta(&self.store);
-        }
-        cx.notify();
-    }
-
-    // ---- Sessions ----
-
-    /// On screen in one of the windows.
-    fn is_visible(&self, id: &str) -> bool {
-        self.visible.values().any(|ids| ids.contains(id))
-    }
-
-    pub fn session(&self, id: &str) -> Option<&Session> {
-        self.sessions.iter().find(|s| s.meta.id == id)
-    }
-
-    fn index(&self, id: &str) -> Option<usize> {
-        self.sessions.iter().position(|s| s.meta.id == id)
-    }
-
-    /// Runs `change` on a session together with the store it is saved to.
-    pub fn with<R>(
-        &mut self,
-        id: &str,
-        cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Session, &Store) -> R,
-    ) -> Option<R> {
-        let index = self.index(id)?;
-        let result = change(&mut self.sessions[index], &self.store);
-        cx.emit(ModelEvent::Transcript(id.into()));
-        cx.notify();
-        Some(result)
     }
 
     /// Prepares a new session with the agent and the folder of another one.
@@ -1392,119 +1390,6 @@ impl Model {
         })
     }
 
-    pub fn create_from(
-        &mut self,
-        draft: Draft,
-        prompt: Prompt,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<String, String>> {
-        let Some(dir) = draft.dir.clone() else {
-            return Task::ready(Err("Choose a folder first.".into()));
-        };
-        if self.agent(&draft.agent).is_none() {
-            return Task::ready(Err("Choose an agent first.".into()));
-        }
-        let worktrees = self.store.worktrees_dir();
-        let trusted = self.store.is_trusted(&dir);
-        let name = slug(prompt.text.trim_start_matches("/goal "));
-        let folders = draft.extra.clone();
-        // Its snapshots are kept under its name from the beginning.
-        let id = uuid();
-        let extra = cx.background_spawn({
-            let id = id.clone();
-            async move { folders.into_iter().map(|dir| extra(dir, &id)).collect() }
-        });
-        let owner = id.clone();
-        let prepare = cx.background_spawn(async move {
-            let dir =
-                host::canonicalize(&dir).map_err(|e| format!("{}: {e:#}", host::shown(&dir)))?;
-            match host::folder(&dir) {
-                Ok(true) => {}
-                Ok(false) => return Err(format!("{} is not a folder", host::shown(&dir))),
-                Err(error) => return Err(format!("{}: {error:#}", host::shown(&dir))),
-            }
-            let (tree, dirty) = match draft.place {
-                Place::Local => {
-                    let base = begin(&dir, &owner);
-                    return Ok((dir.clone(), dir, None, base));
-                }
-                Place::Worktree(tree) => (tree, 0),
-                Place::NewWorktree => {
-                    let dirty = git::dirty_files(&dir).unwrap_or(0);
-                    let tree = git::create_worktree(&dir, &worktrees, &name)
-                        .map_err(|e| format!("{e:#}"))?;
-                    if let Err(error) = customize::after_worktree(&dir, &tree.path, trusted) {
-                        let _ = git::drop_worktree(&dir, &tree);
-                        return Err(error);
-                    }
-                    (tree, dirty)
-                }
-            };
-            let base = begin(&tree.path, &owner);
-            // Keep working in the same subfolder the person picked.
-            let inner = git::root(&dir).and_then(|root| {
-                dir.strip_prefix(host::canonicalize(&root).ok()?)
-                    .ok()
-                    .map(PathBuf::from)
-            });
-            let cwd = tree.path.join(inner.unwrap_or_default());
-            let info = WorktreeInfo {
-                path: tree.path,
-                branch: tree.branch,
-                origin: dir.clone(),
-            };
-            Ok((dir, cwd, Some((info, dirty)), base))
-        });
-        cx.spawn(async move |this, cx| {
-            let (dir, cwd, worktree, base) = prepare.await?;
-            let extra: Vec<(Extra, Option<String>)> = extra.await;
-            this.update(cx, |this, cx| {
-                // An agent with modes of its own knows nothing of ours, and nobody could change
-                // it later.
-                let backend = this.agent(&draft.agent).map(|a| a.backend);
-                let known = backend.map(provider::supported_modes).unwrap_or_default();
-                let mode = match known.contains(&draft.mode) {
-                    true => draft.mode,
-                    false => Mode::Code,
-                };
-                let (worktree, dirty) = worktree.map(|(w, d)| (Some(w), d)).unwrap_or_default();
-                let problem = base.as_ref().err().map(|error| no_base(&cwd, error));
-                let (extra, problems): (Vec<Extra>, Vec<_>) = extra.into_iter().unzip();
-                let meta = SessionMeta {
-                    id,
-                    space: Some(this.space_for(&dir)),
-                    agent: draft.agent,
-                    cwd,
-                    extra,
-                    worktree,
-                    base: base.unwrap_or_default(),
-                    model: draft.model,
-                    limit: this.settings.spend_limit,
-                    mode,
-                    team: draft.team,
-                    tuning: draft.tuning,
-                    parent: draft.parent,
-                    arena: draft.arena,
-                    ..SessionMeta::default()
-                };
-                let id = meta.id.clone();
-                let mut session = Session::new(meta);
-                if dirty > 0 {
-                    let files = if dirty == 1 { "1 uncommitted change".into() } else { format!("{dirty} uncommitted changes") };
-                    let text = format!("The worktree starts from the last commit, without {files} in the original folder.");
-                    session.apply(Event::notice(Level::Warning, text), &this.store, &this.rules);
-                }
-                for text in problems.into_iter().chain([problem]).flatten() {
-                    session.apply(Event::notice(Level::Warning, text), &this.store, &this.rules);
-                }
-                this.sessions.insert(0, session);
-                this.submit(&id, prompt, When::Next, cx);
-                id
-            })
-            .map_err(|e| e.to_string())
-        })
-    }
-
     /// Lets a session work in one more folder, or the next session if there is no `id`.
     pub fn add_folder(&mut self, id: Option<&str>, dir: &Path, cx: &mut Context<Self>) {
         let has = match id.and_then(|id| self.session(id)) {
@@ -1552,43 +1437,11 @@ impl Model {
                     Ok(dir) => dir,
                 };
                 match id {
-                    Some(id) => return this.join_folder(id, dir, cx),
+                    Some(id) => return this.to(&id, Do::AddFolder(dir)),
                     None if this.draft.extra.contains(&dir) => {}
                     None => this.draft.extra.push(dir),
                 }
-                this.folders_changed(None, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// Notes how a folder is, and then lets a session work in it.
-    fn join_folder(&mut self, id: String, dir: PathBuf, cx: &mut Context<Self>) {
-        let owner = id.clone();
-        let work = cx.background_spawn(async move { extra(dir, &owner) });
-        cx.spawn(async move |this, cx| {
-            let (extra, problem) = work.await;
-            let _ = this.update(cx, |this, cx| {
-                let Some(session) = this.session(&id) else {
-                    return;
-                };
-                if session.is_working() {
-                    let text = "The agent began to work, so the folder was not added. Wait until it is done, then add it again.";
-                    return this.message(Level::Warning, text, cx);
-                }
-                if session.meta.folders().contains(&extra.dir) {
-                    return;
-                }
-                this.with(&id, cx, |s, store| {
-                    s.meta.extra.push(extra);
-                    // The agent learns its folders when it starts.
-                    s.close();
-                    s.save_meta(store);
-                });
-                if let Some(text) = problem {
-                    this.message(Level::Warning, text, cx);
-                }
-                this.folders_changed(Some(&id), cx);
+                cx.notify();
             });
         })
         .detach();
@@ -1597,478 +1450,8 @@ impl Model {
     pub fn drop_folder(&mut self, id: Option<&str>, dir: &Path, cx: &mut Context<Self>) {
         match id {
             None => self.draft.extra.retain(|d| d != dir),
-            Some(id) if self.session(id).is_some_and(|s| s.is_working()) => {
-                let text = "Wait until the agent is done, then take the folder away.";
-                return self.message(Level::Warning, text, cx);
-            }
-            Some(id) => drop(self.with(id, cx, |s, store| {
-                s.meta.extra.retain(|e| e.dir != dir);
-                s.close();
-                s.save_meta(store);
-            })),
+            Some(id) => return self.to(id, Do::DropFolder(dir.into())),
         }
-        self.folders_changed(id, cx);
-    }
-
-    fn folders_changed(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
-        if let Some(id) = id {
-            self.count(id, cx);
-            cx.emit(ModelEvent::Folders(id.into()));
-        }
-        cx.notify();
-    }
-
-    /// Returns whether the message was taken. If not, the person was told why.
-    pub fn submit(&mut self, id: &str, prompt: Prompt, when: When, cx: &mut Context<Self>) -> bool {
-        let Some(index) = self.index(id) else {
-            return false;
-        };
-        if self.copying.contains(id) {
-            let text = "The conversation is still being copied. Send the message again in a moment.";
-            self.message(Level::Info, text, cx);
-            return false;
-        }
-        let agent_id = self.sessions[index].meta.agent.clone();
-        let Some(agent) = self.runnable(&agent_id) else {
-            self.message(
-                Level::Error,
-                format!(
-                    "The agent “{}” is no longer set up. Add it in Settings.",
-                    self.agent_name(&agent_id)
-                ),
-                cx,
-            );
-            return false;
-        };
-        let meta = &self.sessions[index].meta;
-        let (dir, trusted) = (meta.cwd.clone(), self.store.is_trusted(&meta.cwd));
-        let extra: Vec<_> = meta.extra.iter().map(|e| e.dir.clone()).collect();
-        let text = prompt.text.clone();
-        let read = move || Known::read(&dir, &extra, trusted, agent.backend, &text);
-        let wanted = prompt.context.is_empty() && prompt.text.contains(['@', '/']);
-        if !wanted {
-            return self.submit_known(id, prompt, when, Known::default(), agent, cx);
-        }
-        if host::of(&self.sessions[index].meta.cwd).is_none() {
-            return self.submit_known(id, prompt, when, read(), agent, cx);
-        }
-        // Another computer may take its time.
-        let (id, known) = (id.to_owned(), cx.background_spawn(async move { read() }));
-        cx.spawn(async move |this, cx| {
-            let known = known.await;
-            let _ = this.update(cx, |this, cx| {
-                this.submit_known(&id, prompt, when, known, agent, cx)
-            });
-        })
-        .detach();
-        true
-    }
-
-    fn submit_known(
-        &mut self,
-        id: &str,
-        prompt: Prompt,
-        when: When,
-        known: Known,
-        agent: Agent,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(index) = self.index(id) else {
-            return false;
-        };
-        // The bare command would mean nothing to the agent.
-        if let Some(Err(error)) = known.skill {
-            let text = format!("{error} The message was not sent, it is in the field again.");
-            self.message(Level::Error, text, cx);
-            self.unsent.insert(id.into(), prompt);
-            cx.notify();
-            return true;
-        }
-        let dir = self.sessions[index].meta.cwd.clone();
-        let typed = prompt.context.is_empty();
-        let terminal = self.terminal_text(id, &dir, cx);
-        let mut prompt = self.expand(id, &dir, known, terminal, prompt);
-        if let When::Place(n) = when
-            && let Some(old) = self.sessions[index].meta.queue.get(n)
-            && typed
-            && old.goal.is_none()
-            && !refers(&old.text)
-        {
-            // It came with more than its text, such as the output of a failed check.
-            prompt.context.insert_str(0, &old.context);
-        }
-        self.add_news(id, &mut prompt);
-        if let Some(goal) = prompt.text.strip_prefix("/goal ") {
-            let goal = Session::goal(goal.trim());
-            prompt = Prompt {
-                images: prompt.images,
-                context: prompt.context + &goal.context,
-                ..goal
-            };
-        }
-        self.hub.new_turn(id);
-        self.tui.set_light(!gpui_kit::component::ActiveTheme::theme(&**cx).is_dark());
-        let events = self.sessions[index].submit(
-            prompt,
-            when,
-            &agent,
-            &self.store,
-            &self.rules,
-            &self.runtime,
-        );
-        if let Some(events) = events {
-            self.pump(id, events, cx);
-        }
-        cx.emit(ModelEvent::Transcript(id.into()));
-        cx.notify();
-        true
-    }
-
-    /// Sends what was taken out of the queue, and puts it back if that is not possible.
-    fn submit_queued(&mut self, id: &str, prompt: Prompt, cx: &mut Context<Self>) {
-        if !self.submit(id, prompt.clone(), When::Next, cx) {
-            self.with(id, cx, |s, store| s.put_back(prompt, store));
-        }
-    }
-
-    fn pump(&mut self, id: &str, mut events: UnboundedReceiver<Event>, cx: &mut Context<Self>) {
-        let key = id.to_owned();
-        let task = cx.spawn(async move |this, cx| {
-            while let Some(first) = events.recv().await {
-                let mut batch = vec![first];
-                while let Ok(event) = events.try_recv() {
-                    batch.push(event);
-                }
-                if this
-                    .update(cx, |this, cx| this.apply(&key, batch, cx))
-                    .is_err()
-                {
-                    return;
-                }
-                cx.background_executor().timer(COALESCE).await;
-            }
-        });
-        // Replacing the task drops what an earlier process of this session still had to say.
-        self.pumps.insert(id.into(), task);
-    }
-
-    fn apply(&mut self, id: &str, events: Vec<Event>, cx: &mut Context<Self>) {
-        let Some(index) = self.index(id) else { return };
-        let visible = self.is_visible(id);
-        let session = &mut self.sessions[index];
-        let mut notable = false;
-        let mut quiet = true;
-        // Whoever stops an agent need not be told that it stopped.
-        let by_hand = session.is_stopping();
-        for event in events {
-            quiet &= matches!(
-                event,
-                Event::Delta { .. } | Event::Item(_) | Event::Usage(_) | Event::Status { .. }
-            );
-            if let Event::Models { models, .. } = &event
-                && !models.is_empty()
-            {
-                let key = (session.meta.agent.clone(), host::of(&session.meta.cwd));
-                self.models.insert(key, Fetch::Done(models.clone()));
-            }
-            notable |= session.apply(event, &self.store, &self.rules);
-        }
-        let next = session.next_prompt(&self.store);
-        let ended = notable && !session.is_running();
-        if ended && next.is_none() && session.meta.archived && !session.is_working() {
-            session.close();
-        }
-        if ended && by_hand && next.is_none() {
-            cx.emit(ModelEvent::Halted(id.into()));
-        } else if notable && next.is_none() {
-            if !visible {
-                session.meta.unread = true;
-                session.save_meta(&self.store);
-            }
-            cx.emit(ModelEvent::Attention(id.into()));
-        }
-        cx.emit(ModelEvent::Transcript(id.into()));
-        if !quiet {
-            cx.notify();
-        }
-        if ended {
-            if let Some(prompt) = self.sessions[index].refused() {
-                cx.emit(ModelEvent::Refused(id.into(), prompt));
-            }
-            self.note_turn(id, cx);
-            self.count(id, cx);
-        }
-        match next {
-            Some(prompt) => self.submit_queued(id, prompt, cx),
-            None if ended => self.check_later(id, cx),
-            None => {}
-        }
-    }
-
-    pub fn answer(
-        &mut self,
-        id: &str,
-        request: &str,
-        answer: Answer,
-        remember: Remember,
-        cx: &mut Context<Self>,
-    ) {
-        let rules = self.rules.clone();
-        // Rules answer too, but only a person moves the mouse for it.
-        self.computer.resume(id);
-        let late = self.with(id, cx, |session, store| {
-            session.answer(request, answer, remember, store, &rules)
-        });
-        if let Some(Some(prompt)) = late {
-            self.submit(id, prompt, When::Next, cx);
-        }
-    }
-
-    pub fn send_now(&mut self, id: &str, index: usize, cx: &mut Context<Self>) {
-        if let Some(Some(prompt)) = self.with(id, cx, |s, store| s.send_now(index, store)) {
-            self.submit_queued(id, prompt, cx);
-        }
-    }
-
-    /// Hands out a queued message for the message box, or ends that without a change.
-    pub fn edit_queued(
-        &mut self,
-        id: &str,
-        index: Option<usize>,
-        cx: &mut Context<Self>,
-    ) -> Option<Prompt> {
-        let prompt = self.with(id, cx, |s, _| s.edit_queued(index))?;
-        // The queue may have been held up by it.
-        let next = self.with(id, cx, |s, store| {
-            (index.is_none() && !s.meta.queue.is_empty() && !s.meta.queue_paused)
-                .then(|| s.next_prompt(store))
-        });
-        if let Some(Some(Some(next))) = next {
-            self.submit_queued(id, next, cx);
-        }
-        prompt
-    }
-
-    pub fn resume_queue(&mut self, id: &str, cx: &mut Context<Self>) {
-        let next = self.with(id, cx, |s, store| {
-            s.meta.queue_paused = false;
-            s.save_meta(store);
-            s.next_prompt(store)
-        });
-        if let Some(Some(prompt)) = next {
-            self.submit_queued(id, prompt, cx);
-        }
-    }
-
-    /// Allows a session that its limit stopped to cost more, and goes on with it.
-    pub fn raise_limit(&mut self, id: &str, limit: Option<f64>, cx: &mut Context<Self>) {
-        if !self.session(id).is_some_and(|s| s.meta.limit_hit) {
-            self.with(id, cx, |s, store| s.set_limit(limit, store));
-            return;
-        }
-        let cut = self.with(id, cx, |s, store| {
-            s.set_limit(limit, store);
-            let cut = s.meta.last_end == Some(debil_core::event::TurnEnd::Interrupted);
-            cut && s.meta.queue.is_empty() && !s.is_running() && !s.is_over()
-        });
-        match cut {
-            Some(true) => {
-                let text = "Continue where you left off.";
-                self.submit(id, text.into(), When::Next, cx);
-            }
-            Some(false) => self.resume_queue(id, cx),
-            None => {}
-        }
-    }
-
-    /// Leaves plan mode and asks for the plan to be carried out.
-    pub fn implement(&mut self, id: &str, cx: &mut Context<Self>) {
-        // The file may have been edited, so the agent gets it as it is now.
-        let plan = self.with(id, cx, |s, store| {
-            s.set_mode(Mode::Code, store);
-            s.plan_text()
-        });
-        let text = match plan.flatten() {
-            Some(plan) => format!("Implement this plan:\n\n{plan}"),
-            None => "Implement the plan.".into(),
-        };
-        self.submit(id, text.into(), When::Next, cx);
-    }
-
-    /// Hooks and servers of the folder stay off from now on, also in sessions that go on.
-    pub fn distrust(&mut self, dir: &Path, cx: &mut Context<Self>) {
-        if let Err(error) = self.store.set_trusted(dir, false) {
-            return self.message(Level::Error, format!("{error:#}"), cx);
-        }
-        let near = self.sessions.iter().filter(|s| s.meta.project() == dir);
-        let (busy, idle): (Vec<_>, Vec<_>) = near.partition(|s| s.is_working());
-        let busy = busy.len();
-        // Their agents start again with the next message.
-        for id in idle.iter().map(|s| s.meta.id.clone()).collect::<Vec<_>>() {
-            self.with(&id, cx, |s, _| s.close());
-        }
-        if busy > 0 {
-            let text =
-                "An agent at work there keeps its hooks and servers. Stop it if it should not.";
-            self.message(Level::Warning, text, cx);
-        }
-        cx.notify();
-    }
-
-    pub fn mark_read(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.session(id).is_some_and(|s| s.meta.unread) {
-            self.with(id, cx, |s, store| {
-                s.meta.unread = false;
-                s.save_meta(store);
-            });
-        }
-    }
-
-    pub fn duplicate(&mut self, id: &str, cx: &mut Context<Self>) -> Option<String> {
-        let copy = self.with(id, cx, |s, store| s.duplicate(store))?;
-        match copy {
-            Ok(session) => {
-                let new = session.meta.id.clone();
-                // The model's side of the conversation is where the agent runs.
-                if let Some(host) = host::of(&session.meta.cwd) {
-                    let names = (id.to_owned(), new.clone());
-                    let work = cx.background_spawn(async move { host.call::<()>("session.copy", names) });
-                    let id = new.clone();
-                    self.copying.insert(id.clone());
-                    cx.spawn(async move |this, cx| {
-                        let copied = work.await;
-                        let _ = this.update(cx, |this, cx| {
-                            this.copying.remove(&id);
-                            if let Err(error) = copied {
-                                let text = format!("The agent of the copy does not know the conversation so far: {error:#}");
-                                this.message(Level::Error, text, cx);
-                            }
-                        });
-                    })
-                    .detach();
-                }
-                let names = (id.to_owned(), new.clone());
-                let folders = session.meta.folders();
-                cx.background_spawn(async move {
-                    for dir in folders.iter().filter(|dir| git::root(dir).is_some()) {
-                        if let Err(error) = git::share(dir, &names.0, &names.1) {
-                            log::warn!("snapshots are not kept for the copy: {error:#}");
-                        }
-                    }
-                })
-                .detach();
-                let id = new;
-                self.sessions.insert(0, session);
-                cx.notify();
-                Some(id)
-            }
-            Err(error) => {
-                self.message(
-                    Level::Error,
-                    format!("The session could not be copied: {error:#}"),
-                    cx,
-                );
-                None
-            }
-        }
-    }
-
-    /// The side chats of a session, which go with it.
-    fn side_chats(&self, id: &str) -> Vec<String> {
-        let own = |s: &&Session| s.meta.side && s.meta.parent.as_deref() == Some(id);
-        let own = self.sessions.iter().filter(own);
-        own.map(|s| s.meta.id.clone()).collect()
-    }
-
-    /// Deletes pasted pictures of a session that no other one shows.
-    fn drop_pictures(&self, session: &Session, cx: &mut Context<Self>) {
-        let dir = self.store.root.join("attachments");
-        let sent = session.items.iter().filter_map(|item| match &item.body {
-            Body::User(prompt) => Some(prompt),
-            _ => None,
-        });
-        let all = sent
-            .chain(&session.meta.queue)
-            .flat_map(|prompt| &prompt.images);
-        let mut pictures: Vec<PathBuf> =
-            all.filter(|path| path.starts_with(&dir)).cloned().collect();
-        if pictures.is_empty() {
-            return;
-        }
-        let others = self
-            .sessions
-            .iter()
-            .map(|s| self.store.session_dir(&s.meta.id));
-        let others: Vec<PathBuf> = others.collect();
-        cx.background_spawn(async move {
-            for dir in others {
-                for file in ["events.jsonl", "meta.json"] {
-                    let text = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-                    pictures.retain(|path| {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        !text.contains(&*name)
-                    });
-                }
-            }
-            for path in pictures {
-                let _ = std::fs::remove_file(path);
-            }
-        })
-        .detach();
-    }
-
-    pub fn delete(&mut self, id: &str, cx: &mut Context<Self>) {
-        for side in self.side_chats(id) {
-            self.delete(&side, cx);
-        }
-        let Some(index) = self.index(id) else { return };
-        let mut session = self.sessions.remove(index);
-        session.close();
-        session.load(&self.store);
-        self.drop_pictures(&session, cx);
-        let far = host::of(&session.meta.cwd);
-        let (folders, owner) = (session.meta.folders(), id.to_owned());
-        cx.background_spawn(async move {
-            for dir in folders.iter().filter(|dir| git::root(dir).is_some()) {
-                let _ = git::forget(dir, &owner);
-            }
-        })
-        .detach();
-        let pump = self.pumps.remove(id);
-        self.reviews.remove(id);
-        self.close_pages(id);
-        let (dir, own) = (self.store.session_dir(id), id.to_owned());
-        let work = async move {
-            let there = far.filter(Host::is_connected);
-            let there = there.map(|host| host.call::<Vec<String>>("session.delete", (&own,)));
-            let mut saved = delete_session(&dir)?;
-            saved.extend(there.transpose()?.unwrap_or_default());
-            anyhow::Ok(saved)
-        };
-        cx.spawn(async move |this, cx| {
-            if let Some(pump) = pump {
-                // It ends with the agent, which may still write.
-                let mut left = 100;
-                while !pump.is_ready() && left > 0 {
-                    cx.background_executor().timer(Duration::from_millis(100)).await;
-                    left -= 1;
-                }
-            }
-            let work = cx.background_spawn(work);
-            let (level, text) = match work.await {
-                Ok(saved) if saved.is_empty() => return,
-                Ok(saved) => (
-                    Level::Warning,
-                    format!("Subagents had unfinished work. It is in {}.", saved.join(", ")),
-                ),
-                Err(error) => (
-                    Level::Error,
-                    format!("The session's files could not be deleted: {error:#}"),
-                ),
-            };
-            let _ = this.update(cx, |this, cx| this.message(level, text, cx));
-        })
-        .detach();
         cx.notify();
     }
 
@@ -2095,130 +1478,6 @@ impl Model {
             self.message(Level::Error, text, cx);
         }
         cx.notify();
-    }
-
-    /// Closes the browser pages of a session and its terminal app, and lets go of its emulator.
-    fn close_pages(&self, id: &str) {
-        self.tui.close(id);
-        self.android.leave(id);
-        let (hub, id) = (self.hub.clone(), id.to_owned());
-        let work = move || async move { hub.close_session(&id).await };
-        drop(self.runtime.run(work));
-    }
-
-    pub fn set_done(&mut self, id: &str, done: bool, cx: &mut Context<Self>) {
-        for id in self.side_chats(id).into_iter().chain([id.to_owned()]) {
-            self.with(&id, cx, |s, store| {
-                s.meta.archived = done;
-                // One that still works is ended when it is through.
-                if done && !s.is_working() {
-                    s.close();
-                }
-                s.save_meta(store);
-            });
-            if done {
-                self.close_pages(&id);
-            }
-        }
-    }
-
-    /// Every session that works in a worktree, and whether one of them is at work.
-    pub fn users_of(&self, tree: &WorktreeInfo) -> (Vec<String>, bool) {
-        let uses = |s: &&Session| {
-            let own = s
-                .meta
-                .worktree
-                .as_ref()
-                .is_some_and(|t| t.path == tree.path);
-            own || s
-                .meta
-                .folders()
-                .iter()
-                .any(|dir| dir.starts_with(&tree.path))
-        };
-        let all: Vec<&Session> = self.sessions.iter().filter(uses).collect();
-        let busy = all.iter().any(|s| s.is_working());
-        (all.iter().map(|s| s.meta.id.clone()).collect(), busy)
-    }
-
-    /// Git refuses if anything in the worktree is not committed, and the branch stays.
-    pub fn remove_worktree(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(tree) = self.session(id).and_then(|s| s.meta.worktree.clone()) else {
-            return;
-        };
-        self.take_worktree(tree, None, false, cx);
-    }
-
-    /// Removes a worktree, and lets its sessions go on in the original folder. With
-    /// `shelve`, what is not committed is committed first with this message.
-    pub fn take_worktree(
-        &mut self,
-        tree: WorktreeInfo,
-        shelve: Option<&'static str>,
-        // The editor is in it and goes to where it came from.
-        visit: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let (all, busy) = self.users_of(&tree);
-        if busy {
-            let text = "An agent is at work in this worktree. Stop it first.";
-            return self.message(Level::Warning, text, cx);
-        }
-        for id in &all {
-            self.with(id, cx, |s, _| s.close());
-        }
-        let work = cx.background_spawn({
-            let all = all.clone();
-            async move {
-                if let Some(text) = shelve {
-                    git::shelve(&tree.path, text)?;
-                }
-                let removed = git::remove_worktree(&tree.origin, &tree.path)?;
-                let bases: Vec<_> = all.iter().map(|id| begin(&tree.origin, id)).collect();
-                anyhow::Ok((bases, removed, tree))
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok((bases, removed, tree)) => {
-                    if visit {
-                        cx.emit(ModelEvent::Visit(tree.origin.clone()));
-                    }
-                    for (id, base) in all.iter().zip(bases) {
-                        if let Err(error) = &base {
-                            this.message(Level::Warning, no_base(&tree.origin, error), cx);
-                        }
-                        this.with(id, cx, |s, store| {
-                            s.meta.extra.retain(|e| !e.dir.starts_with(&tree.path));
-                            if s.meta.cwd.starts_with(&tree.path) {
-                                s.meta.leave_worktree(base.unwrap_or_default());
-                                s.meta.cwd = tree.origin.clone();
-                            }
-                            s.save_meta(store);
-                        });
-                        this.count(id, cx);
-                        cx.emit(ModelEvent::Folders(id.clone()));
-                    }
-                    let mut text = "Worktree removed.".to_owned();
-                    if !removed.branch.is_empty() {
-                        text += &format!(" Its commits are on {}.", removed.branch);
-                    }
-                    if let Some(place) = removed.copies {
-                        let place = host::shown(&place);
-                        text += &format!(
-                            " Files that git ignores were copied to {place}, for 30 days."
-                        );
-                    }
-                    this.message(Level::Info, text, cx);
-                }
-                Err(error) => {
-                    let text = format!("The worktree was kept: {error:#}");
-                    this.message(Level::Error, text, cx)
-                }
-            });
-        })
-        .detach();
     }
 
     /// Changes something about the pull request of a session on the server, then looks again.
@@ -2365,12 +1624,9 @@ impl Model {
                 let found = match result {
                     Ok(pull) => {
                         let badge = pull.as_ref().map(Pull::badge);
-                        this.with(&id, cx, |s, store| {
-                            if s.meta.pull != badge {
-                                s.meta.pull = badge;
-                                s.save_meta(store);
-                            }
-                        });
+                        if this.session(&id).is_some_and(|s| s.meta.pull != badge) {
+                            this.to(&id, Do::Pull(badge));
+                        }
                         Fetch::Done(pull)
                     }
                     // A lost connection does not make what is known wrong.
@@ -2390,368 +1646,6 @@ impl Model {
     }
 
     // ---- Changes ----
-
-    /// Notes how the agent left the files, so that what others do from now on is theirs.
-    fn note_turn(&self, id: &str, cx: &mut Context<Self>) {
-        let Some(session) = self.session(id) else {
-            return;
-        };
-        let (id, folders) = (id.to_owned(), session.meta.folders());
-        let turn = session.meta.turns.list.len();
-        let owner = id.clone();
-        let work = cx.background_spawn(async move {
-            let note = |dir: PathBuf| Some((git::snapshot(&dir, &owner).ok()?, dir));
-            folders.into_iter().filter_map(note).collect::<Vec<_>>()
-        });
-        cx.spawn(async move |this, cx| {
-            let trees = work.await;
-            let _ = this.update(cx, |this, cx| {
-                // The next turn may have begun, and then its first changes are in there.
-                let same = |s: &&Session| !s.is_running() && s.meta.turns.list.len() == turn;
-                if this.session(&id).filter(same).is_none() {
-                    return;
-                }
-                this.with(&id, cx, |s, store| {
-                    for (tree, dir) in trees {
-                        s.meta.end_turn(&dir, tree);
-                    }
-                    s.save_meta(store);
-                });
-                // A turn that began by itself was not a part of the work until now.
-                this.count(&id, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// Another session with an agent at work in one of these folders, or in one around or
-    /// inside it.
-    /// The title of a session, other than this one, whose agent works in one of the folders now.
-    pub fn at_work(&self, folders: &[PathBuf], id: &str) -> Option<String> {
-        let shares = |dir: &PathBuf| {
-            let near = |f: &PathBuf| f.starts_with(dir) || dir.starts_with(f);
-            folders.iter().any(near)
-        };
-        self.sessions
-            .iter()
-            .filter(|s| s.meta.id != id && s.is_working())
-            .find(|s| s.meta.folders().iter().any(shares))
-            .map(Session::title)
-    }
-
-    /// Why nobody should change files in the folders of a session now.
-    pub fn busy(&self, id: &str, folders: &[PathBuf]) -> Option<String> {
-        if self.session(id).is_some_and(|s| s.is_working()) {
-            return Some("The agent is at work. Wait until it is done, or stop it.".into());
-        }
-        let other = self.at_work(folders, id)?;
-        Some(format!(
-            "The agent of “{other}” is at work in the same folder. Wait until it is done, or stop it."
-        ))
-    }
-
-    /// Counts for the sessions at the top of the list, one after the other, so that the list says
-    /// what is new before any of them was opened. Those on a server wait until it is needed.
-    fn count_recent(&self, cx: &mut Context<Self>) {
-        let here = |s: &&Session| !s.meta.archived && host::split(&s.meta.cwd).is_none();
-        let recent = self.sessions.iter().filter(here).take(12);
-        let ids: Vec<_> = recent.map(|s| s.meta.id.clone()).collect();
-        cx.spawn(async move |this, cx| {
-            for id in ids {
-                cx.background_executor()
-                    .timer(Duration::from_millis(400))
-                    .await;
-                let counted = this.update(cx, |this, cx| {
-                    if !this.tallies.contains_key(&id) {
-                        this.count(&id, cx);
-                    }
-                });
-                if counted.is_err() {
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Counts what changed since a person last looked.
-    pub fn count(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(session) = self.session(id) else {
-            return;
-        };
-        let folders = unseen(&session.meta);
-        let id = id.to_owned();
-        let work = cx.background_spawn(async move {
-            let branch = folders.first().and_then(|(_, _, dir)| git::branch(dir));
-            let (mut files, mut failed) = (Vec::new(), false);
-            for (base, own, dir) in folders.iter().filter(|(.., dir)| git::root(dir).is_some()) {
-                let Ok(text) = git::changes(dir, base.as_deref()) else {
-                    failed = true;
-                    continue;
-                };
-                let text = git::only_own(dir, text, own.as_deref());
-                files.extend(diff::split_files(&text).into_iter().map(|(path, text)| {
-                    let (added, removed) = diff::stats(&text);
-                    (dir.clone(), path, added, removed)
-                }));
-            }
-            (branch, files, failed)
-        });
-        cx.spawn(async move |this, cx| {
-            let (branch, files, failed) = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.tallies.insert(
-                    id.clone(),
-                    Tally {
-                        files: files.len(),
-                        added: files.iter().map(|f| f.2).sum(),
-                        removed: files.iter().map(|f| f.3).sum(),
-                        failed,
-                    },
-                );
-                this.touched.insert(id.clone(), files);
-                match branch {
-                    Some(branch) => this.branches.insert(id.clone(), branch),
-                    None => this.branches.remove(&id),
-                };
-                cx.emit(ModelEvent::Files(id));
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Everything as it is now counts as looked at, in all folders.
-    pub fn accept(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(session) = self.session(id).filter(|s| !s.is_running()) else {
-            return;
-        };
-        let (id, owner) = (id.to_owned(), id.to_owned());
-        let folders = session.meta.folders();
-        let turn = session.meta.turns.list.len();
-        let work = cx.background_spawn(async move {
-            // A folder without git has nothing to look at.
-            let all = folders.into_iter().filter(|dir| git::root(dir).is_some());
-            all.map(|dir| (git::snapshot(&dir, &owner), dir))
-                .collect::<Vec<_>>()
-        });
-        cx.spawn(async move |this, cx| {
-            let results = work.await;
-            let _ = this.update(cx, |this, cx| {
-                let same = |s: &Session| !s.is_running() && s.meta.turns.list.len() == turn;
-                if !this.session(&id).is_some_and(same) {
-                    return;
-                }
-                for (result, dir) in results {
-                    match result {
-                        Ok(tree) => drop(this.with(&id, cx, |s, store| {
-                            s.meta.seen_all(&dir, tree);
-                            s.save_meta(store);
-                        })),
-                        Err(error) => this.message(Level::Error, format!("{error:#}"), cx),
-                    }
-                }
-                this.count(&id, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// A folder counts as looked at as it is in a tree.
-    pub fn accept_shown(&mut self, id: &str, dir: &Path, tree: String, cx: &mut Context<Self>) {
-        self.with(id, cx, |s, store| {
-            s.meta.seen_all(dir, tree.clone());
-            s.save_meta(store);
-        });
-        let (id, dir) = (id.to_owned(), dir.to_owned());
-        let owner = id.clone();
-        let work = cx.background_spawn(async move { git::keep(&dir, &owner, &[&tree]) });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Err(error) = result {
-                    this.message(Level::Error, format!("{error:#}"), cx);
-                }
-                this.count(&id, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// One part of a change, or some files, count as looked at.
-    pub fn accept_some(&mut self, id: &str, dir: &Path, what: Taken, cx: &mut Context<Self>) {
-        let Some(session) = self.session(id) else {
-            return;
-        };
-        let (dir, base) = (dir.to_owned(), session.meta.unseen_base(dir));
-        let id = id.to_owned();
-        let work = cx.background_spawn({
-            let (dir, base, what) = (dir.clone(), base.clone(), what.clone());
-            let owner = id.clone();
-            async move {
-                let tree = match &what {
-                    Taken::Part(part) => git::take_part(&dir, base.as_deref(), part),
-                    Taken::Files(from, paths) => {
-                        git::take_files(&dir, base.as_deref(), from, paths)
-                    }
-                }?;
-                git::keep(&dir, &owner, &[&tree])?;
-                anyhow::Ok(tree)
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                let now = this.session(&id).and_then(|s| s.meta.unseen_base(&dir));
-                match result {
-                    // Something else was accepted meanwhile and must not be lost.
-                    Ok(_) if now != base => return this.accept_some(&id, &dir, what, cx),
-                    Ok(tree) => drop(this.with(&id, cx, |s, store| {
-                        s.meta.set_seen(&dir, tree);
-                        s.save_meta(store);
-                    })),
-                    Err(error) => this.message(Level::Error, format!("{error:#}"), cx),
-                }
-                this.count(&id, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// Remembers how the files are now, under a name.
-    pub fn checkpoint(&mut self, id: &str, name: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session(id) else {
-            return;
-        };
-        let (id, folders) = (id.to_owned(), session.meta.folders());
-        let owner = id.clone();
-        let work = cx.background_spawn(async move {
-            let mut trees = Vec::new();
-            for dir in folders {
-                if let Some(tree) = begin(&dir, &owner)? {
-                    trees.push((dir, tree));
-                }
-            }
-            anyhow::ensure!(
-                !trees.is_empty(),
-                "this needs a folder that is in a git repository"
-            );
-            anyhow::Ok(trees)
-        });
-        cx.spawn(async move |this, cx| {
-            let trees = work.await;
-            let _ = this.update(cx, |this, cx| match trees {
-                Ok(trees) => {
-                    let text = format!("Checkpoint “{name}” saved. Find it in the session's menu.");
-                    let checkpoint = Checkpoint {
-                        name,
-                        time: now(),
-                        trees,
-                    };
-                    this.with(&id, cx, |s, store| {
-                        s.meta.checkpoints.push(checkpoint);
-                        s.save_meta(store);
-                    });
-                    this.message(Level::Info, text, cx);
-                }
-                Err(error) => {
-                    let text = format!("The checkpoint was not saved: {error:#}");
-                    this.message(Level::Error, text, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Stops the agent, and puts files back once it wrote its last one.
-    pub fn revert(&mut self, id: &str, folders: Vec<(PathBuf, String)>, cx: &mut Context<Self>) {
-        self.with(id, cx, |s, store| s.stop(store));
-        let id = id.to_owned();
-        cx.spawn(async move |this, cx| {
-            for _ in 0..200 {
-                let busy = this.read_with(cx, |this, _| {
-                    this.session(&id).is_some_and(|s| s.is_running())
-                });
-                if !busy.unwrap_or(false) {
-                    break;
-                }
-                let moment = std::time::Duration::from_millis(100);
-                cx.background_executor().timer(moment).await;
-            }
-            let _ = this.update(cx, |this, cx| {
-                this.put_back(&id, Back::Folders(folders), cx)
-            });
-        })
-        .detach();
-    }
-
-    /// Puts files back, unless an agent is at work there. What they were is kept, and the
-    /// message offers to take it back.
-    pub fn put_back(&mut self, id: &str, what: Back, cx: &mut Context<Self>) {
-        if let Some(text) = self.busy(id, &what.folders()) {
-            let text = format!("Nothing was put back. {text}");
-            return self.message(Level::Warning, text, cx);
-        }
-        let id = id.to_owned();
-        let undoing = matches!(what, Back::Undo(_));
-        let part = matches!(what, Back::Part(..));
-        let work = cx.background_spawn(async move { what.run() });
-        cx.spawn(async move |this, cx| {
-            let results = work.await;
-            let _ = this.update(cx, |this, cx| {
-                let (mut count, mut lines, mut undo) = (0, Vec::new(), Vec::new());
-                let mut level = Level::Info;
-                for (dir, result) in results {
-                    match result {
-                        Ok(put) => {
-                            count += put.count;
-                            if !put.problems.is_empty() {
-                                if level != Level::Error {
-                                    level = Level::Warning;
-                                }
-                                // A folder that is in the way can have thousands of files.
-                                let more = put.problems.len().saturating_sub(5);
-                                lines.extend(put.problems.into_iter().take(5));
-                                lines.extend(
-                                    (more > 0)
-                                        .then(|| format!("{more} more were left as they are.")),
-                                );
-                            }
-                            if put.count > 0 {
-                                undo.push((dir, put.undo));
-                            }
-                        }
-                        Err(error) => {
-                            level = Level::Error;
-                            lines.push(format!("{error:#}"));
-                        }
-                    }
-                }
-                let what = match (undoing, count) {
-                    (true, _) => "Undone.".to_owned(),
-                    (_, 0) => "Nothing was put back.".into(),
-                    _ if part => "The part was put back.".into(),
-                    (_, 1) => "1 file was put back.".into(),
-                    (_, n) => format!("{n} files were put back."),
-                };
-                lines.insert(0, what);
-                // What was undone needs no second way back, the message has one.
-                if undoing && level != Level::Error {
-                    this.undos.remove(&id);
-                } else if !undoing && !undo.is_empty() {
-                    this.undos.insert(id.clone(), undo.clone());
-                }
-                cx.emit(ModelEvent::PutBack(
-                    id.clone(),
-                    level,
-                    lines.join("\n"),
-                    undo,
-                ));
-                this.count(&id, cx);
-            });
-        })
-        .detach();
-    }
 
     /// How this model was used last.
     pub fn last_tuning(&self, agent: &str, model: Option<&str>, team: &Team) -> Tuning {
@@ -2773,7 +1667,7 @@ impl Model {
         self.settings.tunings.retain(|_, t| *t != Tuning::default());
         self.save_settings(cx);
         match id {
-            Some(id) => drop(self.with(id, cx, |s, store| s.set_tuning(tuning, store))),
+            Some(id) => self.to(id, Do::Tuning(tuning)),
             None => self.draft.tuning = tuning,
         }
         cx.notify();
@@ -2784,81 +1678,10 @@ impl Model {
         id: &str,
         model: Option<String>,
         team: Team,
-        cx: &mut Context<Self>,
     ) {
         let agent = self.session(id).map(|s| s.meta.agent.clone());
         let tuning = self.last_tuning(&agent.unwrap_or_default(), model.as_deref(), &team);
-        self.with(id, cx, |s, store| {
-            s.set_tuning(tuning, store);
-            if model.is_some() || team == Team::Single {
-                s.set_model(model, store);
-            }
-            if team != Team::Single {
-                s.set_team(team, store);
-            }
-        });
-    }
-
-    /// Reviews the changes in the session itself, with another model if one is given.
-    pub fn quick_review(&mut self, id: &str, model: Option<String>, cx: &mut Context<Self>) {
-        if self.reviewing.contains(id) {
-            return;
-        }
-        let Some(session) = self.session(id).filter(|s| !s.is_running()) else {
-            return;
-        };
-        let meta = &session.meta;
-        let folders = unseen(meta);
-        let agent = self.agent(&meta.agent);
-        let can_ask =
-            agent.is_some_and(|a| provider::supported_modes(a.backend).contains(&Mode::Ask));
-        let model = model.or_else(|| agent?.review_model.clone());
-        let model = model.filter(|m| !m.is_empty() && meta.model.as_ref() != Some(m));
-        let id = id.to_owned();
-        self.reviewing.insert(id.clone());
-        // It may not run git itself while it can only read.
-        let work = cx.background_spawn(async move {
-            let mut all = String::new();
-            for (base, own, dir) in folders {
-                if git::root(&dir).is_none() {
-                    continue;
-                }
-                let text = git::changes(&dir, base.as_deref()).map_err(|e| format!("{e:#}"))?;
-                let text = git::only_own(&dir, text, own.as_deref());
-                if !text.is_empty() {
-                    all += &format!("In {}:\n{text}\n", host::shown(&dir));
-                }
-            }
-            match all.is_empty() {
-                true => Err("There are no changes to review.".to_owned()),
-                false => Ok(all),
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let diff = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.reviewing.remove(&id);
-                let diff = match diff {
-                    Ok(diff) => diff,
-                    Err(error) => {
-                        let text = format!("The review was not started. {error}");
-                        return this.message(Level::Warning, text, cx);
-                    }
-                };
-                if this.session(&id).is_none_or(|s| s.is_running()) {
-                    let text = "The review was not started, since the agent is at work.";
-                    return this.message(Level::Warning, text, cx);
-                }
-                let prompt = Prompt {
-                    text: "Quick review of the changes".into(),
-                    context: format!("\n\n{}", assist::quick_review(&diff)),
-                    ..Prompt::default()
-                };
-                this.with(&id, cx, |s, store| s.begin_review(model, can_ask, store));
-                this.submit(&id, prompt, When::Next, cx);
-            });
-        })
-        .detach();
+        self.to(id, Do::Models { model, team, tuning });
     }
 
     // ---- Short jobs ----
@@ -3222,20 +2045,6 @@ impl Model {
         self.tab_broken = None;
     }
 
-    /// A file was saved here, which the sessions in its folder count as a change.
-    pub fn wrote(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let of = |s: &&Session| s.meta.folders().iter().any(|dir| path.starts_with(dir));
-        let near = self
-            .sessions
-            .iter()
-            .filter(|s| !s.is_running() && !s.meta.archived);
-        let near: Vec<String> = near.filter(of).map(|s| s.meta.id.clone()).collect();
-        // More would only be old conversations in the same folder.
-        for id in near.iter().take(4) {
-            self.count(id, cx);
-        }
-    }
-
     /// Asks the model that is chosen for Tab, for `max` tokens at most.
     pub fn tab(
         &mut self,
@@ -3253,89 +2062,6 @@ impl Model {
                 .await
                 .map_err(|e| format!("{e:#}"))
         }))
-    }
-
-    // ---- Automations ----
-
-    pub fn save_automations(&self, cx: &mut Context<Self>) {
-        let file = self.store.root.join("automations.json");
-        if let Err(error) = write_json(&file, &self.automations) {
-            self.message(Level::Error, format!("{error:#}"), cx);
-        }
-        cx.notify();
-    }
-
-    /// Ends the processes of agents that have had nothing to do for long. The next message
-    /// starts them again.
-    fn rest(&mut self, cx: &mut Context<Self>) {
-        let old = now().saturating_sub(IDLE);
-        let idle = self.sessions.iter().filter(|s| {
-            s.is_live() && !s.is_needed() && s.meta.updated < old && !self.is_visible(&s.meta.id)
-        });
-        for id in idle.map(|s| s.meta.id.clone()).collect::<Vec<_>>() {
-            self.with(&id, cx, |s, _| s.close());
-        }
-    }
-
-    fn run_due(&mut self, cx: &mut Context<Self>) {
-        let now = now();
-        // One at a time: what still works on the last run would only get in its way.
-        let busy = |job: &Automation| {
-            let last = job.last_session.as_ref().and_then(|id| self.session(id));
-            last.is_some_and(Session::is_running)
-        };
-        let due: Vec<String> = self
-            .automations
-            .iter()
-            .filter(|a| a.is_due(now) && !busy(a))
-            .map(|a| a.id.clone())
-            .collect();
-        for id in due {
-            self.run_automation(&id, cx);
-        }
-    }
-
-    pub fn run_automation(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(job) = self.automations.iter_mut().find(|a| a.id == id) else {
-            return;
-        };
-        job.last_run = now();
-        let job = job.clone();
-        self.save_automations(cx);
-        let draft = Draft {
-            dir: Some(job.dir),
-            agent: job.agent,
-            mode: job.mode,
-            place: if job.worktree {
-                Place::NewWorktree
-            } else {
-                Place::Local
-            },
-            ..Draft::default()
-        };
-        let created = self.create_from(draft, job.prompt.into(), cx);
-        let (id, name) = (job.id, job.name);
-        cx.spawn(async move |this, cx| {
-            let result = created.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(session) => {
-                    this.with(&session, cx, |s, store| s.rename(name, store));
-                    if let Some(job) = this.automations.iter_mut().find(|a| a.id == id) {
-                        (job.last_session, job.error) = (Some(session), None);
-                    }
-                    this.save_automations(cx);
-                }
-                Err(error) => {
-                    let text = format!("The automation {name} did not start: {error}");
-                    if let Some(job) = this.automations.iter_mut().find(|a| a.id == id) {
-                        job.error = Some(error);
-                    }
-                    this.save_automations(cx);
-                    this.message(Level::Error, text, cx)
-                }
-            });
-        })
-        .detach();
     }
 
     // ---- Browser ----
@@ -3426,169 +2152,6 @@ impl Model {
         Some(terminal.read(cx).recent()).filter(|t| !t.is_empty())
     }
 
-    /// The plans agents wrote, newest first, by the names of their files.
-    pub fn plans(&self) -> Vec<(String, PathBuf)> {
-        let files = std::fs::read_dir(self.store.plans_dir()).into_iter();
-        let mut files: Vec<_> = files
-            .flatten()
-            .flatten()
-            .filter(|f| f.path().extension().is_some_and(|e| e == "md"))
-            .map(|f| (f.metadata().and_then(|m| m.modified()).ok(), f.path()))
-            .collect();
-        files.sort_by(|a, b| b.cmp(a));
-        let named = files.into_iter().filter_map(|(_, path)| {
-            let name = path.file_stem()?.to_string_lossy().into_owned();
-            Some((name, path))
-        });
-        named.collect()
-    }
-
-    /// The other sessions with what they are called after `@session:`.
-    pub fn session_names(&self, own: &str) -> Vec<(String, &Session)> {
-        let others = self.sessions.iter();
-        let others: Vec<_> = others
-            .filter(|s| s.meta.id != own && !s.meta.side)
-            .map(|s| (slug_of(&s.title()), s))
-            .collect();
-        let same = |name: &str| others.iter().filter(|(n, _)| n == name).count() > 1;
-        let named = others.iter().map(|(name, s)| match same(name) {
-            true => (format!("{name}-{}", &s.meta.id[..4]), *s),
-            false => (name.clone(), *s),
-        });
-        named.collect()
-    }
-
-    /// Adds what `@codemap:`, `@session:` and `@rule:` stand for, and a skill's instructions.
-    fn expand(
-        &mut self,
-        own: &str,
-        dir: &Path,
-        known: Known,
-        terminal: Option<String>,
-        mut prompt: Prompt,
-    ) -> Prompt {
-        let words: Vec<String> = prompt.text.split_whitespace().map(String::from).collect();
-        if !prompt.context.is_empty() {
-            return prompt;
-        }
-        if wants_long_plan(&prompt.text) {
-            prompt.context.push_str(LONG_PLAN);
-        }
-        if !refers(&prompt.text) {
-            return prompt;
-        }
-        let custom = known.custom;
-        let mut context = std::mem::take(&mut prompt.context);
-        if let Some(Ok(text)) = known.skill {
-            context.push_str(&format!("\n\n{text}"));
-        }
-        for (n, word) in words.iter().enumerate() {
-            // The first one is a command, with everything after it as its arguments.
-            if n > 0
-                && let Some(skill) = word.strip_prefix('/').and_then(|name| custom.skill(name))
-            {
-                match skill.load("") {
-                    Ok(text) => context.push_str(&format!("\n\n{word}:\n{text}")),
-                    Err(error) => log::error!("skill {word}: {error}"),
-                }
-                continue;
-            }
-            // `(see @codemap:queue).`
-            let word = word.trim_start_matches(['(', '[', '"', '\'', '“']);
-            let word =
-                word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '"', '\'', '”']);
-            if word == "@diff" {
-                context.push_str("\n\n@diff: what is changed here and not committed yet. Look at it with `git status` and `git diff HEAD`.");
-                continue;
-            }
-            if word == "@terminal" {
-                if let Some(text) = &terminal {
-                    context.push_str(&format!("\n\n@terminal shows:\n{text}"));
-                }
-                continue;
-            }
-            let Some((kind, name)) = word.strip_prefix('@').and_then(|w| w.split_once(':')) else {
-                continue;
-            };
-            let same = |title: &str| slug_of(title) == name;
-            let text = match kind {
-                "mcp" => (custom.servers.iter())
-                    .find(|s| !s.config.disabled && same(&s.name))
-                    .map(|s| format!("Use the tools of the MCP server {} for this.", s.name)),
-                "codemap" => {
-                    let place = self.session(own).map_or(dir, |s| s.meta.project());
-                    let place = place.to_owned();
-                    let mut maps = self.load_codemaps(&place).iter();
-                    maps.find(|m| same(&m.title)).map(Codemap::to_markdown)
-                }
-                "session" => {
-                    let names = self.session_names(own);
-                    let exact = names.iter().find(|(known, _)| known == name);
-                    let near = || names.iter().find(|(_, s)| same(&s.title()));
-                    let id = exact.or_else(near).map(|(_, s)| s.meta.id.clone());
-                    id.and_then(|id| self.index(&id)).map(|index| {
-                        self.sessions[index].load(&self.store);
-                        summary(&self.sessions[index])
-                    })
-                }
-                "plan" => {
-                    let plan = self.plans().into_iter().find(|(known, _)| same(known));
-                    plan.and_then(|(_, path)| std::fs::read_to_string(path).ok())
-                }
-                "commit" => Some(format!("The commit {name}, as `git show {name}` tells it.")),
-                "rule" => {
-                    let rule = custom.rules.iter().find(|r| same(&r.name));
-                    rule.map(|r| r.text.clone())
-                }
-                _ => None,
-            };
-            if let Some(text) = text {
-                context.push_str(&format!("\n\n{word}:\n{text}"));
-            }
-        }
-        prompt.context = context;
-        prompt
-    }
-
-    /// A conversation beside another one, which it knows but cannot disturb.
-    pub fn side_chat(&mut self, id: &str, cx: &mut Context<Self>) -> Option<String> {
-        let backend = self.agent(&self.session(id)?.meta.agent)?.backend;
-        let text = summary(self.session(id)?);
-        // Copying a conversation is not possible over ACP, so there it gets a summary.
-        let copy = if backend == Backend::Acp || self.session(id)?.meta.provider_session.is_none() {
-            let old = self.session(id)?.meta.clone();
-            let meta = SessionMeta {
-                space: old.space,
-                agent: old.agent,
-                cwd: old.cwd,
-                worktree: old.worktree,
-                base: old.base,
-                model: old.model,
-                limit: self.settings.spend_limit,
-                ..SessionMeta::default()
-            };
-            let mut session = Session::new(meta);
-            let text = format!("What the main session is about:\n\n{text}");
-            session.meta.about = Some(text.clone());
-            session.apply(Event::notice(Level::Info, text), &self.store, &self.rules);
-            let copy = session.meta.id.clone();
-            self.sessions.insert(0, session);
-            copy
-        } else {
-            self.duplicate(id, cx)?
-        };
-        let title = self.session(id)?.title();
-        self.with(&copy, cx, |s, store| {
-            s.meta.parent = Some(id.into());
-            s.meta.side = true;
-            s.meta.title = format!("Side chat: {}", title);
-            s.meta.renamed = true;
-            s.meta.mode = Mode::Ask;
-            s.save_meta(store);
-        });
-        Some(copy)
-    }
-
     /// Sessions whose messages contain the text, with the place it was found.
     pub fn search(
         &self,
@@ -3648,31 +2211,6 @@ impl Model {
         self.sessions.iter().filter(|s| s.is_working()).count()
     }
 
-    /// Stops what every agent is at. Their sessions can go on later.
-    pub fn stop_all(&mut self, cx: &mut Context<Self>) {
-        let working = self.sessions.iter().filter(|s| s.is_working());
-        let ids: Vec<String> = working.map(|s| s.meta.id.clone()).collect();
-        for id in &ids {
-            self.with(id, cx, |s, store| s.stop_all(store));
-        }
-        let text = match ids.len() {
-            0 => "No agent is working.".into(),
-            1 => "One agent was stopped.".into(),
-            n => format!("{n} agents were stopped."),
-        };
-        self.message(Level::Info, text, cx);
-    }
-
-    /// Saves everything and ends all agents. Blocks for a few seconds at most.
-    pub fn shutdown(&mut self) {
-        for session in &mut self.sessions {
-            if session.is_live() {
-                session.flush(&self.store);
-            }
-        }
-        self.tests.kill_all();
-        self.runtime.shutdown();
-    }
 }
 
 /// A folder for one job, gone with it.
@@ -3689,41 +2227,6 @@ impl Drop for Folder {
 pub fn uuid() -> String {
     // The store already uses the same ids for sessions.
     SessionMeta::default().id
-}
-
-/// Whether a message may name something that is looked up for it.
-fn refers(text: &str) -> bool {
-    text.contains(['@', '/']) || wants_long_plan(text)
-}
-
-/// How a title is written after `@codemap:` and the like.
-pub fn slug_of(title: &str) -> String {
-    let words = title.split(|c: char| !c.is_alphanumeric());
-    let words: Vec<String> = words
-        .filter(|w| !w.is_empty())
-        .take(8)
-        .map(str::to_lowercase)
-        .collect();
-    words.join("-")
-}
-
-/// The gist of a conversation for another agent: requests and the last answer.
-fn summary(session: &Session) -> String {
-    let mut text = format!("“{}”", session.title());
-    for item in &session.items {
-        if let Body::User(prompt) = &item.body {
-            text.push_str(&format!("\nUser: {}", first_line(&prompt.text, 300)));
-        }
-    }
-    let last = session.items.iter().rev().find_map(|i| match &i.body {
-        Body::Assistant { text } if i.parent.is_none() && !text.trim().is_empty() => Some(text),
-        _ => None,
-    });
-    if let Some(last) = last {
-        let last: String = last.chars().take(4000).collect();
-        text.push_str(&format!("\nLast answer: {last}"));
-    }
-    text
 }
 
 /// "now", "5m ago", "3d ago".

@@ -18,6 +18,7 @@ use debil_core::event::*;
 use debil_core::host;
 use debil_core::provider;
 use debil_core::rules::{Subject, can_remember, server_pattern};
+use debil_core::server::Do;
 use debil_core::session::{Remember, Session, When, workspace_name};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{ElementExt as _, TextSelection};
@@ -184,12 +185,8 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        model.update(cx, |model, cx| {
-            model.with(&id, cx, |session, store| {
-                session.load(store);
-            });
-            model.count(&id, cx);
-        });
+        model.read(cx).to(&id, Do::Open);
+        model.read(cx).to(&id, Do::Count);
         let blocks = model
             .read(cx)
             .session(&id)
@@ -406,9 +403,7 @@ impl SessionView {
             }
             ComposerEvent::Rename(name) => {
                 let (id, name) = (self.id.clone(), name.clone());
-                self.model.update(cx, |model, cx| {
-                    model.with(&id, cx, |s, store| s.rename(name, store))
-                });
+                self.model.read(cx).to(&id, Do::Rename(name));
             }
             ComposerEvent::Checkpoint(name) if name.is_empty() => {
                 let id = self.id.clone();
@@ -416,8 +411,7 @@ impl SessionView {
             }
             ComposerEvent::Checkpoint(name) => {
                 let (id, name) = (self.id.clone(), name.clone());
-                self.model
-                    .update(cx, |model, cx| model.checkpoint(&id, name, cx));
+                self.model.read(cx).to(&id, Do::Checkpoint(name));
             }
             ComposerEvent::SideChat(prompt) => {
                 self.show(Kind::SideChat, window, cx);
@@ -434,10 +428,11 @@ impl SessionView {
                     self.id.clone(),
                     self.session(cx).is_some_and(Session::is_running),
                 );
-                self.model.update(cx, |model, cx| match running {
-                    true => model.send_now(&id, 0, cx),
-                    false => model.resume_queue(&id, cx),
-                });
+                let model = self.model.read(cx);
+                match running {
+                    true => model.send_now(&id, 0),
+                    false => model.to(&id, Do::ResumeQueue),
+                }
             }
             ComposerEvent::Run(command) => {
                 let command = command.clone();
@@ -489,10 +484,7 @@ impl SessionView {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        let id = self.id.clone();
-        self.model.update(cx, |model, cx| {
-            model.with(&id, cx, |s, store| s.stop(store))
-        });
+        self.model.read(cx).to(&self.id, Do::Stop);
     }
 
     // ---- The right pane ----
@@ -715,8 +707,8 @@ impl SessionView {
         self.rewriting = false;
         // The card goes away, and a focused field in it would take the keyboard along.
         self.composer.update(cx, |c, cx| c.focus(window, cx));
-        self.model.update(cx, |model, cx| {
-            model.answer(&id, request, answer, remember, cx)
+        self.model.update(cx, |model, _| {
+            model.answer(&id, request, answer, remember)
         });
     }
 
@@ -2304,8 +2296,7 @@ impl SessionView {
             quiet(name, cx).xsmall().label(label).on_click(cx.listener(
                 move |this: &mut Self, _, _, cx| {
                     let id = this.id.clone();
-                    this.model
-                        .update(cx, |model, cx| model.raise_limit(&id, limit, cx));
+                    this.model.read(cx).to(&id, Do::Limit(limit));
                 },
             ))
         };
@@ -2338,8 +2329,7 @@ impl SessionView {
                         .child(quiet("resume-queue", cx).xsmall().label("Resume").on_click(
                             cx.listener(|this, _, _, cx| {
                                 let id = this.id.clone();
-                                this.model
-                                    .update(cx, |model, cx| model.resume_queue(&id, cx));
+                                this.model.read(cx).to(&id, Do::ResumeQueue);
                             }),
                         )),
                 )
@@ -2363,8 +2353,7 @@ impl SessionView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.composer.update(cx, |c, cx| c.clear(window, cx));
                                     let id = this.id.clone();
-                                    this.model
-                                        .update(cx, |model, cx| model.edit_queued(&id, None, cx));
+                                    this.model.read(cx).edit_queued(&id, None);
                                 })),
                         );
                 }
@@ -2385,8 +2374,7 @@ impl SessionView {
                             .when(running, |b| b.tooltip("Stops the current turn first"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let id = this.id.clone();
-                                this.model
-                                    .update(cx, |model, cx| model.send_now(&id, n, cx));
+                                this.model.read(cx).send_now(&id, n);
                             })),
                     )
                     .child(
@@ -2397,8 +2385,7 @@ impl SessionView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let id = this.id.clone();
                                 let prompt = this
-                                    .model
-                                    .update(cx, |model, cx| model.edit_queued(&id, Some(n), cx));
+                                    .model.read(cx).edit_queued(&id, Some(n));
                                 if let Some(prompt) = prompt {
                                     this.insert(prompt, window, cx);
                                 }
@@ -2411,12 +2398,10 @@ impl SessionView {
                             .tooltip("Remove from the queue")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let id = this.id.clone();
-                                this.model.update(cx, |model, cx| {
-                                    model.with(&id, cx, |s, store| {
-                                        s.unqueue(n);
-                                        s.save_meta(store);
-                                    })
-                                });
+                                let model = this.model.read(cx);
+                                if let Some(queued) = model.queued(&id, Some(n)) {
+                                    model.to(&id, Do::Unqueue(queued));
+                                }
                             })),
                     )
             }))
@@ -2440,10 +2425,7 @@ impl SessionView {
                     .xsmall()
                     .label("Give up goal")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let id = this.id.clone();
-                        this.model.update(cx, |model, cx| {
-                            model.with(&id, cx, |s, store| s.drop_goal(store))
-                        });
+                        this.model.read(cx).to(&this.id, Do::DropGoal);
                     })),
             )
             .into_any_element()
@@ -2454,7 +2436,7 @@ impl SessionView {
         let meta = &self.session(cx)?.meta;
         let arena = meta.arena.clone()?;
         let name = self.model.read(cx).worker(meta);
-        let others = self.model.read(cx).rivals(&self.id);
+        let others = self.model.read(cx).sessions.rivals(&self.id);
         let text = match others.len() {
             1 => format!("{name}, against 1 other"),
             n => format!("{name}, against {n} others"),
@@ -2480,7 +2462,8 @@ impl SessionView {
                         .on_change(cx.listener(|this, on: &bool, _, cx| {
                             let (id, on) = (this.id.clone(), *on);
                             this.model
-                                .update(cx, |model, cx| model.set_together(&id, on, cx));
+                                .read(cx)
+                                .to(&id, Do::Together(on));
                         })),
                 )
                 .child(
@@ -2519,7 +2502,7 @@ impl SessionView {
                                         .on_click(move |_, _, cx| {
                                             let _ = all.update(cx, |this, cx| {
                                                 let id = this.id.clone();
-                                                this.model.update(cx, |m, cx| m.end_arena(&id, cx));
+                                                this.model.read(cx).end_arena(&id);
                                             });
                                         }),
                                 )
@@ -2578,7 +2561,7 @@ impl SessionView {
                 .label("Stop all")
                 .tooltip("Stop the agent and everything that runs beside it")
                 .on_click(move |_, _, cx| {
-                    model.update(cx, |m, cx| m.with(&session, cx, |s, store| s.stop_all(store)));
+                    model.read(cx).to(&session, Do::StopAll);
                 })
         });
         let rows = tasks.iter().enumerate().map(|(n, task)| {
@@ -2615,8 +2598,8 @@ impl SessionView {
                             .tooltip("The agent goes on and hears of the result later")
                             .on_click(move |_, _, cx| {
                                 let id = id.clone();
-                                model.update(cx, |m, cx| {
-                                    m.with(&session, cx, |s, _| s.move_task(id))
+                                model.update(cx, |m, _| {
+                                    m.to(&session, Do::MoveTask(id))
                                 });
                             }),
                     )
@@ -2628,7 +2611,7 @@ impl SessionView {
                         .tooltip("Stop only this one")
                         .on_click(move |_, _, cx| {
                             let id = id.clone();
-                            model.update(cx, |m, cx| m.with(&session, cx, |s, _| s.stop_task(id)));
+                            model.read(cx).to(&session, Do::StopTask(id));
                         }),
                 )
         });
@@ -2701,7 +2684,7 @@ impl SessionView {
                             this.child(link("accept-all", "Mark as seen", cx).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     let id = this.id.clone();
-                                    this.model.update(cx, |model, cx| model.accept(&id, cx));
+                                    this.model.read(cx).to(&id, Do::Accept);
                                 }),
                             ))
                         }),
@@ -2722,8 +2705,7 @@ impl SessionView {
         let (agent, dir) = (agent.to_owned(), dir.to_owned());
         let review = |this: &mut Self, with: Option<String>, cx: &mut Context<Self>| {
             let id = this.id.clone();
-            this.model
-                .update(cx, |model, cx| model.quick_review(&id, with, cx));
+            this.model.read(cx).to(&id, Do::Review(with));
         };
         h_flex()
             .child(
@@ -3226,7 +3208,7 @@ pub fn go_back(
         "Put files back",
         window,
         cx,
-        move |_, cx| model.update(cx, |model, cx| model.revert(&id, trees.clone(), cx)),
+        move |_, cx| model.read(cx).to(&id, Do::Revert(trees.clone())),
     );
 }
 
@@ -3647,7 +3629,7 @@ impl Render for SessionView {
                                 .label("Implement")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let id = this.id.clone();
-                                    this.model.update(cx, |model, cx| model.implement(&id, cx));
+                                    this.model.read(cx).to(&id, Do::Implement);
                                 })),
                         )
                         .children(plan_file.map(|file| {
@@ -3825,9 +3807,7 @@ fn server_row(
                         .checked(server.on)
                         .accessibility_label(format!("Use {} in this session", server.name))
                         .on_change(move |on, _, cx| {
-                            model.update(cx, |model, cx| {
-                                model.with(&id, cx, |s, _| s.set_server(&name, *on));
-                            })
+                            model.read(cx).to(&id, Do::Server(name.clone(), *on));
                         }),
                 ),
         )

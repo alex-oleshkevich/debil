@@ -9,6 +9,7 @@ use crate::ui::*;
 use debil_core::config::{Appearance, Backend, home};
 use debil_core::container::Build;
 use debil_core::event::{Level, Mode, Prompt};
+use debil_core::server::Ask;
 use debil_core::session::workspace_name;
 use debil_core::store::Team;
 use debil_core::{container, customize, git, host};
@@ -122,7 +123,7 @@ impl Home {
             model.draft.extra.clear();
             model.draft.place = Place::Local;
             model.draft.parent = None;
-            model.space_for(dir);
+            model.tell(Ask::AddSpace(dir.into()));
             // The editor works without a session, so this is worth keeping by itself.
             if model.settings.last_dir.as_deref() != Some(dir) {
                 model.settings.last_dir = Some(dir.into());
@@ -466,7 +467,7 @@ impl Home {
             Place::Worktree(tree) => tree.path.clone(),
             Place::NewWorktree => return None,
         };
-        let other = model.at_work(&[dir], "")?;
+        let other = model.sessions.at_work(&[dir], "")?;
         let text = format!(
             "“{}” is at work in this folder. Two agents there can undo each other's changes.",
             visible(&other)

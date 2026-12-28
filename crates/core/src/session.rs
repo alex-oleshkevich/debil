@@ -7,10 +7,14 @@ use crate::provider::SessionSpec;
 use crate::rules::{Effect, Rule, RuleStore, Subject, decide_in};
 use crate::runtime::{Handle, Runtime};
 use crate::store::{LastTurn, SessionMeta, Store, Team, Tuning, now};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+mod copy;
+pub use copy::{Change, Head, Update};
 
 /// How often an agent is sent back to work for `/goal` before a person has to look.
 const MAX_GOAL_ROUNDS: u32 = 25;
@@ -43,7 +47,8 @@ impl State {
 }
 
 /// How long an answer counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Remember {
     Once,
     Session,
@@ -58,7 +63,8 @@ pub enum Remember {
 }
 
 /// What happens to a message written while the agent works.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum When {
     /// It joins the running turn, if the agent can do that.
     Now,
@@ -116,6 +122,9 @@ pub struct Session {
     /// The message the current turn began with.
     turn_item: Option<String>,
     commands: Option<UnboundedSender<Command>>,
+    /// In a copy: whether the original has an agent.
+    live: bool,
+    untold: copy::Untold,
     dirty: BTreeSet<usize>,
     plan_dirty: bool,
     last_flush: Instant,
@@ -156,6 +165,8 @@ impl Session {
             granted: vec![],
             turn_item: None,
             commands: None,
+            live: false,
+            untold: Default::default(),
             dirty: BTreeSet::new(),
             plan_dirty: false,
             last_flush: Instant::now(),
@@ -216,7 +227,7 @@ impl Session {
     }
 
     pub fn is_live(&self) -> bool {
-        self.commands.is_some()
+        self.live || self.commands.is_some()
     }
 
     pub fn is_stopping(&self) -> bool {
@@ -507,7 +518,7 @@ impl Session {
         if let Some(hub) = &spec.browser {
             hub.belongs(&self.meta.id, &self.meta.cwd);
         }
-        spec.computer = runtime.computer.clone();
+        spec.computer = runtime.computer.clone().filter(|c| c.is_on());
         spec.debugger = runtime.debugger.clone();
         spec.terminal_app = runtime.terminal_app.clone();
         spec.android = runtime.android.clone().filter(|hub| hub.available());
@@ -654,7 +665,7 @@ impl Session {
         if let Body::Assistant { text } = &mut self.items[at].body {
             let kept: Vec<_> = text.lines().filter(|l| !says_met(l)).collect();
             *text = kept.join("\n").trim_end().to_owned();
-            self.dirty.insert(at);
+            self.touch(at);
         }
     }
 
@@ -1294,15 +1305,14 @@ impl Session {
             && text.trim() == error.trim()
         {
             text.clear();
-            self.dirty.insert(index);
-            self.revision += 1;
-            self.changed.insert(index, self.revision);
+            self.touch(index);
         }
     }
 
     fn close_open_tools(&mut self, status: ToolStatus) {
         // Those go on, with everything below them.
         let mut busy: HashSet<String> = self.tasks.iter().map(|t| t.id.clone()).collect();
+        let mut stopped = Vec::new();
         for (index, item) in self.items.iter_mut().enumerate() {
             if item.parent.as_ref().is_some_and(|p| busy.contains(p)) {
                 busy.insert(item.id.clone());
@@ -1312,14 +1322,20 @@ impl Session {
                 && !busy.contains(&item.id)
             {
                 tool.status = status;
-                self.dirty.insert(index);
-                self.revision += 1;
-                self.changed.insert(index, self.revision);
+                stopped.push(index);
             }
+        }
+        for index in stopped {
+            self.touch(index);
         }
     }
 
     fn touch(&mut self, index: usize) {
+        self.untold.changed(index);
+        self.note(index);
+    }
+
+    fn note(&mut self, index: usize) {
         self.dirty.insert(index);
         self.revision += 1;
         self.changed.insert(index, self.revision);
@@ -1363,16 +1379,14 @@ impl Session {
                 self.touch(index);
             }
             Event::Delta { id, channel, text } => {
-                let index = match self.index.get(&id) {
-                    Some(index) => *index,
+                let known = self.index.get(&id).copied();
+                let index = match known {
+                    Some(index) => index,
                     None => {
+                        let text = String::new();
                         let body = match channel {
-                            Channel::Assistant => Body::Assistant {
-                                text: String::new(),
-                            },
-                            Channel::Thought => Body::Thought {
-                                text: String::new(),
-                            },
+                            Channel::Assistant => Body::Assistant { text },
+                            Channel::Thought => Body::Thought { text },
                             Channel::ToolOutput => return,
                         };
                         self.index.insert(id.clone(), self.items.len());
@@ -1383,20 +1397,16 @@ impl Session {
                 let now = millis();
                 let item = &mut self.items[index];
                 item.updated = now;
-                if item.started == 0 {
+                let first = item.started == 0;
+                if first {
                     item.started = now;
                 }
-                match &mut item.body {
-                    Body::Assistant { text: t }
-                    | Body::Thought { text: t }
-                    | Body::User(Prompt { text: t, .. }) => t.push_str(&text),
-                    Body::Tool(tool) => {
-                        tool.output.push_str(&text);
-                        cut(&mut tool.output);
-                    }
-                    Body::Notice { .. } => {}
+                add(&mut item.body, &text);
+                if known.is_none() || first {
+                    return self.touch(index);
                 }
-                self.touch(index);
+                self.untold.grown(index, &text);
+                self.note(index);
             }
             Event::Plan { entries } => {
                 self.plan = entries;
@@ -1464,6 +1474,20 @@ fn user_item(prompt: &Prompt) -> Event {
         format!("user-{}", uuid::Uuid::new_v4()),
         Body::User(prompt.clone()),
     )
+}
+
+/// What an agent says bit by bit.
+fn add(body: &mut Body, more: &str) {
+    match body {
+        Body::Assistant { text } | Body::Thought { text } | Body::User(Prompt { text, .. }) => {
+            text.push_str(more)
+        }
+        Body::Tool(tool) => {
+            tool.output.push_str(more);
+            cut(&mut tool.output);
+        }
+        Body::Notice { .. } => {}
+    }
 }
 
 /// Drops the middle of a long output: how it began and how it ended is what matters.
@@ -1654,6 +1678,62 @@ mod tests {
         );
         assert_eq!(again.plan.len(), 1);
         assert_eq!(again.state(), State::Ready);
+    }
+
+    /// What was sent, as it arrives on another computer.
+    fn sent(update: Update) -> Update {
+        serde_json::from_str(&serde_json::to_string(&update).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_copy_follows_its_original() {
+        let mut f = fixture();
+        let mut copy = Session::copy(sent(f.session.everything()));
+        let delta = |id: &str, channel, text: &str| Event::Delta {
+            id: id.into(),
+            channel,
+            text: text.into(),
+        };
+        let shell = |status| {
+            let tool = Tool {
+                name: "Shell".into(),
+                status,
+                ..Tool::default()
+            };
+            Event::item("t", Body::Tool(tool))
+        };
+        let long = "é".repeat(MAX_TOOL_OUTPUT / 3);
+        let steps = [
+            vec![delta("a", Channel::Assistant, "Hel")],
+            vec![delta("a", Channel::Assistant, "lo"), delta("a", Channel::Assistant, "!")],
+            vec![shell(ToolStatus::Running), delta("t", Channel::ToolOutput, "one")],
+            vec![delta("t", Channel::ToolOutput, &long)],
+            // The middle of it is dropped on both sides in the same way.
+            vec![delta("t", Channel::ToolOutput, &long)],
+            vec![command("r", "ls"), delta("a", Channel::Assistant, " again")],
+            vec![Event::RequestClosed { id: "r".into() }],
+            vec![Event::Status { text: "busy".into() }],
+            vec![Event::TurnEnded { end: TurnEnd::Failed("no".into()) }],
+        ];
+        for events in steps {
+            for event in events {
+                f.apply(event);
+            }
+            let update = f.session.update().expect("something has changed");
+            assert!(copy.follow(sent(update)));
+            assert_eq!(copy.items, f.session.items);
+            assert_eq!(copy.everything(), f.session.everything());
+            assert_eq!(copy.state(), f.session.state());
+            assert!(f.session.update().is_none(), "it is told once");
+        }
+        assert!(copy.is_live());
+        // One that missed something says so, and starts over with everything.
+        let mut late = Session::copy(Session::new(SessionMeta::default()).everything());
+        f.apply(delta("a", Channel::Assistant, " more"));
+        assert!(!late.follow(f.session.update().unwrap()));
+        assert!(late.follow(sent(f.session.everything())));
+        assert_eq!(late.items, f.session.items);
+        assert_eq!(late.item("t"), f.session.item("t"));
     }
 
     #[test]

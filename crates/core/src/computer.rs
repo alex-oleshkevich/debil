@@ -155,6 +155,10 @@ impl Computer {
         format!("{}\n\n{reason} {stop}", card(args).title)
     }
 
+    pub fn is_on(&self) -> bool {
+        self.state().on
+    }
+
     /// Takes effect at once, also for agents that are at work.
     pub fn switch(&self, on: bool) {
         let mut state = self.state();

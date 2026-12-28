@@ -15,6 +15,7 @@ use alacritty_terminal::term::{Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use debil_core::assist;
+use debil_core::doings::Doing;
 use debil_core::event::Level;
 use debil_core::tui::keys::{Held, mouse_bytes};
 use debil_core::tui::{self, Proxy, screen};
@@ -1410,7 +1411,7 @@ impl Render for Terminal {
                             if let Some(line) = this.entered() {
                                 let dir = this.dir.clone();
                                 this.model
-                                    .update(cx, |model, _| model.doings.ran(&dir, &line));
+                                    .update(cx, |model, _| model.did(Doing::ran(&dir, &line)));
                             }
                         }
                         "enter" => {}

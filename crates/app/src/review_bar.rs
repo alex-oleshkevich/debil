@@ -9,6 +9,7 @@ use crate::{NextChange, PreviousChange};
 use debil_core::diff::{self, Part, Place};
 use debil_core::event::Level;
 use debil_core::git;
+use debil_core::server::Do;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::diff::{DiffFile, DiffFileStatus};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
@@ -129,9 +130,9 @@ impl ReviewBar {
             return;
         };
         let (id, dir) = (self.id.clone(), file.dir.clone());
-        self.model.update(cx, |model, cx| match keep {
-            true => model.accept_some(&id, &dir, Taken::Part(part), cx),
-            false => model.put_back(&id, Back::Part(dir, part), cx),
+        self.model.update(cx, |model, _| match keep {
+            true => model.to(&id, Do::AcceptSome(dir, Taken::Part(part))),
+            false => model.to(&id, Do::PutBack(Back::Part(dir, part))),
         });
     }
 
@@ -200,7 +201,7 @@ impl ReviewBar {
                     shown: tree.clone(),
                     paths: names.clone(),
                 };
-                model.update(cx, |model, cx| model.put_back(&id, what, cx))
+                model.update(cx, |model, _| model.to(&id, Do::PutBack(what)))
             },
         );
     }
@@ -295,8 +296,8 @@ impl ReviewBar {
                                     };
                                     let what = Taken::Files(file.tree.clone(), file.names.clone());
                                     let (id, dir) = (this.id.clone(), file.dir.clone());
-                                    this.model.update(cx, |model, cx| {
-                                        model.accept_some(&id, &dir, what, cx)
+                                    this.model.update(cx, |model, _| {
+                                        model.to(&id, Do::AcceptSome(dir, what))
                                     });
                                 })
                             }),
