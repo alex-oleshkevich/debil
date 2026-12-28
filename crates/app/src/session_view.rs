@@ -293,9 +293,21 @@ impl SessionView {
     ) {
         let prompt = prompt.into();
         // The message box is behind a panel that takes the whole width.
-        self.pane_full = false;
+        self.uncover(window, cx);
         self.composer
             .update(cx, |composer, cx| composer.insert(prompt, window, cx));
+    }
+
+    /// Whether the panels leave room for the conversation.
+    pub fn chat_shown(&self) -> bool {
+        let covered = self.pane_full || self.narrow.is_some() || self.tight();
+        self.side || self.pane.is_none() || self.pane_hidden() || !covered
+    }
+
+    /// Whether this panel can be seen.
+    pub fn shows(&self, kind: Kind, cx: &App) -> bool {
+        let pane = self.pane.as_ref().filter(|_| !self.pane_hidden());
+        pane.is_some_and(|pane| pane.read(cx).shows(kind, cx))
     }
 
     /// Beside other sessions there may be no room for the conversation and the pane.
@@ -516,7 +528,7 @@ impl SessionView {
         self.pane_offered = false;
         self.pane_full = false;
         let pane = self.pane(cx);
-        if self.pane_open && pane.read(cx).active().is_none() {
+        if self.pane_open {
             pane.update(cx, |pane, cx| pane.restore(window, cx));
         }
         let open = self.pane_open;
@@ -529,7 +541,51 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Opens the pane on one of its tabs.
+    /// Makes room for the conversation again.
+    fn uncover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.pane_full) {
+            return;
+        }
+        if let Some(pane) = self.pane.clone() {
+            // This may come from a panel.
+            window.defer(cx, move |window, cx| {
+                pane.update(cx, |pane, cx| pane.unzoom(window, cx));
+            });
+        }
+        cx.notify();
+    }
+
+    /// Gives the panels the room of the conversation, or takes it back.
+    pub fn toggle_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_shown() {
+            let pane = self.pane(cx);
+            pane.update(cx, |pane, cx| pane.restore(window, cx));
+            (self.pane_open, self.pane_offered) = (true, false);
+            self.pane_full = true;
+            pane.update(cx, |pane, cx| pane.focus(window, cx));
+        } else {
+            self.uncover(window, cx);
+            // There is only room for one of them.
+            self.pane_open = self.chat_shown();
+            self.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn split_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_hidden() {
+            return self.toggle_pane(window, cx);
+        }
+        self.pane(cx)
+            .update(cx, |pane, cx| pane.split_front(window, cx));
+    }
+
+    pub fn reset_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane(cx).update(cx, |pane, cx| pane.reset(window, cx));
+        self.pane_full = false;
+        cx.notify();
+    }
+
     /// Opens the browser when the agent opened a page there, without taking the place of
     /// another tab or the keyboard.
     fn show_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -567,10 +623,7 @@ impl SessionView {
         if number == std::mem::replace(&mut self.app, number) || self.side {
             return;
         }
-        let front = !self.pane_open && !self.tight() && self.narrow.is_none();
-        self.pane(cx).update(cx, |pane, cx| pane.offer_app(front, window, cx));
-        self.pane_open |= front;
-        cx.notify();
+        self.offer(Kind::TerminalApp, window, cx);
     }
 
     pub fn show(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
@@ -581,16 +634,21 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Shows the tab, or hides the pane if that tab is in front already.
+    /// Shows the tab, or hides it if it is in front already: only its group if there are more.
     pub fn toggle_tab(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         let front = self.pane_open
             && self
                 .pane
                 .as_ref()
-                .is_some_and(|p| p.read(cx).active() == Some(kind));
+                .is_some_and(|p| p.read(cx).shows(kind, cx));
         if front {
-            self.pane_open = false;
-            self.focus(window, cx);
+            let hidden = self
+                .pane(cx)
+                .update(cx, |pane, cx| pane.hide(kind, window, cx));
+            self.pane_open = hidden;
+            if self.chat_shown() {
+                self.focus(window, cx);
+            }
             cx.notify();
         } else {
             self.show(kind, window, cx);
@@ -2796,7 +2854,9 @@ impl SessionView {
         };
         let backend = model.shown_backend(&session.meta);
         let agent = model.worker(&session.meta);
+        let left = model.settings.agent_left;
         let place = workspace_name(session.meta.project());
+        let beside = self.pane_open && !self.tight() && self.narrow.is_none();
         let parent = session.meta.parent.clone();
         let p = palette(cx);
         let (shell, id) = (self.shell.clone(), self.id.clone());
@@ -2847,15 +2907,18 @@ impl SessionView {
                         }
                     })),
             )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .pl_1()
-                    .gap(px(6.))
-                    .text_color(p.soft)
-                    .child(Icon::new(IconName::Folder).small())
-                    .child(visible(&place)),
-            )
+            // Beside panels the title needs the room, and the folder is at the top of the window.
+            .when(!beside, |this| {
+                this.child(
+                    h_flex()
+                        .flex_none()
+                        .pl_1()
+                        .gap(px(6.))
+                        .text_color(p.soft)
+                        .child(Icon::new(IconName::Folder).small())
+                        .child(visible(&place)),
+                )
+            })
             .child(div().flex_1())
             .children(self.servers(cx))
             .child(self.outline(cx))
@@ -2867,14 +2930,15 @@ impl SessionView {
                         Shell::session_menu(menu, shell.clone(), &id, window, cx)
                     }),
             )
-            .when(self.pane_hidden(), |this| {
-                this.child(
-                    quiet("open-pane", cx)
-                        .icon(IconName::PanelRight)
-                        .tooltip_with_action("Details", &TogglePane, None)
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_pane(window, cx))),
-                )
-            })
+            .child(
+                quiet("open-pane", cx)
+                    .icon(match left {
+                        true => IconName::PanelRight,
+                        false => IconName::PanelLeft,
+                    })
+                    .tooltip_with_action("Panels", &TogglePane, None)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_pane(window, cx))),
+            )
             .into_any_element()
     }
 }
@@ -3554,7 +3618,7 @@ impl Render for SessionView {
         // The overview beside the conversation has these already.
         let overview = !self.pane_hidden()
             && !self.tight()
-            && (self.pane.as_ref()).is_some_and(|p| p.read(cx).active() == Some(Kind::Overview));
+            && (self.pane.as_ref()).is_some_and(|p| p.read(cx).alone(Kind::Overview, cx));
         if !plan.is_empty() && !overview {
             tray.push(self.tasks(&plan, cx));
         }
@@ -3667,40 +3731,42 @@ impl Render for SessionView {
             .pane
             .clone()
             .filter(|_| !self.pane_hidden() && !self.side);
-        let pane_width = if overview {
-            320.
-        } else {
-            f32::from(self.width.get()) * 0.5
-        };
+        let left = self.model.read(cx).settings.agent_left;
         let all = match pane {
             None => main.into_any_element(),
-            Some(pane) if self.pane_full || self.narrow.is_some() || self.tight() => {
-                pane.into_any_element()
-            }
-            // Files and pages need more room than the overview.
-            Some(pane) => h_resizable(if overview {
-                "session-overview"
-            } else {
-                "session-split"
-            })
-            .child(
-                resizable_panel()
+            Some(pane) if !self.chat_shown() => pane.into_any_element(),
+            Some(pane) => {
+                // Files and pages need more room than the overview, so then it is the
+                // conversation that keeps its width.
+                let chat = (f32::from(self.width.get()) * 0.3).clamp(380., 560.);
+                let chat = resizable_panel()
                     .size_range(px(340.)..px(4000.))
-                    .child(main),
-            )
-            .child(
-                resizable_panel()
-                    .size(px(pane_width))
+                    .when(!overview, |this| this.size(px(chat)).fixed());
+                let beside = resizable_panel()
                     .size_range(px(280.)..px(4000.))
-                    .child(
-                        div()
-                            .size_full()
-                            .border_l_1()
-                            .border_color(p.line)
-                            .child(pane),
-                    ),
-            )
-            .into_any_element(),
+                    .when(overview, |this| this.size(px(320.)).fixed());
+                let line = |part: AnyElement| {
+                    let edge = div().size_full().border_l_1().border_color(p.line);
+                    edge.child(part)
+                };
+                // Each arrangement remembers its own widths.
+                let id = match (overview, left) {
+                    (true, true) => "session-overview",
+                    (true, false) => "session-overview-right",
+                    (false, true) => "session-split",
+                    (false, false) => "session-split-right",
+                };
+                let group = h_resizable(id);
+                match left {
+                    true => group
+                        .child(chat.child(main))
+                        .child(beside.child(line(pane.into_any_element()))),
+                    false => group
+                        .child(beside.child(pane))
+                        .child(chat.child(line(main.into_any_element()))),
+                }
+                .into_any_element()
+            }
         };
         let (view, width) = (cx.weak_entity(), self.width.clone());
         let measure = canvas(

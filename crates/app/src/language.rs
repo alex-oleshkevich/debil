@@ -1161,6 +1161,7 @@ impl EditorView {
         let root = self.root.clone().unwrap_or_default();
         self.side = Side::Search;
         self.tree_open = true;
+        self.listing = true;
         self.hits.clear();
         self.found = Some(Found::Uses(word));
         self.searching = true;
@@ -1478,6 +1479,7 @@ impl EditorView {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.side = Side::Search;
                     this.tree_open = true;
+                    this.listing = true;
                     this.list_problems(cx);
                 }))
         });

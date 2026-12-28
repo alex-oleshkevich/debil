@@ -14,7 +14,6 @@ pub const MONO: &str = "JetBrains Mono";
 pub const COLUMN: Pixels = px(800.);
 pub const TITLE_BAR: Pixels = px(34.);
 pub const HEADER: Pixels = px(34.);
-pub const RAIL: Pixels = px(44.);
 pub const STATUS_BAR: Pixels = px(26.);
 
 /// They come with the app, so that it looks the same everywhere.
@@ -45,7 +44,7 @@ pub fn scaled(size: f32) -> Rems {
 /// Colours the kit has no name for.
 #[derive(Clone, Copy)]
 pub struct Palette {
-    /// Title bar, rail and status bar: the window itself.
+    /// Title bar and status bar: the window itself.
     pub chrome: Hsla,
     /// Where the work is.
     pub page: Hsla,
@@ -269,7 +268,7 @@ pub fn apply(settings: &Settings, window: &mut Window, cx: &mut App) {
         theme.focus_ring = false;
         // Over the end of the session list, where they hide nothing one works with.
         theme.notification.placement = Anchor::BottomLeft;
-        theme.notification.margins.left = RAIL + px(8.);
+        theme.notification.margins.left = px(8.);
         theme.notification.margins.bottom = STATUS_BAR + px(8.);
         theme.notification.width = px(272.);
         let mut code = (*theme.highlight_theme).clone();
