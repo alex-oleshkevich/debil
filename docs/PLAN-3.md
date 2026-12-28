@@ -37,6 +37,36 @@ Each one leaves an app that works, with all tests passing.
    of the person, and the server asks for them over the same connection.
 5. **Old sessions on servers** are copied over on the first connection. The copy here is only removed when the one there was read back.
 
+## Step 3 in detail
+
+**On the server**
+
+- One daemon for each person, `debil-server daemon`, in a session of its own (`setsid`) with a log file. It holds a lock, so there is never a second one.
+- It keeps its sessions in `server/` below the data folder, apart from those of a desktop app that the same person may use there.
+- The socket is in that folder, which only its user can open. `ssh … debil-server` connects to it, starts the daemon if there is none, and
+  carries lines to and fro.
+- **Versions.** The first line of the daemon says its version, the number of the protocol and whether it is needed. A front of another version lets
+  an idle daemon end and starts its own. One that is at work stays if it speaks the same protocol. Otherwise the person is told to wait.
+- **It stops by itself** after half an hour without windows, work, queued messages and automations that are switched on.
+- **ssh keys that are lent** come through a link that each new connection points to its own socket.
+- Several windows may be connected. Each gets everything; an answer goes only to the one that asked.
+- What happens without a window is kept: messages for the person wait for the next one, and a session is unread.
+
+**In the window**
+
+- `Client` knows which computer a session, a space or an automation is on, and sends each request there. `Model` sees one list.
+- The last known list of every server is kept here, so it can be seen without a connection.
+- At the start it connects to servers with sessions that are not done, but only if ssh needs no password. Otherwise the first click connects.
+- After a loss it tries again by itself. Meanwhile the session says that the agent goes on there.
+- **Nothing is done twice.** Requests have numbers, the server says which ones it got, and only the others are sent again. If the daemon was started
+  anew in between, a message comes back to the message box in place of being sent again.
+- On a new connection each session comes as it is now, and the transcripts that are open. That is simpler than sending what was missed, and cannot drift.
+- Keys go only to servers where a session of that agent is told to work, and stay in memory.
+- Pictures of a message are sent along. Those in a transcript there are fetched when they are shown.
+
+**Until step 5** old sessions on servers go on as they do now, with their transcripts here. Short questions, such as a commit message, stay
+bound to the connection.
+
 ## Kept
 
 - Every feature, ssh and containers, the paths such as `/ssh:me@server/home/me/app`, and the format of the sessions on disk.
