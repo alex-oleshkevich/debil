@@ -1543,7 +1543,6 @@ mod tests {
     use super::*;
     use crate::shell::{Page, Shell};
     use crate::{GoTo, SplitRight, ToggleAgentSide, ToggleChanges, ToggleConversation, ToggleSidebar};
-    use debil_core::session::Session;
     use debil_core::store::{SessionMeta, Store};
     // Of the kit there is one, too, which would find itself.
     use ::core::prelude::v1::test;
@@ -1571,18 +1570,18 @@ mod tests {
         if !saved.is_empty() {
             std::fs::write(&file, format!("{{\"one\": {saved}}}")).unwrap();
         }
+        // The server inside the app finds it when it starts.
+        let meta = SessionMeta {
+            id: "one".into(),
+            cwd: dir,
+            ..Default::default()
+        };
+        store.save_meta(&meta).unwrap();
         let config = folder.path().join("config");
         let model = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::keys::bind(&Default::default(), cx);
             cx.new(|cx| Model::new(store, config, cx))
-        });
-        model.update(cx, |model, _| {
-            model.sessions.push(Session::new(SessionMeta {
-                id: "one".into(),
-                cwd: dir,
-                ..Default::default()
-            }));
         });
         let mut shell = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
