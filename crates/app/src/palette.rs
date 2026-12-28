@@ -385,7 +385,7 @@ pub fn open(
         if matches!(list.link(&host), Some(Link::Away(_))) {
             let host = host.clone();
             let label = format!("Connect to {name}");
-            commands.push(entry(label, icon.clone(), move |shell, _, cx| {
+            commands.push(entry(label, icon, move |shell, _, cx| {
                 shell.model.read(cx).connect(&host)
             }));
         }

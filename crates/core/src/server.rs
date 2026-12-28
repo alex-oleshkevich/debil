@@ -674,12 +674,12 @@ impl Server {
             match window {
                 Some(id) => match self.windows.get(&id) {
                     Some(window) => drop(window.out.send(told)),
-                    None => self.keep(id, told),
+                    None => self.keep_for(id, told),
                 },
                 None if self.windows.is_empty() => {
                     use News::{Message, Refused, Unsent};
                     if let Told::News(Message(..) | Refused(..) | Unsent(..)) = told {
-                        self.keep(0, told);
+                        self.keep_for(0, told);
                     }
                 }
                 None => {
@@ -691,7 +691,7 @@ impl Server {
         }
     }
 
-    fn keep(&mut self, window: u64, told: Told) {
+    fn keep_for(&mut self, window: u64, told: Told) {
         self.kept.push((window, told));
         let extra = self.kept.len().saturating_sub(KEPT);
         self.kept.drain(..extra);
