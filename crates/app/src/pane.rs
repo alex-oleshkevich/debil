@@ -234,6 +234,8 @@ pub struct Pane {
     browser: Option<Entity<BrowserView>>,
     app: Option<Entity<TuiView>>,
     android: Option<Entity<AndroidView>>,
+    /// Whether an agent used the terminal app and the emulator when the tabs were told last.
+    used: [bool; 2],
     changes: Option<Entity<Changes>>,
     pull: Option<Entity<PullView>>,
     progress: Option<Entity<Progress>>,
@@ -280,6 +282,7 @@ impl Pane {
             browser: None,
             app: None,
             android: None,
+            used: [false; 2],
             changes: None,
             pull: None,
             progress: None,
@@ -387,6 +390,11 @@ impl Pane {
 
     pub fn is_empty(&self, cx: &App) -> bool {
         self.groups(cx).is_empty()
+    }
+
+    fn only_overview(&self, cx: &App) -> bool {
+        let mut panels = self.groups(cx).into_iter().flat_map(|group| group.panels);
+        panels.all(|id| self.kind_of(id, cx) == Some(Kind::Overview))
     }
 
     /// Whether the panel is in front in its group, and not behind one that fills the window.
@@ -976,11 +984,28 @@ impl Pane {
 
     /// Whether the agent has its hands on what the panel shows.
     pub fn is_used(&self, kind: Kind, cx: &App) -> bool {
-        let look = match kind {
-            Kind::TerminalApp => self.model.read(cx).tui.look(&self.id),
-            _ => None,
-        };
-        look.is_some_and(|look| look.used && !look.taken && look.end.is_none())
+        let model = self.model.read(cx);
+        match kind {
+            Kind::TerminalApp => {
+                let works = || model.session(&self.id).is_some_and(|s| s.is_working());
+                let look = model.tui.look(&self.id);
+                look.is_some_and(|look| look.used && !look.taken && look.end.is_none()) && works()
+            }
+            Kind::Android => {
+                let screen = model.android.screen(&self.id);
+                screen.is_some_and(|screen| screen.used && !screen.taken)
+            }
+            _ => false,
+        }
+    }
+
+    /// Draws the tabs again if an agent began to use something or is done with it. The screens
+    /// change many times in a second, and mostly in nothing that the tabs show.
+    pub fn sign_used(&mut self, cx: &mut Context<Self>) {
+        let now = [Kind::TerminalApp, Kind::Android].map(|kind| self.is_used(kind, cx));
+        if std::mem::replace(&mut self.used, now) != now {
+            cx.notify();
+        }
     }
 
     /// The files of the session. They are also behind the column on the left, the tests and the
@@ -1047,11 +1072,13 @@ impl Pane {
         self.android.get_or_insert_with(new).clone()
     }
 
-    /// Adds the tab of something an agent began to use. In front only if the pane was not in use.
+    /// Adds the tab of something an agent began to use. In front only if the pane was not in use,
+    /// or if nothing but the overview is there and it is a screen to watch.
     pub fn offer(&mut self, kind: Kind, front: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.build(kind, window, cx);
         self.dock(window, cx);
-        let front = front || self.is_empty(cx);
+        let screen = matches!(kind, Kind::Browser | Kind::TerminalApp | Kind::Android);
+        let front = front || self.is_empty(cx) || screen && self.only_overview(cx);
         self.place(kind, front, window, cx);
         cx.notify();
     }
@@ -1756,6 +1783,22 @@ mod tests {
         bench.act(|pane, window, cx| pane.offer(Android, false, window, cx));
         assert_eq!(bench.groups(), [vec![Overview], vec![Changes, Android]]);
         assert!(bench.writing());
+    }
+
+    #[gpui_kit::test]
+    fn what_an_agent_opens_is_seen_beside_the_overview_alone(cx: &mut TestAppContext) {
+        let mut bench = bench("", cx);
+        bench.act(|pane, window, cx| pane.pick(Overview, window, cx));
+        assert_eq!(bench.groups(), [[Overview]]);
+        bench
+            .view
+            .update_in(bench.cx, |view, window, cx| view.focus(window, cx));
+        bench.act(|pane, window, cx| pane.offer(Android, false, window, cx));
+        assert_eq!(bench.groups(), [[Android, Overview]]);
+        assert!(bench.writing());
+        // Now there is something to look at, which stays in front.
+        bench.act(|pane, window, cx| pane.offer(TerminalApp, false, window, cx));
+        assert_eq!(bench.groups(), [[Android, Overview, TerminalApp]]);
     }
 
     #[gpui_kit::test]
