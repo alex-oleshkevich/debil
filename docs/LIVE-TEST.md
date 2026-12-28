@@ -34,7 +34,7 @@ The button "+" beside a line of the diff covers about 5 pixels of the code. It i
 
 ## Second plan, 26 December 2026
 
-The six stages of [PLAN-2.md](PLAN-2.md): the normal way and the ways each can fail, in the real window with screenshots. X11 (Xvfb with a software
+The six stages of [PLAN-2.md](history/PLAN-2.md): the normal way and the ways each can fail, in the real window with screenshots. X11 (Xvfb with a software
 renderer), debug builds; computer use also on GNOME Shell 48 under Wayland, in a container without a graphics card. **The agents were scripted
 models**: this tests the program, not how well a model works. Two other models read the whole change twice before.
 
@@ -210,7 +210,7 @@ list of Quick Review was empty until the model picker had been opened once.
 
 Linux, X11 (Xvfb with a software renderer), release build. Everything went through the real window
 with injected mouse and keyboard input, against a small git repository. The numbered steps are those agreed in
-[GRILLING.md](GRILLING.md).
+[GRILLING.md](history/GRILLING.md).
 
 The app was rebuilt many times on the way, because the test found bugs. At the end the steps were repeated on the last
 two builds, which differ only in when transcript rows are saved and in the label "Stopped". Two parts were seen only on
