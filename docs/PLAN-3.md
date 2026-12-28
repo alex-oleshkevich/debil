@@ -1,11 +1,11 @@
 # Third plan: the core is a server
 
 Asked for on 2026-12-27: remote work built into the core, and a local folder is the same thing with the server in the same process.
-**Approved on 2026-12-27. Step 1 is being made in the branch `core-server`.**
+**Approved on 2026-12-27. Step 1 is done: `crates/core/src/server.rs` and what is below it. Step 2 is next.**
 
 ## Today
 
-- The window owns the sessions: `Model` keeps the list, the queue, approvals and transcripts, also of sessions on a server.
+- Before step 1 the window owned the sessions: `Model` kept the list, the queue, approvals and transcripts, also of sessions on a server.
 - `debil-server` runs agents and answers calls about files and git. It ends with the ssh connection, and a turn ends with it.
 - Local work takes another way. About 60 functions begin with "is this path on a server?" and otherwise touch the disk directly.
 - So some things work on this computer only: the tab for tests, and the browser, terminal app, emulator and debugger as tools of an agent.
@@ -27,7 +27,8 @@ window ── Client ──┬── channel in the process ── Server   (thi
 Each one leaves an app that works, with all tests passing.
 
 1. **Sessions move into the server.** `Session` stays as it is. The window sends requests in place of changing it, and applies the same events
-   to its copy. Only the way inside the process exists at first.
+   to its copy. Only the way inside the process exists at first. **Done.** With `DEBIL_LINES=1` the app sends every request and answer as a line of
+   JSON, as it will to another computer.
 2. **One way to files, git, search and pull requests.** The question "is this path on a server?" is asked in one place, by the client.
 3. **The server on another computer keeps running.** It has a socket only its user can open, and `ssh` starts a small program that connects to it.
    Transcripts live there. The window says which event it saw last and gets the rest. Every request has a number, so nothing is done twice.
