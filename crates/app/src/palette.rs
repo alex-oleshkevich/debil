@@ -390,8 +390,8 @@ pub fn open(
             }));
         }
         let label = format!("Take the sessions on {name} out of the list, they stay there");
-        commands.push(entry(label, icon, move |shell, _, cx| {
-            shell.model.read(cx).forget_server(&host)
+        commands.push(entry(label, icon, move |shell, window, cx| {
+            shell.forget_server(&host, window, cx)
         }));
     }
     let mut sessions: Vec<_> = list.sessions.iter().filter(|s| !s.meta.archived).collect();
