@@ -356,6 +356,8 @@ fn own_keys() -> Vec<KeyBinding> {
         keys.push(KeyBinding::new("alt-right", PageForward, Some(place)));
     }
     keys.extend(shell_keys.map(|key| KeyBinding::new(key, NoAction, Some("Terminal"))));
+    // Help, Tab and a new line in many programs. The palette has another key.
+    keys.extend(["f1", "ctrl-i", "ctrl-j"].map(|key| KeyBinding::new(key, NoAction, Some("TerminalApp"))));
     let places = [
         cmd!("1"),
         cmd!("2"),

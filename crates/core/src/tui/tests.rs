@@ -91,6 +91,27 @@ async fn an_agent_sees_and_uses_a_program() {
     assert!(hub.failure("s").is_some());
 }
 
+/// It thinks for a while about each key, as programs do that wait for a double click.
+const SLOW: &str = r#"stty -echo -icanon; echo ready
+while :; do IFS= read -rn1 key; [ "$key" = q ] && exit 0; sleep 0.5; printf '<%q>' "$key"; done"#;
+
+#[tokio::test]
+async fn an_answer_shows_what_the_last_key_did() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("slow.sh"), SLOW).unwrap();
+    let hub = Hub::new();
+    let number = begin(&hub, dir.path(), "bash slow.sh", true).await.unwrap();
+    hub.act("s", number, &json!({ "action": "wait", "text": "ready" })).await.unwrap();
+    let press = async |keys: &[&str]| hub.act("s", number, &json!({ "action": "keys", "keys": keys })).await;
+    let seen = press(&["a"]).await.unwrap();
+    assert!(seen.contains("<a>") && seen.contains("dark background"), "{seen}");
+    let begun = Instant::now();
+    press(&["Escape", "b"]).await.unwrap();
+    assert!(begun.elapsed() > Duration::from_millis(900), "b came right after Escape");
+    let seen = press(&["q", "Escape", "c"]).await.unwrap();
+    assert!(seen.starts_with("The program ended before") && seen.contains("<b>"), "{seen}");
+}
+
 #[tokio::test]
 async fn a_program_that_is_missing_floods_or_hangs() {
     let dir = tempfile::tempdir().unwrap();

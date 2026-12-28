@@ -405,7 +405,12 @@ impl TuiView {
                         .text_color(if bad { p.red } else { p.soft })
                         .child(words),
                 )
-                .children(help.map(|text| div().min_w_0().truncate().text_color(p.text).child(text)))
+                .children(help.map(|text| {
+                    let mut help = div().min_w_0().truncate().text_color(p.text).child(text);
+                    // The words before it matter more where there is no room for both.
+                    help.style().flex_shrink = Some(100.);
+                    help
+                }))
                 .child(div().flex_1())
                 .child(
                     quiet("app-to-chat", cx)
