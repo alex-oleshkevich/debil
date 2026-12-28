@@ -32,6 +32,7 @@ pub struct TuiView {
     kept: Option<String>,
     /// Text on the screen is selected.
     chosen: bool,
+    needs_shift: bool,
     /// There is more room beside a screen than below it.
     wide: bool,
     failed: Option<String>,
@@ -107,6 +108,7 @@ impl TuiView {
             light: !cx.theme().is_dark(),
             kept: None,
             chosen: false,
+            needs_shift: false,
             wide: false,
             failed: None,
             _screen: screen,
@@ -158,7 +160,8 @@ impl TuiView {
         if new {
             self.failed = None;
             // Not under the hands of somebody who writes the next one.
-            if !self.command.focus_handle(cx).is_focused(window) {
+            let empty = self.command.read(cx).value().trim().is_empty();
+            if empty || !self.command.focus_handle(cx).is_focused(window) {
                 let command = look.command.clone();
                 self.command.update(cx, |input, cx| input.set_value(command, window, cx));
             }
@@ -176,8 +179,10 @@ impl TuiView {
                 };
                 let terminal = cx.new(new);
                 cx.observe(&terminal, |this, terminal, cx| {
-                    let chosen = terminal.read(cx).has_selection();
-                    if std::mem::replace(&mut this.chosen, chosen) != chosen {
+                    let terminal = terminal.read(cx);
+                    let now = (terminal.has_selection(), terminal.needs_shift());
+                    if (this.chosen, this.needs_shift) != now {
+                        (this.chosen, this.needs_shift) = now;
                         cx.notify();
                     }
                 })
@@ -334,8 +339,13 @@ impl TuiView {
         let compares = self.kept.is_some();
         let terminal = self.terminal.as_ref();
         let some = terminal.is_some();
+        // The background is told where it is not the one of the window.
+        let label = match light == cx.theme().is_dark() {
+            true => format!("{now}, {}", shade(light)),
+            false => now.to_string(),
+        };
         quiet("app-size", cx)
-            .label(now.to_string())
+            .label(label)
             .dropdown_caret(true)
             .tooltip("Size and background of the screen, and comparing")
             .dropdown_menu(move |mut menu, _, cx| {
@@ -368,10 +378,11 @@ impl TuiView {
         let (p, look) = (palette(cx), self.look.as_ref()?);
         let bad = look.end.as_ref().is_some_and(|end| end != "Ended with code 0" && !end.starts_with("Stopped"));
         let here = self.terminal.as_ref().is_some_and(|terminal| terminal.read(cx).has_focus(window));
-        let words = match &look.end {
-            None => "Running".into(),
-            Some(end) if here => format!("{end}. Press Enter to run it again"),
-            Some(end) => end.clone(),
+        let words = look.end.clone().unwrap_or_else(|| "Running".into());
+        let help = match &look.end {
+            Some(_) if here => Some("Press Enter to run it again"),
+            None if self.needs_shift => Some("Hold Shift to select text"),
+            _ => None,
         };
         Some(
             h_flex()
@@ -389,12 +400,13 @@ impl TuiView {
                 .children(look.end.is_none().then(|| dot(p.green)))
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_color(if bad { p.red } else { p.soft })
                         .child(words),
                 )
+                .children(help.map(|text| div().min_w_0().truncate().text_color(p.text).child(text)))
+                .child(div().flex_1())
                 .child(
                     quiet("app-to-chat", cx)
                         .xsmall()
