@@ -1870,7 +1870,10 @@ impl EditorView {
         }
         match self.open.is_empty() {
             // The panels know which tab comes next, and give it the keyboard.
-            _ if self.compact => self.tell(Around::Closed(file.path), cx),
+            _ if self.compact => {
+                self.reveal(cx);
+                self.tell(Around::Closed(file.path), cx)
+            }
             true => self.focus.focus(window, cx),
             false => self.go_to(None, window, cx),
         }
