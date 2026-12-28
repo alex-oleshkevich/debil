@@ -217,7 +217,8 @@ fn replaced(
         };
         // If none of the keys works in the terminal, the new one does not either.
         let left = |old: &KeyBinding| {
-            own.iter().any(|b| is_no_action(b.action()) && b.keystrokes() == old.keystrokes())
+            let there = |b: &KeyBinding| b.predicate().is_some_and(|place| place.to_string() == "Terminal");
+            own.iter().any(|b| is_no_action(b.action()) && there(b) && b.keystrokes() == old.keystrokes())
         };
         let shell = own.iter().filter(|b| is_of(b, name)).all(left);
         own.retain(|b| !is_of(b, name));

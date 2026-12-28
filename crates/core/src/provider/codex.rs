@@ -10,7 +10,7 @@ use crate::rpc::{Message, Rpc};
 use crate::rules;
 use crate::store::Team;
 use anyhow::{Result, anyhow, bail};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -80,6 +80,20 @@ fn tool_limits(rules: &[rules::Rule]) -> ToolLimits {
         limits.servers.entry(server.into()).or_default().push(set);
     }
     limits
+}
+
+/// Narrows a server that Codex knows itself. A list of tools here takes the place of its own.
+fn narrow(changes: &mut Map<String, Value>, known: &Map<String, Value>, name: &str, limits: &[(String, Value)]) {
+    for (key, value) in limits {
+        let place = changes.entry(format!("mcp_servers.{name}.{key}"));
+        match value {
+            Value::Array(more) => {
+                let list = place.or_insert_with(|| json!(known[name][key].as_array().cloned().unwrap_or_default()));
+                list.as_array_mut().expect("a list").extend(more.iter().cloned());
+            }
+            _ => *place.or_insert(Value::Null) = value.clone(),
+        }
+    }
 }
 
 struct Policy {
@@ -304,28 +318,45 @@ async fn open_thread(
     if !guide.is_empty() {
         params["developerInstructions"] = json!(guide);
     }
-    let mut changes = serde_json::Map::new();
+    let mut changes = Map::new();
     let limits = tool_limits(&spec.rules.for_project(&spec.project));
-    let mut names: Vec<String> = Vec::new();
-    if spec.clean || spec.short || !limits.servers.is_empty() {
-        let config = rpc
+    let ours = spec.servers().0;
+    let mut known = Map::new();
+    let shared = ours.iter().any(|server| server.name != crate::bridge::NAME);
+    if spec.clean || spec.short || shared || !limits.servers.is_empty() {
+        let mut config = rpc
             .call("config/read", json!({ "cwd": spec.cwd }), START)
             .await?;
-        let servers = config["config"]["mcp_servers"].as_object();
-        names.extend(servers.into_iter().flatten().map(|(name, _)| name.clone()));
+        if let Value::Object(servers) = config["config"]["mcp_servers"].take() {
+            known = servers;
+        }
     }
     if spec.clean || spec.short {
-        let off = names.iter();
+        let off = known.keys();
         changes.extend(off.map(|name| (format!("mcp_servers.{name}.enabled"), json!(false))));
     }
     // A server that Codex does not know must not be mentioned.
-    for name in &names {
-        for (key, value) in limits.servers.get(name).into_iter().flatten() {
-            changes.insert(format!("mcp_servers.{name}.{key}"), value.clone());
-        }
+    let limits_of = |name: &str| limits.servers.get(name).map_or(&[][..], Vec::as_slice);
+    for name in known.keys() {
+        narrow(&mut changes, &known, name, limits_of(name));
     }
-    for server in spec.servers().0 {
+    for server in ours {
+        let key = server_key(&server.name);
         let c = server.config;
+        // Codex merges both, and does not start with one that has a command and an address.
+        let clash = known.get(&key).is_some_and(|own| {
+            let given = |field: &str| own[field].as_str().is_some_and(|text| !text.is_empty());
+            given(if c.url.is_empty() { "url" } else { "command" })
+        });
+        if clash {
+            if key != server.name {
+                narrow(&mut changes, &known, &key, limits_of(&server.name));
+            }
+            if !c.disabled_tools.is_empty() {
+                narrow(&mut changes, &known, &key, &[("disabled_tools".into(), json!(c.disabled_tools))]);
+            }
+            continue;
+        }
         if c.sse {
             let text = format!(
                 "The MCP server {} is left out: Codex cannot use servers of the old SSE kind.",
@@ -360,7 +391,7 @@ async fn open_thread(
                 None => value["disabled_tools"] = json!([tool]),
             }
         }
-        changes.insert(format!("mcp_servers.{}", server_key(&server.name)), value);
+        changes.insert(format!("mcp_servers.{key}"), value);
     }
     if !limits.unkept.is_empty() {
         io.send(Event::notice(

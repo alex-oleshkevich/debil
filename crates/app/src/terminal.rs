@@ -1477,7 +1477,7 @@ impl Render for Terminal {
             .group("terminal")
             .role(Role::Terminal)
             .aria_label("Terminal")
-            .key_context("Terminal")
+            .key_context(if self.stage.is_some() { "Terminal TerminalApp" } else { "Terminal" })
             .track_focus(&self.focus)
             .relative()
             .size_full()
