@@ -210,6 +210,7 @@ impl There {
                 },
                 Ok(To::Up(..)) => {}
                 Ok(To::Connect) => {
+                    self.host.try_again();
                     if self.link.is_none()
                         && let Some(error) = self.connect(false)
                     {

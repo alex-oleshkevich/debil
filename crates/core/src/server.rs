@@ -346,6 +346,8 @@ pub(crate) enum Heard {
     Left(u64),
     /// The second number is not 0 if somebody waits for the answer.
     Ask(u64, u64, Ask),
+    /// Somebody is connected, or is not any more. Not all of them have a window.
+    Connected(bool),
     /// Whether something would be lost if it were replaced by a newer one now.
     Needed(oneshot::Sender<bool>),
     End,
@@ -369,6 +371,7 @@ struct Server {
     automations: Vec<Automation>,
     doings: Doings,
     windows: HashMap<u64, Window>,
+    connections: usize,
     /// For windows that are not here now, and those for any with 0.
     kept: Vec<(u64, Told)>,
     /// Windows that want the transcript of a session.
@@ -453,6 +456,8 @@ pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
             None | Some(Heard::End) => break,
             Some(Heard::Came(window, open, out)) => server.welcome(window, open, out),
             Some(Heard::Left(window)) => drop(server.windows.remove(&window)),
+            Some(Heard::Connected(true)) => server.connections += 1,
+            Some(Heard::Connected(false)) => server.connections -= 1,
             Some(Heard::Needed(answer)) => drop(answer.send(server.is_busy())),
             Some(Heard::Ask(window, number, ask)) => {
                 let unanswered = server.unanswered.clone();
@@ -497,6 +502,7 @@ impl Server {
                 automations,
                 doings: Doings::default(),
                 windows: HashMap::new(),
+                connections: 0,
                 kept: vec![],
                 opening: vec![],
                 alone: Instant::now(),
@@ -612,6 +618,7 @@ impl Server {
     fn is_busy(&self) -> bool {
         let waits = |s: &Session| !s.meta.queue.is_empty() && !s.meta.queue_paused;
         !self.windows.is_empty()
+            || self.connections > 0
             || !self.copying.is_empty()
             || !self.reviewing.is_empty()
             || self.sessions.iter().any(|s| s.is_needed() || s.is_live() && waits(s))
