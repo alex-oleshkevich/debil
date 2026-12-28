@@ -149,6 +149,7 @@ pub(super) struct There {
     retry: Option<Instant>,
     pause: Duration,
     changed: bool,
+    saved: Instant,
 }
 
 impl There {
@@ -188,6 +189,7 @@ impl There {
                 retry: None,
                 pause: SOON,
                 changed: false,
+                saved: Instant::now(),
             };
             there.remember();
             // Without a question, so that nobody is asked for passwords when the app starts.
@@ -201,6 +203,10 @@ impl There {
 
     fn work(&mut self, inbox: &mpsc::Receiver<To>) {
         loop {
+            // While an agent writes, there is never a quiet moment.
+            if self.saved.elapsed() >= LOOK {
+                self.save();
+            }
             let pause = self.retry.map(|at| at.saturating_duration_since(Instant::now()));
             match inbox.recv_timeout(pause.unwrap_or(LOOK).min(LOOK)) {
                 Ok(To::Ask(number, wants, ask)) => self.ask(number, wants, ask),
@@ -283,6 +289,7 @@ impl There {
     }
 
     fn save(&mut self) {
+        self.saved = Instant::now();
         if !std::mem::take(&mut self.changed) {
             return;
         }
@@ -355,6 +362,7 @@ impl There {
     }
 
     fn lost(&mut self) {
+        self.save();
         self.link = None;
         self.joined = false;
         self.pause = SOON;
