@@ -51,8 +51,8 @@ pub enum ModelEvent {
     Transcript(String),
     /// A turn ended or a question came up.
     Attention(String),
-    /// What this message said is no longer so.
-    Over(String),
+    /// This computer is there again, and what was said about it before is no longer so.
+    Reached(Host, Vec<String>),
     /// The person has stopped the agent of this session.
     Halted(String),
     /// The files of this session changed on disk, or how much of them was looked at.
@@ -1139,9 +1139,8 @@ impl Model {
             }
             Told::Link(_, Link::Connecting) => {}
             Told::Link(host, Link::Connected) => {
-                for text in self.refused.remove(&host).unwrap_or_default() {
-                    cx.emit(ModelEvent::Over(text));
-                }
+                let said = self.refused.remove(&host).unwrap_or_default();
+                cx.emit(ModelEvent::Reached(host, said));
             }
             Told::Session { update, quiet } => {
                 let id = update.session.clone();
