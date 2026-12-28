@@ -778,6 +778,11 @@ fn two_windows_see_the_same(mut desk: Desk) {
     other.drop_connection();
     desk.to(&id, Do::Rename("One".into()));
     desk.until("the name", |d| d.sessions[&id].title() == "One");
+    // Whoever comes back is told what was told to it before.
+    other.tallies.clear();
+    other.client.connect(&host);
+    other.until("the name", |d| d.sessions[&id].title() == "One");
+    other.until("the counts", |d| d.tallies.contains_key(&id));
     assert_eq!(servers(desk.real.parent().unwrap()).len(), 1);
 }
 

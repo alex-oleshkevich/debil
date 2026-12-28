@@ -3548,6 +3548,9 @@ impl Render for SessionView {
         let implement = backend.is_some_and(|b: Backend| session.can_implement(b));
         let plan_file = session.meta.plan_file.clone();
         let empty = session.items.is_empty();
+        let missing = (self.model.read(cx).link_of(&self.id))
+            .filter(|(_, link)| empty && *link != Link::Connected)
+            .map(|(host, _)| visible(host.name()));
         let p = palette(cx);
 
         let transcript = MessageScroller::new(
@@ -3669,6 +3672,14 @@ impl Render for SessionView {
                         }
                     }))
                     .when(!empty, |this| this.child(transcript.size_full()))
+                    .children(missing.map(|name| {
+                        blank(
+                            IconName::Server,
+                            "The conversation is not here",
+                            format!("It is on {name} and shows up with the connection."),
+                            cx,
+                        )
+                    }))
                     .children(self.quote_button(cx)),
             )
             .child(dock);
