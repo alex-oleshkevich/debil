@@ -38,7 +38,7 @@ use tokio::sync::mpsc::UnboundedSender;
 pub const READY: &str = "debil-ready";
 
 /// What the app says.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Down {
     Call {

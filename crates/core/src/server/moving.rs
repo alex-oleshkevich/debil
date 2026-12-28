@@ -56,7 +56,7 @@ impl Server {
             return reply.give(self, Err("It did not arrive.".into()));
         };
         let mut session = Session::restore(meta, &self.store);
-        session.meta.space = Some(self.space_for(&session.meta.project().to_owned()));
+        session.meta.space = Some(self.space_for(session.meta.project()));
         session.save_meta(&self.store);
         if let Some(at) = known {
             self.sessions.0.remove(at).close();

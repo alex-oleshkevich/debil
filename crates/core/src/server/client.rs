@@ -104,7 +104,9 @@ impl Client {
         start(parts, heard, move || {
             let out = if lines { as_json(own) } else { own };
             let _ = asks.send(Heard::Came(OWN, None, out));
-        }, move || drop(done.send(())));
+        }, move || {
+            let _ = done.send(());
+        });
         let client = Self {
             here,
             lines,
@@ -213,6 +215,9 @@ impl Client {
                 having(&|known| known.spaces.iter().any(|s| s.id == *id))
             }
             Ask::Did(doing) => server_of(doing.place()).map_or(Way::Here, Way::Both),
+            // These are only sent to the one they are for.
+            Ask::Pack(_) | Ask::Adopt(_) | Ask::Moved(_) => Way::Here,
+            Ask::BringSpace(_) | Ask::LeaveSpaces(_) => Way::Here,
             Ask::Wrote(path) => server_of(path).map_or(Way::Here, Way::Both),
         }
     }
@@ -640,7 +645,9 @@ fn as_json(to: UnboundedSender<Told>) -> UnboundedSender<Told> {
     let (tx, mut rx) = unbounded_channel();
     spawn_local(async move {
         while let Some(message) = rx.recv().await {
-            turned(message).map(|message| to.send(message));
+            if let Some(message) = turned(message) {
+                let _ = to.send(message);
+            }
         }
     });
     tx

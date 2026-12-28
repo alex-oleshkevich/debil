@@ -110,6 +110,9 @@ fn wakes(what: &Do) -> bool {
     )
 }
 
+/// Rules by folder, and the folders that are trusted.
+type Lent = (BTreeMap<String, Vec<Rule>>, Vec<PathBuf>);
+
 struct Waiting {
     number: u64,
     wants: bool,
@@ -141,7 +144,7 @@ pub(super) struct There {
     spaces: Vec<Space>,
     automations: Vec<Automation>,
     keys: HashSet<String>,
-    lent: Option<(BTreeMap<String, Vec<Rule>>, Vec<PathBuf>)>,
+    lent: Option<Lent>,
     logins: HashMap<PathBuf, Instant>,
     retry: Option<Instant>,
     pause: Duration,
@@ -385,7 +388,7 @@ impl There {
                     waiting.retain(|w| !w.sent || w.number > got);
                 } else if known.is_some() {
                     // Some of it may have been done before the server ended.
-                    let (sent, new): (Vec<_>, _) = waiting.into_iter().partition(|w| w.sent);
+                    let (sent, new): (VecDeque<_>, _) = waiting.into_iter().partition(|w| w.sent);
                     waiting = new;
                     let error = format!(
                         "The server on {} was started anew. Look at what is done before you send it again.",

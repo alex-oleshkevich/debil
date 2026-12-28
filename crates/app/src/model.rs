@@ -11,7 +11,7 @@ use debil_core::computer::Computer;
 use debil_core::config::{self, Agent, Backend, Settings};
 use debil_core::customize::{self, Customizations, McpServer};
 use debil_core::doings::Doing;
-use debil_core::event::{Answer, Body, Event, Level, Mode, ModelInfo, Prompt, RequestKind};
+use debil_core::event::{Answer, Body, Level, Mode, ModelInfo, Prompt, RequestKind};
 use debil_core::host::{self, Host};
 use debil_core::oauth::{self, Login};
 use debil_core::provider;
