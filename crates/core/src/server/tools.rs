@@ -29,16 +29,16 @@ impl Server {
         });
     }
 
-    /// The same for what terminal apps draw.
-    pub(super) fn follow_apps(&self) {
-        let Some(hub) = &self.runtime.terminal_app else { return };
+    /// The same for what is drawn on the screens of terminal apps or shells.
+    pub(super) fn follow_screens(&self, which: fn(&Self) -> &Option<Arc<tui::Hub>>) {
+        let Some(hub) = which(self) else { return };
         let (me, mut changes) = (self.me.clone(), hub.watch_screens());
         spawn_local(async move {
             while changes.changed().await.is_ok() {
                 let Some(server) = me.upgrade() else { return };
                 let sent = {
                     let mut server = server.borrow_mut();
-                    let sent = server.tell_apps();
+                    let sent = server.tell_screens();
                     server.tell();
                     sent
                 };
@@ -50,19 +50,26 @@ impl Server {
     }
 
     /// Gives back how much there was to tell.
-    fn tell_apps(&mut self) -> usize {
-        let Some(hub) = self.runtime.terminal_app.clone().filter(|_| !self.windows.is_empty()) else {
+    fn tell_screens(&mut self) -> usize {
+        if self.windows.is_empty() {
             return 0;
-        };
-        let (all, mut sent) = (hub.sessions(), 0);
-        let closed = self.shown.extract_if(|id, _| !all.contains(id));
-        let closed = closed.map(|(id, _)| (None, Told::App(id, None)));
-        self.news.extend(closed);
-        for id in all {
-            if let Some((piece, known)) = hub.piece(&id, self.shown.get(&id)) {
-                sent += piece.size();
-                self.shown.insert(id.clone(), known);
-                self.news.push((None, Told::App(id, Some(Box::new(piece)))));
+        }
+        let mut sent = 0;
+        type Tell = fn(String, Option<Box<tui::Piece>>) -> Told;
+        for (hub, known, tell) in [
+            (&self.runtime.terminal_app, &mut self.shown, Told::App as Tell),
+            (&self.runtime.shells, &mut self.typed, Told::Shell),
+        ] {
+            let Some(hub) = hub else { continue };
+            let all = hub.sessions();
+            let closed = known.extract_if(|id, _| !all.contains(id));
+            self.news.extend(closed.map(|(id, _)| (None, tell(id, None))));
+            for id in all {
+                if let Some((piece, now)) = hub.piece(&id, known.get(&id)) {
+                    sent += piece.size();
+                    known.insert(id.clone(), now);
+                    self.news.push((None, tell(id, Some(Box::new(piece)))));
+                }
             }
         }
         sent
@@ -131,38 +138,41 @@ impl Server {
         });
     }
 
-    pub(super) fn all_apps(&self) -> Vec<(String, tui::Piece)> {
-        let Some(hub) = &self.runtime.terminal_app else { return vec![] };
-        let all = hub.sessions().into_iter();
-        all.filter_map(|id| Some((id.clone(), hub.piece(&id, None)?.0))).collect()
-    }
-
     pub(super) fn app(&mut self, id: &str, what: App, reply: Reply) {
         let Some(hub) = self.runtime.terminal_app.clone() else {
             return reply.give(self, Err("There are no terminal apps here.".into()));
         };
         let done = match what {
             App::Start { command, size, light } => match self.sessions.find(id) {
-                Some(session) => hub.start(id, tui::Start {
-                    command: &command,
-                    folder: &session.meta.cwd,
-                    size,
-                    light: Some(light),
-                    agent: false,
-                    remove_env: &[],
-                    sandbox: None,
-                }),
+                Some(session) => begin(&hub, id, &session.meta.cwd, &command, size, light),
                 None => Err(anyhow::anyhow!("The session is gone.")),
             },
-            App::Input(bytes) => Ok(hub.input(id, bytes.0)),
-            App::Resize(size) => Ok(hub.resize(id, size)),
-            App::Light(light) => Ok(hub.paint_light(id, light)),
-            App::Take(taken) => Ok(hub.take(id, taken)),
-            App::Stop => Ok(hub.stop(id)),
-            App::Close => Ok(hub.close(id)),
+            other => {
+                change(&hub, id, other);
+                Ok(())
+            }
         };
+        self.shown_to(done, reply);
+    }
+
+    pub(super) fn shell(&mut self, folder: &Path, name: &str, what: App, reply: Reply) {
+        let Some(hub) = self.runtime.shells.clone() else {
+            return reply.give(self, Err("There are no terminals here.".into()));
+        };
+        let done = match what {
+            App::Start { .. } if hub.runs_in(name, folder) => Ok(()),
+            App::Start { size, light, .. } => begin(&hub, name, folder, tui::LOGIN, size, light),
+            other => {
+                change(&hub, name, other);
+                Ok(())
+            }
+        };
+        self.shown_to(done, reply);
+    }
+
+    fn shown_to(&mut self, done: anyhow::Result<()>, reply: Reply) {
         // Whoever hears that it runs sees it too.
-        self.tell_apps();
+        self.tell_screens();
         reply.give(self, done.map(|()| String::new()).map_err(|error| format!("{error:#}")));
     }
 
@@ -196,4 +206,42 @@ impl Server {
         self.tell_tests();
         reply.give(self, begun.map_err(|error| format!("{error:#}")));
     }
+}
+
+fn begin(
+    hub: &Arc<tui::Hub>,
+    id: &str,
+    folder: &Path,
+    command: &str,
+    size: tui::Size,
+    light: bool,
+) -> anyhow::Result<()> {
+    hub.start(id, tui::Start {
+        command,
+        folder,
+        size,
+        light: Some(light),
+        agent: false,
+        remove_env: &[],
+        sandbox: None,
+    })
+}
+
+fn change(hub: &tui::Hub, id: &str, what: App) {
+    match what {
+        App::Start { .. } => {}
+        App::Input(bytes) => hub.input(id, bytes.0),
+        App::Resize(size) => hub.resize(id, size),
+        App::Light(light) => hub.paint_light(id, light),
+        App::Take(taken) => hub.take(id, taken),
+        App::Stop => hub.stop(id),
+        App::Close => hub.close(id),
+    }
+}
+
+/// Everything that a window has to know when it comes.
+pub(super) fn all_screens(hub: &Option<Arc<tui::Hub>>) -> Vec<(String, tui::Piece)> {
+    let Some(hub) = hub else { return vec![] };
+    let all = hub.sessions().into_iter();
+    all.filter_map(|id| Some((id.clone(), hub.piece(&id, None)?.0))).collect()
 }

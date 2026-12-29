@@ -384,9 +384,9 @@ impl Server {
         });
     }
 
-    /// Closes the browser pages of a session and its terminal app, and lets go of its emulator.
+    /// Closes the browser pages of a session, its terminal and its terminal app, and lets go of its emulator.
     fn close_pages(&self, id: &str) {
-        if let Some(hub) = &self.runtime.terminal_app {
+        for hub in [&self.runtime.terminal_app, &self.runtime.shells].into_iter().flatten() {
             hub.close(id);
         }
         if let Some(hub) = &self.runtime.android {

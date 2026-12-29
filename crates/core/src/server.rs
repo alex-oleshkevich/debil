@@ -12,8 +12,9 @@ mod sessions;
 mod tools;
 mod turns;
 
-pub(crate) use client::{server_of, start};
-pub use client::{Client, Link};
+use tools::all_screens;
+pub(crate) use client::start;
+pub use client::{Client, Link, server_of};
 pub use sessions::{Sessions, slug_of};
 pub use turns::{plans, wants_long_plan};
 
@@ -47,6 +48,8 @@ use tokio::task::{JoinHandle, spawn_blocking, spawn_local};
 const TICK: Duration = Duration::from_secs(20);
 /// Seconds after which an agent without work is ended.
 const IDLE: u64 = 2 * 60 * 60;
+/// An open terminal keeps a server that nobody visits.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// What a person has to know is kept until a window comes, but not without end.
 const KEPT: usize = 100;
 
@@ -277,6 +280,9 @@ pub enum Ask {
     /// Runs tests in a folder. Answers once they have begun.
     Test(PathBuf, String),
     StopTests(PathBuf),
+    /// The terminal of a person with this name, which belongs to a session or a folder. To start
+    /// one that runs already is to look at it.
+    Shell(PathBuf, String, App),
     /// Something about the debugger of a folder, or the breakpoints of a file.
     Debug(PathBuf, Box<debug::Wish>),
 }
@@ -320,6 +326,7 @@ pub struct Start {
     pub tests: Vec<testing::Piece>,
     /// The terminal apps, by session.
     pub apps: Vec<(String, tui::Piece)>,
+    pub shells: Vec<(String, tui::Piece)>,
     pub debug: Vec<debug::Piece>,
 }
 
@@ -348,6 +355,7 @@ pub enum Told {
     Tests(testing::Piece),
     /// The same about the terminal app of a session. `None` if it was closed.
     App(String, Option<Box<tui::Piece>>),
+    Shell(String, Option<Box<tui::Piece>>),
     Debug(Box<debug::Piece>),
     /// Whatever ran on this computer before has ended, and what is told next runs there now.
     Anew(Host),
@@ -434,6 +442,7 @@ struct Server {
     tested: HashMap<PathBuf, testing::Known>,
     /// The same for the terminal apps.
     shown: HashMap<String, tui::Known>,
+    typed: HashMap<String, tui::Known>,
     debugged: debug::Known,
     pumps: HashMap<String, JoinHandle<()>>,
     /// Sessions that have changed, and whether that was more than their conversation.
@@ -495,7 +504,9 @@ pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
                 let mut server = server.borrow_mut();
                 if server.is_busy() || server.automations.iter().any(|a| a.enabled) {
                     server.alone = Instant::now();
-                } else if server.alone.elapsed() >= rest.unwrap_or_default() {
+                } else if server.alone.elapsed() >= rest.unwrap_or_default()
+                    && (!server.has_shells() || server.alone.elapsed() >= DAY)
+                {
                     break;
                 }
                 continue;
@@ -509,7 +520,7 @@ pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
             Some(Heard::Left(window)) => drop(server.windows.remove(&window)),
             Some(Heard::Connected(true)) => server.connections += 1,
             Some(Heard::Connected(false)) => server.connections -= 1,
-            Some(Heard::Needed(answer)) => drop(answer.send(server.is_busy())),
+            Some(Heard::Needed(answer)) => drop(answer.send(server.is_busy() || server.has_shells())),
             Some(Heard::Ask(window, number, ask)) => {
                 let unanswered = server.unanswered.clone();
                 let reply = Reply {
@@ -566,6 +577,7 @@ impl Server {
                 tests: testing::Hub::new(),
                 tested: HashMap::new(),
                 shown: HashMap::new(),
+                typed: HashMap::new(),
                 debugged: debug::Known::default(),
                 pumps: HashMap::new(),
                 changed: vec![],
@@ -574,7 +586,8 @@ impl Server {
             })
         });
         server.borrow().follow_tools();
-        server.borrow().follow_apps();
+        server.borrow().follow_screens(|server| &server.runtime.terminal_app);
+        server.borrow().follow_screens(|server| &server.runtime.shells);
         server.borrow().follow_debugger();
         server
     }
@@ -661,7 +674,8 @@ impl Server {
             automations: self.automations.clone(),
             lost: self.store.unreadable(&known),
             tests: self.all_tests(),
-            apps: self.all_apps(),
+            apps: all_screens(&self.runtime.terminal_app),
+            shells: all_screens(&self.runtime.shells),
             debug: self.all_debug(),
         };
         let _ = out.send(Told::Start(start));
@@ -690,6 +704,10 @@ impl Server {
             || self.runtime.terminal_app.as_ref().is_some_and(|hub| hub.is_running())
             || self.runtime.debugger.as_ref().is_some_and(|hub| !hub.running().is_empty())
             || self.sessions.iter().any(|s| s.is_needed() || s.is_live() && waits(s))
+    }
+
+    fn has_shells(&self) -> bool {
+        self.runtime.shells.as_ref().is_some_and(|hub| hub.is_running())
     }
 
     fn is_looking(&self, id: &str) -> bool {
@@ -884,6 +902,7 @@ impl Server {
             Ask::LeaveSpaces(host) => self.leave_spaces(&host),
             Ask::Test(folder, command) => self.test(&folder, &command, reply),
             Ask::StopTests(folder) => self.tests.stop(&folder),
+            Ask::Shell(folder, name, what) => self.shell(&folder, &name, what, reply),
             Ask::Debug(place, wish) => self.debug(place, *wish, reply),
             Ask::Did(doing) => self.doings.add(doing),
             Ask::Wrote(path) => {

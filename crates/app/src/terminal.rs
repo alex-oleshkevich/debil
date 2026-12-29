@@ -18,7 +18,7 @@ use debil_core::assist;
 use debil_core::calls::Bytes;
 use debil_core::doings::Doing;
 use debil_core::event::Level;
-use debil_core::server::{self, Do};
+use debil_core::server::{self, Ask, Do, server_of};
 use debil_core::tui::keys::{Held, mouse_bytes};
 use debil_core::tui::{self, Proxy, screen};
 use gpui_kit::assets::IconName;
@@ -56,6 +56,13 @@ struct Stage {
     /// How many cells there is room for at the usual size of the text.
     room: tui::Size,
     kept: Option<Kept>,
+}
+
+/// A shell that runs on a server.
+struct Far {
+    name: String,
+    /// It was there, so when it is not any more, it has ended.
+    begun: bool,
 }
 
 /// A screen to compare with.
@@ -147,8 +154,11 @@ pub struct Terminal {
     /// Without one it only shows what it is fed with.
     sender: Option<Sender>,
     stage: Option<Stage>,
+    far: Option<Far>,
     parser: Processor,
     grid: Grid,
+    /// What there is room for. Another window may show the same shell in another size.
+    wanted: Grid,
     cell: Size<Pixels>,
     origin: Point<Pixels>,
     /// Part of a line the wheel has moved but the grid has not.
@@ -188,7 +198,7 @@ impl Drop for Terminal {
 }
 
 /// A running shell that has no view yet.
-pub struct Shell {
+struct Shell {
     term: Arc<FairMutex<Term<Proxy>>>,
     sender: EventLoopSender,
     events: UnboundedReceiver<Event>,
@@ -201,7 +211,7 @@ const START_GRID: Grid = Grid {
 
 impl Shell {
     /// `own` is the shell from the settings, or empty for the one of the person.
-    pub fn start(dir: &Path, own: &str) -> std::io::Result<Self> {
+    fn start(dir: &Path, own: &str) -> std::io::Result<Self> {
         let (sender, events) = unbounded_channel();
         let proxy = Proxy(sender);
         let env = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]
@@ -248,6 +258,48 @@ fn passing(sender: EventLoopSender) -> Sender {
     })
 }
 
+/// Takes what is typed to a server, in the right order.
+fn far_sender(
+    to: impl Fn(server::App) -> Ask + 'static,
+    model: &Entity<Model>,
+    cx: &mut Context<Terminal>,
+) -> (Sender, Task<()>) {
+    let (sender, mut messages) = unbounded_channel::<server::App>();
+    let model = model.clone();
+    let task = cx.spawn(async move |_, cx| {
+        let mut next = None;
+        while let Some(mut one) = match next.take() {
+            Some(one) => Some(one),
+            None => messages.recv().await,
+        } {
+            // A long text comes in one piece.
+            while let server::App::Input(Bytes(all)) = &mut one
+                && let Ok(more) = messages.try_recv()
+            {
+                match more {
+                    server::App::Input(Bytes(more)) => all.extend(more),
+                    other => {
+                        next = Some(other);
+                        break;
+                    }
+                }
+            }
+            model.read_with(cx, |model, _| model.tell(to(one)));
+        }
+    });
+    let sender = Rc::new(move |message| {
+        let _ = match message {
+            Msg::Input(bytes) => sender.send(server::App::Input(Bytes(bytes.into_owned()))),
+            Msg::Resize(size) => sender.send(server::App::Resize(tui::Size {
+                columns: size.num_cols.into(),
+                rows: size.num_lines.into(),
+            })),
+            Msg::Shutdown => Ok(()),
+        };
+    });
+    (sender, task)
+}
+
 /// Ligatures would join characters that belong to cells of their own.
 fn mono(theme: &Theme) -> Font {
     let mut mono = font(theme.mono_font_family.clone());
@@ -288,7 +340,24 @@ fn program(text: &str) -> Option<(String, Vec<String>)> {
 }
 
 impl Terminal {
-    pub fn new(
+    /// The shell of a folder, on the computer where that is. It has the `name` of a session or of
+    /// the folder.
+    pub fn open(
+        name: String,
+        dir: PathBuf,
+        agent: Option<String>,
+        model: Entity<Model>,
+        to_chat: ToChat,
+        cx: &mut App,
+    ) -> std::io::Result<Entity<Self>> {
+        if server_of(&dir).is_some() {
+            return Ok(cx.new(|cx| Self::far(name, dir, agent, model, to_chat, cx)));
+        }
+        let shell = Shell::start(&dir, &model.read(cx).settings.shell)?;
+        Ok(cx.new(|cx| Self::new(shell, dir, agent, model, to_chat, cx)))
+    }
+
+    fn new(
         shell: Shell,
         dir: PathBuf,
         agent: Option<String>,
@@ -305,6 +374,111 @@ impl Terminal {
         Self::with(term, Some(passing(sender)), task, (dir, agent), model, to_chat, cx)
     }
 
+    /// A shell on a server, which goes on without this view and without the app. One that has
+    /// this name already is shown again.
+    fn far(
+        name: String,
+        dir: PathBuf,
+        agent: Option<String>,
+        model: Entity<Model>,
+        to_chat: ToChat,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let term = Arc::new(FairMutex::new(Term::new(
+            Config::default(),
+            &START_GRID,
+            Proxy(unbounded_channel().0),
+        )));
+        let (folder, own) = (dir.clone(), name.clone());
+        let to = move |what| Ask::Shell(folder.clone(), own.clone(), what);
+        let (sender, sending) = far_sender(to, &model, cx);
+        let mut drawn = model.read(cx).shells.watch_screens();
+        let task = cx.spawn(async move |this, cx| {
+            // It ends together with this one.
+            let _sending = sending;
+            while drawn.changed().await.is_ok() {
+                if this.update(cx, |this: &mut Self, cx| this.follow_far(cx)).is_err() {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(8))
+                    .await;
+            }
+        });
+        let mut this = Self::with(term, Some(sender), task, (dir, agent), model, to_chat, cx);
+        this.far = Some(Far { name, begun: false });
+        this.begin_far(cx);
+        this
+    }
+
+    fn begin_far(&mut self, cx: &mut Context<Self>) {
+        let Some(far) = &mut self.far else { return };
+        far.begun = false;
+        self.exited = false;
+        let what = server::App::Start {
+            command: String::new(),
+            size: tui::Size { columns: self.wanted.columns, rows: self.wanted.lines },
+            light: !cx.theme().is_dark(),
+        };
+        let ask = Ask::Shell(self.dir.clone(), far.name.clone(), what);
+        let started = self.model.read(cx).ask(ask, cx);
+        cx.spawn(async move |this, cx| {
+            let started = started.await;
+            let _ = this.update(cx, |this, cx| {
+                match started {
+                    Ok(_) => {
+                        if let Some(far) = &mut this.far {
+                            far.begun = true;
+                        }
+                        // One that was there has another size, and this one may have changed.
+                        this.tell(Msg::Resize(window_size(this.wanted, this.cell)));
+                        this.follow_far(cx);
+                    }
+                    Err(error) => {
+                        this.exited = true;
+                        let text = format!("The terminal could not start: {error}");
+                        this.model.update(cx, |model, cx| model.message(Level::Error, text, cx));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shows what the shell on a server has drawn.
+    fn follow_far(&mut self, cx: &mut Context<Self>) {
+        let Some(far) = self.far.as_ref().filter(|far| far.begun) else { return };
+        let shells = self.model.read(cx).shells.clone();
+        let Some((look, screen)) = shells.look(&far.name).zip(shells.screen(&far.name)) else {
+            // Somebody has closed it in another window.
+            self.exited = true;
+            return cx.notify();
+        };
+        if !Arc::ptr_eq(&screen, &self.term) {
+            self.term = screen;
+            (self.reported, self.selecting, self.held_down) = (None, false, false);
+        }
+        {
+            // Another window may have given it another size.
+            let term = self.term.lock();
+            self.grid = Grid { columns: term.columns(), lines: term.screen_lines() };
+        }
+        if let Some(text) = shells.copied(&far.name) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        self.exited = look.end.is_some();
+        self.events(vec![], cx);
+    }
+
+    /// The person does not want it any more. Without this a shell on a server goes on.
+    pub fn close(&self, cx: &App) {
+        if let Some(far) = &self.far {
+            let ask = Ask::Shell(self.dir.clone(), far.name.clone(), server::App::Close);
+            self.model.read(cx).tell(ask);
+        }
+    }
+
     /// The screen of a terminal app, which goes on without this view.
     pub fn app(
         session: String,
@@ -315,19 +489,12 @@ impl Terminal {
         to_chat: ToChat,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (typed, mut keys) = unbounded_channel::<Vec<u8>>();
+        let to = move |what| Ask::To(session.clone(), Do::App(what));
+        let (sender, task) = far_sender(to, &model, cx);
+        // The size of an app does not follow the window.
         let sender: Sender = Rc::new(move |message| {
-            if let Msg::Input(bytes) = message {
-                let _ = typed.send(bytes.into_owned());
-            }
-        });
-        let to = model.clone();
-        let task = cx.spawn(async move |_, cx| {
-            while let Some(mut bytes) = keys.recv().await {
-                while let Ok(more) = keys.try_recv() {
-                    bytes.extend(more);
-                }
-                to.read_with(cx, |model, _| model.to(&session, Do::App(server::App::Input(Bytes(bytes)))));
+            if matches!(message, Msg::Input(_)) {
+                sender(message);
             }
         });
         let mut this = Self::with(term, Some(sender), task, (dir, None), model, to_chat, cx);
@@ -447,8 +614,10 @@ impl Terminal {
             term,
             sender,
             stage: None,
+            far: None,
             parser: Processor::new(),
             grid: START_GRID,
+            wanted: START_GRID,
             cell: size(px(8.), px(18.)),
             origin: Point::default(),
             scrolled: px(0.),
@@ -490,13 +659,20 @@ impl Terminal {
 
     /// A new shell in the place of the one that has ended.
     fn start_again(&mut self, cx: &mut Context<Self>) {
+        if self.far.is_some() {
+            self.touched = false;
+            (self.waiting, self.held) = (None, None);
+            self.begin_far(cx);
+            return cx.notify();
+        }
         let own = self.model.read(cx).settings.shell.clone();
         match Shell::start(&self.dir, &own) {
             Ok(shell) => {
                 self.term = shell.term;
                 self.sender = Some(passing(shell.sender));
                 self._events = Self::follow(shell.events, cx);
-                (self.grid, self.exited, self.touched) = (START_GRID, false, false);
+                (self.grid, self.wanted) = (START_GRID, START_GRID);
+                (self.exited, self.touched) = (false, false);
                 (self.waiting, self.held, self.reported, self.held_down) = (None, None, None, false);
             }
             Err(error) => {
@@ -768,8 +944,8 @@ impl Terminal {
             return;
         }
         let grid = Grid { columns, lines };
-        if grid != self.grid || cell != self.cell {
-            (self.grid, self.cell) = (grid, cell);
+        if grid != self.wanted || cell != self.cell {
+            (self.grid, self.wanted, self.cell) = (grid, grid, cell);
             self.term.lock().resize(grid);
             self.tell(Msg::Resize(window_size(grid, cell)));
             cx.notify();

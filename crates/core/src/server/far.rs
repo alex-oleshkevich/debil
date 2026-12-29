@@ -111,6 +111,14 @@ impl Far for News {
     }
 }
 
+/// A terminal may have the name of its folder.
+fn named(name: String, host: &Host) -> String {
+    match name.starts_with('/') {
+        true => host.join(name).to_string_lossy().into_owned(),
+        false => name,
+    }
+}
+
 impl Far for Start {
     fn at(self, host: &Host) -> Self {
         Self {
@@ -120,6 +128,7 @@ impl Far for Start {
             lost: self.lost.at(host),
             tests: self.tests.at(host),
             apps: self.apps,
+            shells: self.shells.into_iter().map(|(name, piece)| (named(name, host), piece)).collect(),
             debug: self.debug.at(host),
         }
     }
@@ -153,6 +162,7 @@ impl Far for Told {
             }
             Told::News(news) => Told::News(news.at(host)),
             Told::Tests(piece) => Told::Tests(piece.at(host)),
+            Told::Shell(name, piece) => Told::Shell(named(name, host), piece),
             Told::Debug(piece) => Told::Debug(Box::new(piece.at(host))),
             other => other,
         }

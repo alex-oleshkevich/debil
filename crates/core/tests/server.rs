@@ -92,6 +92,7 @@ fn main() {
         ("nothing_is_done_twice", nothing_is_done_twice),
         ("tests_go_on_without_a_connection", tests_go_on_without_a_connection),
         ("a_terminal_app_goes_on_without_a_connection", a_terminal_app_goes_on_without_a_connection),
+        ("a_terminal_stays_on_the_server", a_terminal_stays_on_the_server),
         ("breakpoints_wait_for_the_connection", breakpoints_wait_for_the_connection),
         ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
         ("two_windows_see_the_same", two_windows_see_the_same),
@@ -227,6 +228,7 @@ struct Desk {
     /// A copy, as a window has one.
     tests: Arc<testing::Hub>,
     apps: Arc<Screens>,
+    shells: Arc<Screens>,
     debug: Arc<debug::Hub>,
     errands: UnboundedReceiver<debug::Errand>,
     waiting: Vec<(Answered, debug::Errand)>,
@@ -304,7 +306,8 @@ fn desk(way: Way, name: &str) -> Desk {
         news: vec![],
         tallies: HashMap::new(),
         tests: testing::Hub::new(),
-        apps: Screens::new(),
+        apps: Screens::new(tui::HISTORY),
+        shells: Screens::new(tui::SHELL_HISTORY),
         debug: copy.0,
         errands: copy.1,
         waiting: vec![],
@@ -379,8 +382,10 @@ impl Desk {
                 self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host));
                 let there = |s: &Session| host::of(&s.meta.cwd).as_ref() == Some(&host);
                 self.debug.lose(&host);
+                self.shells.lose(|name| host::of(Path::new(name)).as_ref() == Some(&host));
                 self.apps.lose(|id| self.sessions.get(id).is_some_and(there));
             }
+            Told::Shell(name, piece) => self.shells.take(&name, piece.map(|piece| *piece)),
             Told::Debug(piece) => self.debug.take(*piece),
             Told::App(id, piece) => self.apps.take(&id, piece.map(|piece| *piece)),
             Told::Spaces(_) | Told::Automations(_) | Told::Link(..) => {}
@@ -515,7 +520,8 @@ impl Desk {
             news: vec![],
             tallies: HashMap::new(),
             tests: testing::Hub::new(),
-            apps: Screens::new(),
+            apps: Screens::new(tui::HISTORY),
+            shells: Screens::new(tui::SHELL_HISTORY),
             debug: copy.0,
             errands: copy.1,
             waiting: vec![],
@@ -831,7 +837,8 @@ fn from_elsewhere(desk: &Desk) -> Desk {
         news: vec![],
         tallies: HashMap::new(),
         tests: testing::Hub::new(),
-        apps: Screens::new(),
+        apps: Screens::new(tui::HISTORY),
+        shells: Screens::new(tui::SHELL_HISTORY),
         debug: copy.0,
         errands: copy.1,
         waiting: vec![],
@@ -1030,6 +1037,42 @@ fn a_terminal_app_goes_on_without_a_connection(mut desk: Desk) {
     assert!(desk.apps.look(&id).unwrap().end.unwrap().contains("server"));
     let within = |v: &str| v.strip_prefix("HOME=").is_some_and(|v| Path::new(v) == home);
     desk.until("the end of the program", |_| processes(|line| line.contains("app.py"), within).is_empty());
+}
+
+fn a_terminal_stays_on_the_server(mut desk: Desk) {
+    let name = |desk: &Desk| desk.dir.to_string_lossy().into_owned();
+    let shell = |desk: &Desk, what| Ask::Shell(desk.dir.clone(), name(desk), what);
+    let start = || App::Start { command: String::new(), size: Size::default(), light: false };
+    let shown = |desk: &Desk| {
+        let screen = desk.shells.screen(&name(desk));
+        screen.map_or(String::new(), |screen| tui::screen::text(&*screen.lock()))
+    };
+    let first = shell(&desk, start());
+    desk.ask(first).unwrap();
+    desk.client.tell(shell(&desk, App::Input(Bytes(b"X=42; pwd; echo is $X\r".into()))));
+    let place = format!("\n{}\n", desk.real.display());
+    desk.until("the answer", |d| shown(d).contains("is 42"));
+    // A long name of a folder takes two lines.
+    assert!(shown(&desk).replace('\n', "").contains(&place.replace('\n', "")), "{}", shown(&desk));
+    // What runs there goes on, and the shell is the same one afterwards.
+    let wait = "while [ ! -e go ]; do sleep 0.05; done; echo still $X\r";
+    desk.client.tell(shell(&desk, App::Input(Bytes(wait.into()))));
+    desk.until("the command", |d| shown(d).contains("done;"));
+    desk.cut();
+    std::fs::write(desk.real.join("go"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    desk.back();
+    desk.until("the end of the command", |d| shown(d).contains("still 42"));
+    let number = desk.shells.look(&name(&desk)).unwrap().number;
+    let again = shell(&desk, start());
+    desk.ask(again).unwrap();
+    assert_eq!(desk.shells.look(&name(&desk)).unwrap().number, number);
+    // Another window calls the folder something else.
+    let mut other = from_elsewhere(&desk);
+    other.client.meet(&other.host.clone().unwrap());
+    other.until("the same shell", |d| shown(d).contains("still 42"));
+    other.client.tell(shell(&other, App::Close));
+    desk.until("the end", |d| d.shells.look(&name(d)).is_none());
 }
 
 fn lines(desk: &Desk, file: &Path) -> Vec<u32> {

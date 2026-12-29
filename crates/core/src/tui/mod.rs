@@ -24,7 +24,7 @@ use keys::Key;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -43,6 +43,12 @@ const PATIENCE: Duration = Duration::from_millis(1500);
 /// Between keys, so that a program sees them one by one.
 const BETWEEN: Duration = Duration::from_millis(15);
 const MOST_TOLD: usize = 40_000;
+/// So many lines above the screen of a program are kept, and above that of a shell.
+pub const HISTORY: usize = 1000;
+pub const SHELL_HISTORY: usize = 10_000;
+
+/// The shell a person has there, with what it does at a login.
+pub const LOGIN: &str = "exec \"${SHELL:-sh}\" -l";
 
 const OURS: &str = "The user started this program, so its screen may show what is theirs.";
 const TYPING: &str = "A program can run commands for what is typed into it, and your rules for commands do not see them.";
@@ -126,6 +132,7 @@ pub struct Look {
 
 struct Run {
     look: Look,
+    folder: PathBuf,
     light: Arc<AtomicBool>,
     screen: Screen,
     #[cfg(unix)]
@@ -156,6 +163,7 @@ pub struct Hub {
     light: AtomicBool,
     changed: watch::Sender<u64>,
     drawn: watch::Sender<u64>,
+    history: usize,
 }
 
 /// What is to be started, and for whom.
@@ -346,7 +354,13 @@ fn gives_way(look: Option<&Look>) -> Result<()> {
 
 impl Hub {
     pub fn new() -> Arc<Self> {
+        Self::with(HISTORY)
+    }
+
+    /// With so many lines above each screen.
+    pub fn with(history: usize) -> Arc<Self> {
         Arc::new(Self {
+            history,
             runs: Mutex::default(),
             // No other server gives these numbers, also not the next one here.
             counter: Mutex::new(
@@ -414,7 +428,7 @@ impl Hub {
             start.sandbox,
         )?;
         let (proxy, asked) = pty::channel();
-        let screen = Arc::new(FairMutex::new(Term::new(copy::config(), &start.size, proxy)));
+        let screen = Arc::new(FairMutex::new(Term::new(copy::config(self.history), &start.size, proxy)));
         let (orders, received) = unbounded_channel();
         let number = {
             let mut counter = self.counter.lock().unwrap_or_else(|e| e.into_inner());
@@ -433,6 +447,7 @@ impl Hub {
                 taken: false,
                 end: None,
             },
+            folder: start.folder.into(),
             light: shared.clone(),
             screen: screen.clone(),
             orders,
@@ -495,6 +510,12 @@ impl Hub {
         }
         drop(runs);
         self.drawn.send_modify(|count| *count += 1);
+    }
+
+    /// Whether something runs there in this folder.
+    pub fn runs_in(&self, session: &str, folder: &Path) -> bool {
+        let runs = self.runs();
+        runs.get(session).is_some_and(|run| run.look.end.is_none() && run.folder == folder)
     }
 
     pub fn sessions(&self) -> Vec<String> {

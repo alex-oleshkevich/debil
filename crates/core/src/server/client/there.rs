@@ -90,15 +90,17 @@ fn need(ask: &Ask) -> Need {
     match ask {
         Ask::Did(_) | Ask::Wrote(_) | Ask::To(_, Do::Count | Do::Problems(_)) => Need::Nothing,
         Ask::Adopt(_) => Need::Nothing,
-        Ask::To(_, Do::App(App::Start { .. } | App::Stop)) => Need::Now,
-        Ask::To(_, Do::App(App::Close)) => Need::Later,
+        Ask::To(_, Do::App(what)) | Ask::Shell(_, _, what) => match what {
+            App::Start { .. } | App::Stop => Need::Now,
+            App::Close => Need::Later,
+            // Keys that arrive much later would do something else.
+            _ => Need::Nothing,
+        },
         Ask::Debug(_, wish) => match **wish {
             Wish::Points(_) | Wish::Watch(_) | Wish::Traps(_) | Wish::Adopt(_) => Need::Later,
             Wish::Start(_) | Wish::Stop => Need::Now,
             _ => Need::Nothing,
         },
-        // Keys that arrive much later would do something else.
-        Ask::To(_, Do::App(_)) => Need::Nothing,
         Ask::BringSpace(_) => Need::Later,
         Ask::Renew(_) | Ask::CloseIdle | Ask::Restart(_) | Ask::Distrust(_) => Need::Later,
         Ask::Automation(_) | Ask::DropAutomation(_) | Ask::FoldSpace(..) => Need::Later,
@@ -328,6 +330,7 @@ impl There {
             lost: vec![],
             tests: vec![],
             apps: vec![],
+            shells: vec![],
             debug: vec![],
         };
         if start == Start::default() {

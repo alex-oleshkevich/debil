@@ -10,7 +10,7 @@ use crate::progress::Progress;
 use crate::pull_view::{PullEvent, PullView};
 use crate::session_view::{SessionView, ask};
 use crate::shell::Shell;
-use crate::terminal::{self, Terminal, ToChat};
+use crate::terminal::{Terminal, ToChat};
 use crate::theme::{HEADER, palette};
 use crate::tui_view::TuiView;
 use crate::ui::*;
@@ -409,7 +409,11 @@ impl Pane {
             Kind::Changes => self.changes = None,
             Kind::Pull => self.pull = None,
             Kind::Progress => self.progress = None,
-            Kind::Terminal => self.terminal = None,
+            Kind::Terminal => {
+                if let Some(terminal) = self.terminal.take() {
+                    terminal.read(cx).close(cx);
+                }
+            }
             Kind::SideChat => self.side = None,
         }
         if self.active == Some(kind) {
@@ -436,13 +440,9 @@ impl Pane {
             return Some(terminal.clone());
         }
         let (dir, agent) = (meta.cwd.clone(), Some(meta.agent.clone()));
-        let shell = self.model.read(cx).settings.shell.clone();
-        match terminal::Shell::start(&dir, &shell) {
-            Ok(shell) => {
-                let session = self.session.clone();
-                let to_chat = into_message(session);
-                let model = self.model.clone();
-                let terminal = cx.new(|cx| Terminal::new(shell, dir, agent, model, to_chat, cx));
+        let (to_chat, model) = (into_message(self.session.clone()), self.model.clone());
+        match Terminal::open(self.id.clone(), dir, agent, model, to_chat, cx) {
+            Ok(terminal) => {
                 self.terminal = Some(terminal.clone());
                 self.model.update(cx, |model, _| {
                     model

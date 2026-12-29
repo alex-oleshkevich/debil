@@ -202,6 +202,8 @@ pub struct Model {
     pub tests: Arc<debil_core::testing::Hub>,
     /// The screens of terminal apps, which run where the server is.
     pub tui: Arc<debil_core::tui::Screens>,
+    /// The screens of terminals on servers, by session or folder.
+    pub shells: Arc<debil_core::tui::Screens>,
     /// The background was light when the last message was sent.
     light: Cell<bool>,
     /// What voice input works with, once somebody wanted it.
@@ -331,7 +333,8 @@ impl Model {
             android: android.clone(),
             debugger,
             tests: debil_core::testing::Hub::new(),
-            tui: debil_core::tui::Screens::new(),
+            tui: debil_core::tui::Screens::new(debil_core::tui::HISTORY),
+            shells: debil_core::tui::Screens::new(debil_core::tui::SHELL_HISTORY),
             light: Cell::default(),
             speech: speech::installed(),
             speech_load: None,
@@ -1199,6 +1202,7 @@ impl Model {
                 cx.emit(ModelEvent::Files(session));
             }
             Told::Tests(piece) => return self.tests.take(piece),
+            Told::Shell(name, piece) => return self.shells.take(&name, piece.map(|piece| *piece)),
             Told::Debug(piece) => return self.debugger.take(*piece),
             Told::App(id, piece) => return self.tui.take(&id, piece.map(|piece| *piece)),
             Told::Anew(host) => {
@@ -1206,6 +1210,10 @@ impl Model {
                 self.debugger.lose(&host);
                 let there = |s: &Session| host::of(&s.meta.cwd).as_ref() == Some(&host);
                 self.tui.lose(|id| self.session(id).is_some_and(there));
+                self.shells.lose(|name| match name.starts_with('/') {
+                    true => host::of(Path::new(name)).as_ref() == Some(&host),
+                    false => self.session(name).is_some_and(there),
+                });
                 return;
             }
             Told::WantsKey(host, agent) => return cx.emit(ModelEvent::WantsKey(host, agent)),

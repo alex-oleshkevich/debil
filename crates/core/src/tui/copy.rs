@@ -3,7 +3,7 @@
 
 use super::{Look, Proxy, Screen, Size};
 use crate::calls::Bytes;
-use alacritty_terminal::event::EventListener;
+use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Cursor, Dimensions as _, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::sync::FairMutex;
@@ -16,7 +16,7 @@ use alacritty_terminal::vte::{Params, Parser, Perform};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::watch;
 
 /// How much a window may be behind before it gets the screen anew.
@@ -24,8 +24,8 @@ const MOST_KEPT: usize = 64 * 1024;
 /// Nothing that is not finished yet is longer.
 const MOST_HALF: usize = 2 << 20;
 
-pub(super) fn config() -> Config {
-    Config { scrolling_history: 1000, ..Config::default() }
+pub(super) fn config(history: usize) -> Config {
+    Config { scrolling_history: history, ..Config::default() }
 }
 
 /// What is new about the program of a session.
@@ -406,18 +406,23 @@ struct Shown {
     parser: Processor<StdSyncHandler>,
     total: u64,
     typed: u64,
+    /// What it wants from its terminal. The server has answered it.
+    asked: UnboundedReceiver<Event>,
+    copied: Option<String>,
 }
 
 impl Shown {
-    fn new(look: Look, size: Size) -> Self {
-        // The server answers what a program asks its terminal.
-        let proxy = Proxy(unbounded_channel().0);
+    fn new(look: Look, size: Size, history: usize) -> Self {
+        let (asks, asked) = unbounded_channel();
+        let proxy = Proxy(asks);
         Self {
             look,
-            screen: Arc::new(FairMutex::new(Term::new(config(), &size, proxy))),
+            screen: Arc::new(FairMutex::new(Term::new(config(history), &size, proxy))),
             parser: Processor::new(),
             total: 0,
             typed: 0,
+            asked,
+            copied: None,
         }
     }
 }
@@ -427,11 +432,14 @@ pub struct Screens {
     all: Mutex<HashMap<String, Shown>>,
     changed: watch::Sender<u64>,
     drawn: watch::Sender<u64>,
+    history: usize,
 }
 
 impl Screens {
-    pub fn new() -> Arc<Self> {
+    /// With so many lines above each screen.
+    pub fn new(history: usize) -> Arc<Self> {
         Arc::new(Self {
+            history,
             all: Mutex::default(),
             changed: watch::Sender::new(0),
             drawn: watch::Sender::new(0),
@@ -460,6 +468,11 @@ impl Screens {
         self.all().get(session).map(|one| one.screen.clone())
     }
 
+    /// What a program has put into the clipboard since somebody asked for it.
+    pub fn copied(&self, session: &str) -> Option<String> {
+        self.all().get_mut(session)?.copied.take()
+    }
+
     /// `None` if the program and its screen are gone.
     pub fn take(&self, session: &str, piece: Option<Piece>) {
         let mut all = self.all();
@@ -474,7 +487,7 @@ impl Screens {
         match (known.is_some(), piece.whole) {
             (true, _) => {}
             (false, Some(size)) => {
-                all.insert(session.into(), Shown::new(piece.look.clone(), size));
+                all.insert(session.into(), Shown::new(piece.look.clone(), size, self.history));
             }
             (false, None) => return log::error!("the beginning of a terminal app is missing"),
         }
@@ -497,6 +510,12 @@ impl Screens {
                 }
             }
             one.parser.advance(&mut *term, new);
+            while let Ok(event) = one.asked.try_recv() {
+                // A screen that is drawn anew says again what was said before.
+                if let (Event::ClipboardStore(_, text), None) = (event, piece.whole) {
+                    one.copied = Some(text);
+                }
+            }
             // What the agent types is worth to be seen.
             if std::mem::replace(&mut one.typed, piece.typed) != piece.typed {
                 term.scroll_display(Scroll::Bottom);
@@ -521,6 +540,7 @@ impl Screens {
 
 #[cfg(test)]
 mod tests {
+    use super::super::HISTORY;
     use super::super::screen::shot;
     use super::*;
     use alacritty_terminal::event::VoidListener;
@@ -534,7 +554,7 @@ mod tests {
     impl Real {
         fn new(columns: usize, rows: usize) -> Self {
             Self {
-                term: Term::new(config(), &Size { columns, rows }, VoidListener),
+                term: Term::new(config(HISTORY), &Size { columns, rows }, VoidListener),
                 parser: Processor::new(),
                 follower: Follower::default(),
             }
@@ -609,7 +629,7 @@ mod tests {
         for seed in 1..400u64 {
             let mut state = seed * 0x9e37_79b9;
             let mut real = Real::new(20, 8);
-            let screens = Screens::new();
+            let screens = Screens::new(HISTORY);
             let mut known = None;
             for step in 0..60 {
                 let text: String = (0..6).map(|_| PARTS[chance(&mut state, PARTS.len())]).collect();
@@ -635,7 +655,7 @@ mod tests {
     fn a_window_that_is_behind_gets_everything() {
         let mut real = Real::new(20, 4);
         let mut known = None;
-        let screens = Screens::new();
+        let screens = Screens::new(HISTORY);
         real.write(b"one\r\n");
         screens.take("s", real.piece(&mut known));
         assert_eq!(real.piece(&mut known), None);
@@ -657,6 +677,10 @@ mod tests {
         real.write(b"and a longer one");
         screens.take("s", real.piece(&mut known));
         same(&real.term, &screens.screen("s").unwrap().lock(), "another size");
+        real.write(b"\x1b]52;c;aGVsbG8=\x07");
+        screens.take("s", real.piece(&mut known));
+        assert_eq!(screens.copied("s").as_deref(), Some("hello"));
+        assert_eq!(screens.copied("s"), None);
         screens.lose(|id| id == "s");
         assert!(screens.look("s").unwrap().end.unwrap().contains("server"));
         screens.take("s", None);

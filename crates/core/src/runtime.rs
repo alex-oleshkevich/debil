@@ -60,6 +60,8 @@ pub struct Runtime {
     pub browser: Option<Arc<Hub>>,
     pub debugger: Option<Arc<crate::debug::Hub>>,
     pub terminal_app: Option<Arc<crate::tui::Hub>>,
+    /// The terminals of a person, on a server. Agents do not get them.
+    pub shells: Option<Arc<crate::tui::Hub>>,
     pub android: Option<Arc<crate::android::Hub>>,
     /// Given to sessions while the person lets agents use this computer.
     pub computer: Option<Arc<Computer>>,
@@ -114,6 +116,7 @@ impl Runtime {
             browser: None,
             debugger: None,
             terminal_app: None,
+            shells: None,
             android: None,
             computer: None,
             logins,

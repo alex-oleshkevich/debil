@@ -95,6 +95,7 @@ pub fn daemon() -> Result<()> {
     let store = Arc::new(Store::open(home.clone())?);
     let mut runtime = Runtime::new();
     runtime.terminal_app = Some(crate::tui::Hub::new());
+    runtime.shells = Some(crate::tui::Hub::with(crate::tui::SHELL_HISTORY));
     runtime.debugger = Some(crate::debug::Hub::new(home.join("breakpoints.json")));
     let runtime = Arc::new(runtime);
     let rules = Arc::new(RuleStore::load(home.join("rules.json")));
