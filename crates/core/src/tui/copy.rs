@@ -643,7 +643,10 @@ mod tests {
                 if chance(&mut state, 4) == 0 {
                     known = None;
                 }
-                screens.take("s", real.piece(&mut known));
+                // Nothing may have been written yet.
+                if let Some(piece) = real.piece(&mut known) {
+                    screens.take("s", Some(piece));
+                }
                 let copy = screens.screen("s").unwrap();
                 real.write(&text.as_bytes()[middle..]);
                 if let Some(piece) = real.piece(&mut known) {

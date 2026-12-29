@@ -320,7 +320,7 @@ impl Bridge {
                     browser::only_looks(action),
                     hub.is_free(&self.session, action, site),
                     format!("BrowserTab {site}"),
-                    format!("Use the browser on {site}?"),
+                    browser::question(site),
                     browser::told(&call.args),
                 )
             }

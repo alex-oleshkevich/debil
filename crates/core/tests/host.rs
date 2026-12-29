@@ -14,6 +14,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command as Program;
 use std::sync::Arc;
+use std::time::Duration;
 
 const SSH: &str = "#!/bin/sh
 echo \"$@\" >> \"$HOME/calls\"
@@ -106,7 +107,14 @@ fn works_in_a_folder_on_another_computer() {
     let port = site.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for mut stream in site.incoming().flatten() {
-            let mut text = String::new();
+            // A browser keeps its end open while it waits for the answer.
+            let mut first = [0; 5];
+            stream.read_exact(&mut first).unwrap();
+            if &first == b"GET /" {
+                stream.write_all(b"page").unwrap();
+                continue;
+            }
+            let mut text = String::from_utf8(first.into()).unwrap();
             stream.read_to_string(&mut text).unwrap();
             write!(stream, "{}!", text.repeat(50_000)).unwrap();
         }
@@ -128,6 +136,12 @@ fn works_in_a_folder_on_another_computer() {
         assert_eq!(text.len(), 250_001);
         assert!(text.ends_with("hello!"));
     }
+    let mut stream = TcpStream::connect(("127.0.0.1", here)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    stream.write_all(b"GET /").unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "page");
 
     let (files, more) = search::files(&dir, 10);
     assert!(files.contains(&"a.txt".into()) && !more);

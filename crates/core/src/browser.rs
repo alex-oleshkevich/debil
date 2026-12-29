@@ -604,6 +604,14 @@ pub fn definition() -> Value {
     } })
 }
 
+/// A tab that shows nothing yet has no site.
+pub fn question(site: &str) -> String {
+    match site {
+        "" => "Use the browser?".into(),
+        site => format!("Use the browser on {site}?"),
+    }
+}
+
 /// What a call would do, for the person who has to allow it.
 pub fn told(args: &Value) -> String {
     let word = |key: &str| args[key].as_str().unwrap_or_default().to_owned();
@@ -2407,6 +2415,8 @@ mod tests {
 
     #[test]
     fn a_call_is_told_in_words() {
+        assert_eq!(question("a.example"), "Use the browser on a.example?");
+        assert_eq!(question(""), "Use the browser?");
         let told = |args| told(&args);
         assert_eq!(
             told(json!({ "action": "run", "script": "a()" })),

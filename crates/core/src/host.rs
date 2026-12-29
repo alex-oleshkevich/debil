@@ -727,6 +727,23 @@ fn open(
     link
 }
 
+/// `std::io::copy` lets the system do this, which keeps a pipe closed for its reader for as long
+/// as the socket has nothing new. A question would only arrive together with the next one.
+fn pour(from: &mut impl std::io::Read, to: &mut impl Write) -> std::io::Result<()> {
+    let mut part = [0; 1 << 16];
+    loop {
+        let size = match from.read(&mut part) {
+            Ok(0) => return Ok(()),
+            Ok(size) => size,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        to.write_all(&part[..size])?;
+        // Without this the last bytes of an answer could be kept back.
+        to.flush()?;
+    }
+}
+
 /// Carries one connection over the input and output of a program there.
 fn lead(host: &Host, port: u16, stream: std::net::TcpStream) -> Result<()> {
     use std::process::Stdio;
@@ -739,7 +756,7 @@ fn lead(host: &Host, port: u16, stream: std::net::TcpStream) -> Result<()> {
     let mut output = BufReader::new(child.stdout.take().context("it has no output")?);
     let mut from = stream.try_clone()?;
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut from, &mut input);
+        let _ = pour(&mut from, &mut input);
     });
     let mut to = stream;
     std::thread::spawn(move || {
@@ -751,7 +768,7 @@ fn lead(host: &Host, port: u16, stream: std::net::TcpStream) -> Result<()> {
                 break;
             }
         }
-        let _ = std::io::copy(&mut output, &mut to);
+        let _ = pour(&mut output, &mut to);
         // Also ends the other half, which waits for the page.
         let _ = to.shutdown(std::net::Shutdown::Both);
         let _ = child.kill();
@@ -765,22 +782,13 @@ pub fn connect_port(port: u16) -> Result<()> {
     let mut stream = std::net::TcpStream::connect(("localhost", port))?;
     let mut to = stream.try_clone()?;
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut to);
+        let _ = pour(&mut std::io::stdin().lock(), &mut to);
         let _ = to.shutdown(std::net::Shutdown::Write);
     });
-    // Without a buffer that would keep the last bytes of an answer.
     let mut out = std::io::stdout().lock();
     writeln!(out, "{}", crate::serve::READY)?;
     out.flush()?;
-    let mut part = [0; 1 << 16];
-    loop {
-        let size = std::io::Read::read(&mut stream, &mut part)?;
-        if size == 0 {
-            return Ok(());
-        }
-        out.write_all(&part[..size])?;
-        out.flush()?;
-    }
+    Ok(pour(&mut stream, &mut out)?)
 }
 
 impl Host {
