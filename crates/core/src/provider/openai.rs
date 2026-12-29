@@ -2650,7 +2650,7 @@ impl Loop {
             subject: Subject::Tool(format!("BrowserTab {site}")),
             free: browser.is_free(&session, &action, &site),
             risk: Risk::Unsure,
-            title: browser::question(&site),
+            title: crate::browser::question(&site),
             reason: String::new(),
             kind: RequestKind::Other {
                 subject: format!("BrowserTab {site}"),

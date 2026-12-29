@@ -729,7 +729,7 @@ fn open(
 
 /// `std::io::copy` lets the system do this, which keeps a pipe closed for its reader for as long
 /// as the socket has nothing new. A question would only arrive together with the next one.
-fn pour(from: &mut impl std::io::Read, to: &mut impl Write) -> std::io::Result<()> {
+fn pour(from: &mut impl std::io::Read, to: &mut impl std::io::Write) -> std::io::Result<()> {
     let mut part = [0; 1 << 16];
     loop {
         let size = match from.read(&mut part) {
