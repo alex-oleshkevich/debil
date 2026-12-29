@@ -92,3 +92,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+
+  denrei:
+    needs: publish
+    if: ${{ !failure() && !cancelled() && github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Ship the release in Denrei
+        env:
+          DENREI_API_KEY: ${{ secrets.DENREI_API_KEY }}
+          DENREI_WORKSPACE: ${{ vars.DENREI_WORKSPACE }}
+          DENREI_PROJECT_ID: 01a2c3e0-0785-799d-827c-52a4321cb960
+        run: |
+          if [ -z "$DENREI_API_KEY" ] || [ -z "$DENREI_WORKSPACE" ]; then
+            echo "::notice::No Denrei secret or workspace, nothing is reported"; exit 0
+          fi
+          version=${GITHUB_REF_NAME#v}
+          url="https://denrei.dev/api/workspaces/$DENREI_WORKSPACE/projects/$DENREI_PROJECT_ID/releases"
+          auth="Authorization: Bearer $DENREI_API_KEY"
+          id=$(curl --fail-with-body -sS -H "$auth" -G --data-urlencode "version=$version" "$url" |
+            jq -er 'if length == 1 then .[0].release_id else error("Expected one release with this version") end')
+          curl --fail-with-body -sS -H "$auth" -H 'Content-Type: application/json' --data '{}' "$url/$id/ship"
