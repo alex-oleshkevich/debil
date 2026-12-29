@@ -69,6 +69,32 @@ Each one leaves an app that works, with all tests passing.
 
 Short questions, such as a commit message, stay bound to the connection.
 
+## Step 4 in detail
+
+How it is before this step, for a folder on a server:
+
+| Part | The person | The agent |
+|---|---|---|
+| Terminal | works, ends with the connection | runs commands of its own |
+| Tests | only in the terminal, the tab does not show them | runs them as commands |
+| Debugger | works, ends with the connection | does not have it |
+| Terminal app | "Not on this computer" | does not have it |
+| Browser, emulator, computer use | belong to this computer | does not have them |
+
+Each part has a `Hub` already, which the window and the agent share. It moves into the server, and the window gets a copy, as with sessions.
+
+1. **Tests.** The server runs them and tells the window each result and what is printed. A run goes on without a window.
+2. **Terminal app.** The program runs beside the agent, which gets the tool for it. The window gets what the program writes and draws it by
+   itself. A window that comes back gets the screen as it is now.
+3. **Debugger.** The hub moves whole, with the breakpoints of the folders there. The agent gets the tool.
+4. **Terminal.** The shell belongs to the server and stays when the connection ends. The last megabyte of output comes back with it. It ends when
+   its tab is closed.
+5. **Browser, emulator and computer use.** The agent there gets the tools, and the server asks the window to carry them out on the computer of the
+   person, with the same questions and rules as for a local session. With no window the agent is told so and goes on without them. Of several
+   windows the one that sent the last message is asked. The browser sees `localhost` of the server through the ports that are passed on already.
+
+The server counts as needed while tests, a debugger or a terminal app run. An open terminal alone keeps it for a day.
+
 ## Step 5 in detail
 
 - With each connection the sessions that are still kept here move, one after the other. One that is at work moves when its turn is over.
