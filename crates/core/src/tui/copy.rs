@@ -3,8 +3,8 @@
 
 use super::{Look, Proxy, Screen, Size};
 use crate::calls::Bytes;
-use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::{Cursor, Dimensions as _, Scroll};
+use alacritty_terminal::event::{Event, EventListener, VoidListener};
+use alacritty_terminal::grid::{Charsets, Cursor, Dimensions as _, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::{Cell, Flags};
@@ -32,8 +32,8 @@ pub(super) fn config(history: usize) -> Config {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Piece {
     look: Look,
-    /// `said` draws the whole screen, which has this size.
-    whole: Option<Size>,
+    /// `said` draws the whole screen, together with this.
+    whole: Option<Whole>,
     /// How much the program had written before `said`, or with it if that is everything.
     from: u64,
     said: Bytes,
@@ -44,6 +44,41 @@ impl Piece {
     /// How much there is to send.
     pub fn size(&self) -> usize {
         self.said.0.len()
+    }
+}
+
+/// What belongs to a screen and cannot be reached by writing to it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Whole {
+    size: Size,
+    cursor: Place,
+    saved: Place,
+    /// Cells such as half of a wide character: line, column, character and flags.
+    odd: Vec<(i32, usize, char, u16)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Place {
+    line: usize,
+    column: usize,
+    /// The next character goes to the next line.
+    wraps: bool,
+}
+
+impl Place {
+    fn of(cursor: &Cursor<Cell>) -> Self {
+        Self {
+            line: cursor.point.line.0.max(0) as usize,
+            column: cursor.point.column.0,
+            wraps: cursor.input_needs_wrap,
+        }
+    }
+
+    /// A server may say anything, so it stays on the screen.
+    fn give(self, cursor: &mut Cursor<Cell>, size: Size) {
+        let line = Line(self.line.min(size.rows.saturating_sub(1)) as i32);
+        cursor.point = Point::new(line, Column(self.column.min(size.columns.saturating_sub(1))));
+        cursor.input_needs_wrap = self.wraps;
     }
 }
 
@@ -70,6 +105,8 @@ struct Seen {
     /// As it was when the program began to draw something that is to appear at once.
     before: Option<Hidden>,
     finished: bool,
+    /// It went to its own screen or left it. A copy may not know what the other one was like.
+    switched: bool,
 }
 
 impl Perform for Seen {
@@ -109,6 +146,7 @@ impl Perform for Seen {
                 for number in numbers {
                     match number {
                         3 => self.now.margins = None,
+                        1049 => self.switched = true,
                         2026 if action == 'h' => drop(self.before.get_or_insert(self.now.clone())),
                         2026 => self.before = None,
                         _ => {}
@@ -148,6 +186,7 @@ impl Follower {
             self.parser.advance(&mut self.seen, std::slice::from_ref(byte));
             if self.seen.finished && self.seen.before.is_none() || self.half.len() > MOST_HALF {
                 self.half.clear();
+                self.anew += u64::from(std::mem::take(&mut self.seen.switched));
             }
         }
         self.kept.extend(bytes);
@@ -157,12 +196,6 @@ impl Follower {
 
     pub fn resized(&mut self) {
         self.seen.now.margins = None;
-        self.anew += 1;
-    }
-
-    /// Below the screen that a program had for itself is the one from before, of which a copy
-    /// may know nothing.
-    pub fn left_screen(&mut self) {
         self.anew += 1;
     }
 
@@ -190,10 +223,16 @@ impl Follower {
             },
             None => {
                 let mut said = drawn(term, self.seen.before.as_ref().unwrap_or(&self.seen.now));
+                let whole = Whole {
+                    size: size_of(term),
+                    cursor: Place::of(&term.grid().cursor),
+                    saved: Place::of(&term.grid().saved_cursor),
+                    odd: odd(term, &said),
+                };
                 said.extend(&self.half);
                 Piece {
                     look: look.clone(),
-                    whole: Some(Size { columns: term.columns(), rows: term.screen_lines() }),
+                    whole: Some(whole),
                     from: self.total,
                     said: Bytes(said),
                     typed,
@@ -202,6 +241,34 @@ impl Follower {
         };
         Some((piece, now))
     }
+}
+
+fn size_of<T: EventListener>(term: &Term<T>) -> Size {
+    Size { columns: term.columns(), rows: term.screen_lines() }
+}
+
+/// A tab leaves its mark in an empty cell.
+fn plain(c: char) -> char {
+    if c.is_control() { ' ' } else { c }
+}
+
+/// The cells that are not right after `said` was written.
+fn odd<T: EventListener>(term: &Term<T>, said: &[u8]) -> Vec<(i32, usize, char, u16)> {
+    let history = term.grid().history_size();
+    let mut copy = Term::new(config(history), &size_of(term), VoidListener);
+    Processor::<StdSyncHandler>::new().advance(&mut copy, said);
+    let first = -(history.min(copy.grid().history_size()) as i32);
+    let mut odd = vec![];
+    for line in first..term.screen_lines() as i32 {
+        for column in 0..term.columns() {
+            let at = Point::new(Line(line), Column(column));
+            let (cell, other) = (&term.grid()[at], &copy.grid()[at]);
+            if (plain(cell.c), cell.flags) != (plain(other.c), other.flags) {
+                odd.push((line, column, plain(cell.c), cell.flags.bits()));
+            }
+        }
+    }
+    odd
 }
 
 /// How a cell looks, as the numbers that tell a terminal so.
@@ -249,6 +316,7 @@ struct Pen {
     text: String,
     style: String,
     link: Option<alacritty_terminal::term::cell::Hyperlink>,
+    sets: Charsets,
 }
 
 impl Pen {
@@ -270,17 +338,26 @@ impl Pen {
 
     fn cell(&mut self, cell: &Cell) {
         self.take_style(cell);
-        self.text.push(if cell.c.is_control() { ' ' } else { cell.c });
+        self.text.push(plain(cell.c));
         self.text.extend(cell.zerowidth().into_iter().flatten());
     }
 
-    fn cursor(&mut self, cursor: &Cursor<Cell>, top: i32) {
-        let line = (cursor.point.line.0 - top).max(0) + 1;
-        self.text += &format!("\x1b[{line};{}H", cursor.point.column.0 + 1);
+    fn take_sets(&mut self, cursor: &Cursor<Cell>) {
+        for (index, sign) in
+            [(CharsetIndex::G0, '('), (CharsetIndex::G1, ')'), (CharsetIndex::G2, '*'), (CharsetIndex::G3, '+')]
+        {
+            let set = cursor.charsets[index];
+            if set != self.sets[index] {
+                let lines = set == StandardCharset::SpecialCharacterAndLineDrawing;
+                self.text += &format!("\x1b{sign}{}", if lines { '0' } else { 'B' });
+                self.sets[index] = set;
+            }
+        }
     }
 }
 
-/// What makes the screen of another terminal of the same size look and work like this one.
+/// What makes the screen of another terminal of the same size look and work like this one, but
+/// for the places of its cursors.
 fn drawn<T: EventListener>(term: &Term<T>, hidden: &Hidden) -> Vec<u8> {
     // ponytail: not the places a program has set for tabs, which hardly any does.
     let (grid, mode) = (term.grid(), *term.mode());
@@ -314,7 +391,13 @@ fn drawn<T: EventListener>(term: &Term<T>, hidden: &Hidden) -> Vec<u8> {
                 f if f.contains(Flags::LEADING_WIDE_CHAR_SPACER) => goes_on && wide(cell(line + 1, 0)),
                 _ => false,
             };
-            if !skipped {
+            // Half of a wide character would take the place of the next cell.
+            let half = wide(one)
+                && (column + 1 == columns || !cell(line, column + 1).flags.contains(Flags::WIDE_CHAR_SPACER));
+            if half {
+                pen.take_style(one);
+                pen.text.push(' ');
+            } else if !skipped {
                 pen.cell(one);
             }
         }
@@ -330,13 +413,11 @@ fn drawn<T: EventListener>(term: &Term<T>, hidden: &Hidden) -> Vec<u8> {
             pen.text += &format!("\x1b]{which};rgb:{:02x}/{:02x}/{:02x}\x1b\\", c.r, c.g, c.b);
         }
     }
-    let mut top = 0;
     if let Some((from, to)) = hidden.margins {
         pen.text += &format!("\x1b[{from};{}r", to.min(term.screen_lines() as u16));
-        top = i32::from(from) - 1;
     }
-    pen.cursor(&grid.saved_cursor, 0);
     pen.take_style(&grid.saved_cursor.template);
+    pen.take_sets(&grid.saved_cursor);
     pen.text += "\x1b7";
     let usual = TermMode::default();
     for (flag, name) in [
@@ -371,29 +452,11 @@ fn drawn<T: EventListener>(term: &Term<T>, hidden: &Hidden) -> Vec<u8> {
         };
         pen.text += &format!("\x1b[{} q", number - i32::from(style.blinking));
     }
-    let top = if mode.contains(TermMode::ORIGIN) { top } else { 0 };
-    let cursor = &grid.cursor;
-    if cursor.input_needs_wrap {
-        // It stands behind the last cell, which is only so after that one was written.
-        let Point { line, column } = cursor.point;
-        let wide = column.0 > 0 && cell(line.0, column.0).flags.contains(Flags::WIDE_CHAR_SPACER);
-        let last = Point::new(line, column - usize::from(wide));
-        pen.cursor(&Cursor { point: last, ..cursor.clone() }, top);
-        pen.cell(cell(last.line.0, last.column.0));
-    } else {
-        pen.cursor(cursor, top);
-    }
-    pen.take_style(&cursor.template);
+    pen.take_style(&grid.cursor.template);
     if mode.contains(TermMode::INSERT) {
         pen.text += "\x1b[4h";
     }
-    for (index, sign) in
-        [(CharsetIndex::G0, '('), (CharsetIndex::G1, ')'), (CharsetIndex::G2, '*'), (CharsetIndex::G3, '+')]
-    {
-        if cursor.charsets[index] == StandardCharset::SpecialCharacterAndLineDrawing {
-            pen.text += &format!("\x1b{sign}0");
-        }
-    }
+    pen.take_sets(&grid.cursor);
     if hidden.shifted {
         pen.text.push('\x0e');
     }
@@ -484,10 +547,10 @@ impl Screens {
         };
         let known = all.get(session).filter(|one| one.look.number == piece.look.number);
         let changed = known.is_none_or(|one| one.look != piece.look);
-        match (known.is_some(), piece.whole) {
+        match (known.is_some(), &piece.whole) {
             (true, _) => {}
-            (false, Some(size)) => {
-                all.insert(session.into(), Shown::new(piece.look.clone(), size, self.history));
+            (false, Some(whole)) => {
+                all.insert(session.into(), Shown::new(piece.look.clone(), whole.size, self.history));
             }
             (false, None) => return log::error!("the beginning of a terminal app is missing"),
         }
@@ -497,10 +560,10 @@ impl Screens {
             let mut term = one.screen.lock();
             // Some of it may be here already, from when this window came.
             let mut new = &piece.said.0[..];
-            match piece.whole {
-                Some(size) => {
+            match &piece.whole {
+                Some(whole) => {
                     one.parser = Processor::new();
-                    term.resize(size);
+                    term.resize(whole.size);
                     one.total = piece.from;
                 }
                 None => {
@@ -510,9 +573,21 @@ impl Screens {
                 }
             }
             one.parser.advance(&mut *term, new);
+            if let Some(whole) = &piece.whole {
+                let (size, grid) = (size_of(&*term), term.grid_mut());
+                whole.cursor.give(&mut grid.cursor, size);
+                whole.saved.give(&mut grid.saved_cursor, size);
+                let lines = -(grid.history_size() as i32)..size.rows as i32;
+                for (line, column, c, flags) in &whole.odd {
+                    if lines.contains(line) && *column < size.columns {
+                        let cell = &mut grid[Line(*line)][Column(*column)];
+                        (cell.c, cell.flags) = (plain(*c), Flags::from_bits_truncate(*flags));
+                    }
+                }
+            }
             while let Ok(event) = one.asked.try_recv() {
                 // A screen that is drawn anew says again what was said before.
-                if let (Event::ClipboardStore(_, text), None) = (event, piece.whole) {
+                if let (Event::ClipboardStore(_, text), None) = (event, &piece.whole) {
                     one.copied = Some(text);
                 }
             }
@@ -543,7 +618,6 @@ mod tests {
     use super::super::HISTORY;
     use super::super::screen::shot;
     use super::*;
-    use alacritty_terminal::event::VoidListener;
 
     struct Real {
         term: Term<VoidListener>,
@@ -561,12 +635,8 @@ mod tests {
         }
 
         fn write(&mut self, bytes: &[u8]) {
-            let own = self.term.mode().contains(TermMode::ALT_SCREEN);
             self.parser.advance(&mut self.term, bytes);
             self.follower.wrote(bytes);
-            if own && !self.term.mode().contains(TermMode::ALT_SCREEN) {
-                self.follower.left_screen();
-            }
         }
 
         fn piece(&self, known: &mut Option<Known>) -> Option<Piece> {
@@ -667,7 +737,7 @@ mod tests {
         assert_eq!(real.piece(&mut known), None);
         real.write(b"two\r\n");
         let piece = real.piece(&mut known).unwrap();
-        assert_eq!((piece.whole, &piece.said.0[..]), (None, &b"two\r\n"[..]));
+        assert_eq!((&piece.whole, &piece.said.0[..]), (&None, &b"two\r\n"[..]));
         // It had this already when it came.
         screens.take("s", Some(piece.clone()));
         screens.take("s", Some(piece));

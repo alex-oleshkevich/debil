@@ -112,7 +112,10 @@ fn works_in_a_folder_on_another_computer() {
         for mut stream in site.incoming().flatten() {
             // A browser keeps its end open while it waits for the answer.
             let mut first = [0; 5];
-            stream.read_exact(&mut first).unwrap();
+            // Whoever only looks whether something listens says nothing.
+            if stream.read_exact(&mut first).is_err() {
+                continue;
+            }
             if &first == b"GET /" {
                 stream.write_all(b"page").unwrap();
                 continue;

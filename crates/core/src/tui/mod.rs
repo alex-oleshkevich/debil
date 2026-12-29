@@ -493,16 +493,10 @@ impl Hub {
     fn wrote(&self, session: &str, number: u64, bytes: &[u8], draw: impl FnOnce(&[u8])) {
         // The screen and what the windows are told of it change as one.
         let mut runs = self.runs();
-        let run = runs.get_mut(session).filter(|run| run.look.number == number);
-        let own_screen = |run: &Run| run.screen.lock().mode().contains(TermMode::ALT_SCREEN);
-        let own = run.as_deref().is_some_and(own_screen);
         draw(bytes);
-        if let Some(run) = run {
+        if let Some(run) = runs.get_mut(session).filter(|run| run.look.number == number) {
             (run.drawn, run.begun) = (Instant::now(), true);
             run.follower.wrote(bytes);
-            if own && !own_screen(run) {
-                run.follower.left_screen();
-            }
         }
         drop(runs);
         self.redraw();
