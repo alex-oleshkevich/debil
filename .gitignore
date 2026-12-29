@@ -1,2 +1,7 @@
 target
 .codegraph
+
+# Made by `apm install` from apm.yml and .apm/skills
+/.agents/skills
+/.claude/skills
+apm_modules/

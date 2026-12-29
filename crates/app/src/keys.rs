@@ -53,7 +53,8 @@ pub const LIST: [(&str, &[(&str, Keys)]); 7] = [
             ("Mark as done", Of("debil::MarkDone")),
             ("Copy a link to it", Of("debil::CopyLink")),
             ("Changes", Of("debil::ToggleChanges")),
-            ("Right panel", Of("debil::TogglePane")),
+            ("Panels beside it", Of("debil::TogglePane")),
+            ("Split to the right", Of("debil::SplitRight")),
             ("Terminal", Of("debil::ToggleTerminal")),
             ("Allow a request", Of("debil::AllowRequest")),
             ("Always allow it", Of("debil::AllowAlways")),
@@ -150,7 +151,7 @@ pub const LIST: [(&str, &[(&str, Keys)]); 7] = [
 ];
 
 /// What VS Code and its relatives call the same thing.
-const ELSEWHERE: [(&str, &str); 17] = [
+const ELSEWHERE: [(&str, &str); 18] = [
     ("workbench.action.quickOpen", "debil::OpenFile"),
     ("workbench.action.showCommands", "debil::OpenPalette"),
     ("workbench.action.findInFiles", "debil::FindInFiles"),
@@ -164,6 +165,7 @@ const ELSEWHERE: [(&str, &str); 17] = [
         "debil::ToggleTerminal",
     ),
     ("workbench.action.closeActiveEditor", "debil::CloseTab"),
+    ("workbench.action.splitEditor", "debil::SplitRight"),
     ("workbench.action.navigateBack", "debil::GoBack"),
     ("workbench.action.navigateForward", "debil::GoForward"),
     ("workbench.action.quit", "debil::Quit"),
@@ -215,7 +217,8 @@ fn replaced(
         };
         // If none of the keys works in the terminal, the new one does not either.
         let left = |old: &KeyBinding| {
-            own.iter().any(|b| is_no_action(b.action()) && b.keystrokes() == old.keystrokes())
+            let there = |b: &KeyBinding| b.predicate().is_some_and(|place| place.to_string() == "Terminal");
+            own.iter().any(|b| is_no_action(b.action()) && there(b) && b.keystrokes() == old.keystrokes())
         };
         let shell = own.iter().filter(|b| is_of(b, name)).all(left);
         own.retain(|b| !is_of(b, name));

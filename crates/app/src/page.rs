@@ -107,7 +107,7 @@ impl EditorView {
     pub(crate) fn page_view(&self, file: &OpenFile, cx: &mut Context<Self>) -> AnyElement {
         let dir = file.path.parent().unwrap_or(Path::new("/")).to_owned();
         let (view, pictures) = (cx.weak_entity(), dir.clone());
-        let scroll = self.page_scroll.clone();
+        let scroll = file.scroll.clone();
         with_menus(dressed(TextView::new(&file.page)), dir.clone())
             .image_source(move |url| match local_picture(url, &pictures) {
                 Some(path) => ImageSource::from(path),

@@ -1,0 +1,24 @@
+name: debil
+version: 0.1.0
+targets:
+  - claude
+  - agent-skills
+# `uvx --from apm-cli==0.40.2 apm install` puts these into .claude/skills and .agents/skills.
+# The skills of this project are in .apm/skills.
+dependencies:
+  apm:
+    # The window. The version is the one in crates/app/Cargo.toml.
+    - longbridge/gpui-kit/skills/gpui-kit#v1.1.0
+    - longbridge/gpui-kit/skills/gpui-kit-design-guides#v1.1.0
+
+    # Work
+    - multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines#2c606141936f1eeef17fa3043a72095b4765b9c2
+    - alex-oleshkevich/skills/plan-precision#255de540f0ab6a59a15b8894f490aad1ea6335a7
+
+    # Rust
+    - apollographql/skills/skills/rust-best-practices#9dda1397730370aeb8df4ff8f2015c34c86b5003
+    - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns#0ab5ae1b22bf5b9f9c1a1c458304cb7b1bb1034a
+    - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-troubleshooting#0ab5ae1b22bf5b9f9c1a1c458304cb7b1bb1034a
+    - mohitmishra786/low-level-dev-skills/skills/rust/rust-debugging#bdc58472fa9f309ed1b3f7d985a0d8e9bd8f4608
+    - trailofbits/skills/plugins/rust-review/skills/rust-review#2be6433b39e009cd2b6fd3be1895f6b1faa5af9a
+    - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges#2be6433b39e009cd2b6fd3be1895f6b1faa5af9a

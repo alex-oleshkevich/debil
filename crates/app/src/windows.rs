@@ -185,7 +185,7 @@ pub fn open(model: Entity<Model>, start: Option<Start>, cx: &mut App) {
 /// The window somebody looks at, or else the one that was opened first.
 fn front(cx: &mut App) -> Option<(AnyWindowHandle, WeakEntity<Shell>)> {
     let active = cx.active_window().map(|w| w.window_id());
-    let open = &cx.global::<Windows>().open;
+    let open = &cx.try_global::<Windows>()?.open;
     let one = open.iter().find(|o| Some(o.window.window_id()) == active);
     let one = one.or(open.first())?;
     Some((one.window, one.shell.clone()))

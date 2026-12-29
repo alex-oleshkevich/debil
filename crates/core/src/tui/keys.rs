@@ -43,10 +43,10 @@ pub fn key_bytes(name: &str, typed: Option<&str>, m: Held, app_cursor: bool) -> 
         "delete" => tilde(3),
         "pageup" => tilde(5),
         "pagedown" => tilde(6),
-        "f1" => "\x1bOP".into(),
-        "f2" => "\x1bOQ".into(),
-        "f3" => "\x1bOR".into(),
-        "f4" => "\x1bOS".into(),
+        "f1" | "f2" | "f3" | "f4" => {
+            let c = (b'P' + name.as_bytes()[1] - b'1') as char;
+            if modifier == 1 { format!("\x1bO{c}") } else { letter(c) }
+        }
         "f5" => tilde(15),
         "f6" => tilde(17),
         "f7" => tilde(18),
@@ -172,6 +172,8 @@ mod tests {
         assert_eq!(bytes("Enter"), b"\r");
         assert_eq!(bytes("Ctrl+C"), b"\x03");
         assert_eq!(bytes("ctrl-right"), b"\x1b[1;5C");
+        assert_eq!(bytes("F1"), b"\x1bOP");
+        assert_eq!(bytes("alt+F4"), b"\x1b[1;3S");
         assert_eq!(bytes("space"), b" ");
         assert_eq!(bytes("-"), b"-");
         assert_eq!(bytes("+"), b"+");

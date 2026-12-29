@@ -314,7 +314,7 @@ pub(super) async fn drive(
                     if let Err(error) = resize(master.get_ref(), new) {
                         log::warn!("the size of a terminal: {error}");
                     }
-                    hub.drew(&session, number);
+                    hub.redraw();
                 }
                 Some(Order::Stop) | None => {
                     open = order.is_some();

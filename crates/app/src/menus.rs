@@ -1,8 +1,9 @@
-//! The menus of the app: native ones on macOS, a bar in the title elsewhere.
+//! The menus of the app: native ones on macOS, and one behind the button in the title bar.
 
+use crate::places::Place;
 use crate::*;
-use gpui_kit::base::GlobalState;
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 
 fn menus() -> Vec<Menu> {
     let menu = |name: &'static str, items: Vec<MenuItem>| Menu {
@@ -61,11 +62,18 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Editor or agents", ToggleSurface),
                 MenuItem::action("All sessions", ShowSessions),
                 line(),
-                MenuItem::action("List of sessions", ToggleSidebar),
-                MenuItem::action("Details", TogglePane),
+                MenuItem::action("Left column", ToggleSidebar),
+                MenuItem::action("Files", ShowExplorer),
+                MenuItem::action("Panels", TogglePane),
+                MenuItem::action("Conversation", ToggleConversation),
                 MenuItem::action("Changes", ToggleChanges),
                 MenuItem::action("Terminal", ToggleTerminal),
+                MenuItem::action("Debugger", ShowDebugger),
                 MenuItem::action("Browser", OpenBrowser),
+                line(),
+                MenuItem::action("Split to the right", SplitRight),
+                MenuItem::action("Agent on the left", ToggleAgentSide),
+                MenuItem::action("Reset the layout", ResetPanels),
                 line(),
                 MenuItem::action("Back", GoBack),
                 MenuItem::action("Forward", GoForward),
@@ -90,11 +98,72 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Copy link", CopyLink),
             ],
         ),
+        menu(PLACES, places().collect()),
     ]
+}
+
+const PLACES: &str = "Go";
+
+fn places() -> impl Iterator<Item = MenuItem> {
+    let all = Place::ALL.into_iter().enumerate();
+    all.map(|(n, place)| MenuItem::action(place.label(), GoTo(n)))
+}
+
+/// Fills a menu with what the native ones have. `on` says which entries have a tick.
+fn fill(
+    menu: PopupMenu,
+    items: impl IntoIterator<Item = MenuItem>,
+    on: &impl Fn(&dyn Action) -> bool,
+) -> PopupMenu {
+    items.into_iter().fold(menu, |menu, item| match item {
+        MenuItem::Separator => menu.separator(),
+        MenuItem::Action { name, action, .. } => {
+            let item = PopupMenuItem::new(name).checked(on(&*action));
+            menu.item(item.action(action))
+        }
+        _ => menu,
+    })
+}
+
+/// The menu behind the button: the usual things, the others in groups, and the places.
+pub fn all(
+    menu: PopupMenu,
+    agent_left: bool,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let on = move |action: &dyn Action| agent_left && action.partial_eq(&ToggleAgentSide);
+    // Copy and the like are for what had the keyboard before.
+    let menu = match window.focused(cx) {
+        Some(focused) => menu.action_context(focused),
+        None => menu,
+    };
+    let first = [
+        MenuItem::action("New session", NewSessionAction),
+        MenuItem::action("New window", NewWindow),
+        MenuItem::action("Open folder…", OpenFolder),
+        MenuItem::separator(),
+    ];
+    let mut menu = fill(menu.min_w(px(240.)), first, &on);
+    for (n, group) in menus().into_iter().enumerate() {
+        if group.name == PLACES {
+            continue;
+        }
+        let name = if n == 0 { "File".into() } else { group.name };
+        let items = std::cell::Cell::new(Some(group.items));
+        menu = menu.submenu(name, window, cx, move |menu, _, _| {
+            fill(menu.min_w(px(240.)), items.take().unwrap_or_default(), &on)
+        });
+    }
+    let last = [
+        MenuItem::separator(),
+        MenuItem::action("All commands", OpenPalette),
+        MenuItem::action("Quit", Quit),
+    ];
+    let rest = [MenuItem::separator()].into_iter().chain(places());
+    fill(menu, rest.chain(last), &on)
 }
 
 pub fn set(cx: &mut App) {
     cx.set_menus(menus());
-    let owned = menus().into_iter().map(Menu::owned).collect();
-    GlobalState::global_mut(cx).set_app_menus(owned);
 }

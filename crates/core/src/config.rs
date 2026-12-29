@@ -201,6 +201,8 @@ pub struct Settings {
     pub sidebar: Sidebar,
     /// The overview stands beside a session.
     pub details: bool,
+    /// The conversation stands to the left of its panels, not to the right.
+    pub agent_left: bool,
     /// New sessions stop once they have cost this many dollars.
     pub spend_limit: Option<f64>,
     /// How a model was last used, by agent and model.
@@ -293,6 +295,7 @@ impl Default for Settings {
             forges: BTreeMap::new(),
             sidebar: Sidebar::default(),
             details: true,
+            agent_left: false,
             spend_limit: None,
             tunings: BTreeMap::new(),
             board: false,
