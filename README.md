@@ -246,7 +246,8 @@ What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs
 **Not proven**
 
 - Codex with a real model. The test account is out of quota until 27 December 2026, so Codex ran against a mock model server.
-- macOS and Windows. Nothing was compiled for them.
+- macOS. GitHub builds it and runs the tests there, but nobody has used the window. See
+  [what is known](docs/issues/macos-windows.md). Nothing was compiled for Windows.
 - Remote servers far away or on a slow line, a laptop that sleeps, and arm64. A container on the same computer was used.
 - On Wayland: a click on a notification, dropping files, input methods.
 - Dictation with a real microphone and with the larger model.

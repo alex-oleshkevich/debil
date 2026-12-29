@@ -21,6 +21,7 @@ pub struct News {
 }
 
 impl News {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn text(&self) -> String {
         let agents = |n: usize| if n == 1 { "agent" } else { "agents" };
         match (self.waiting.len(), self.working) {
