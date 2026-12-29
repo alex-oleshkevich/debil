@@ -14,7 +14,7 @@ scripted model.
 | Tests | unittest: the tree and the output | |
 | Terminal apps | 13 scenarios of an agent, Claude and Codex, 63 combinations of keys | the program crashes while the agent types |
 | Android | the tab with a stand-in for the emulator, and the note about a crash in a panel 320 pixels wide | |
-| A folder on a server | connect, an agent that works there, its changes, a terminal, a file in a tab of its own | the connection cut while a command waits to be allowed, "Connect", then allowed; the app started without the server |
+| A folder on a server | connect, an agent that works there, its changes, a terminal, a file in a tab of its own at the first click | the connection cut while a command waits to be allowed, "Connect", then allowed; a click on a file without a connection: it says why; the app started without the server |
 | Narrow conversation | rows without room wrap | the narrowest there is |
 | Themes | light and dark | |
 
