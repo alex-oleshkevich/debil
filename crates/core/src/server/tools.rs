@@ -6,6 +6,8 @@ use super::*;
 const PACE: Duration = Duration::from_millis(100);
 /// A terminal app is something to look at while it moves.
 const FRAME: Duration = Duration::from_millis(16);
+/// Somebody who steps through a program should not have to wait.
+const STEP: Duration = Duration::from_millis(30);
 /// Not more than this in a second goes to a window, which may be far away.
 const MOST: usize = 1 << 20;
 
@@ -64,6 +66,69 @@ impl Server {
             }
         }
         sent
+    }
+
+    pub(super) fn follow_debugger(&self) {
+        let Some(hub) = &self.runtime.debugger else { return };
+        let (me, mut changes) = (self.me.clone(), hub.watch());
+        spawn_local(async move {
+            while changes.changed().await.is_ok() {
+                let Some(server) = me.upgrade() else { return };
+                let sent = {
+                    let mut server = server.borrow_mut();
+                    let sent = server.tell_debugger();
+                    server.tell();
+                    sent
+                };
+                drop(server);
+                let pause = Duration::from_secs_f64(sent as f64 / MOST as f64);
+                tokio::time::sleep(pause.max(STEP)).await;
+            }
+        });
+    }
+
+    fn tell_debugger(&mut self) -> usize {
+        let Some(hub) = self.runtime.debugger.clone().filter(|_| !self.windows.is_empty()) else {
+            return 0;
+        };
+        let pieces = hub.pieces(&mut self.debugged);
+        let sent = pieces.iter().map(|piece| piece.size()).sum();
+        self.news.extend(pieces.into_iter().map(|piece| (None, Told::Debug(Box::new(piece)))));
+        sent
+    }
+
+    pub(super) fn all_debug(&self) -> Vec<debug::Piece> {
+        let hub = self.runtime.debugger.as_ref();
+        hub.map_or(vec![], |hub| hub.pieces(&mut debug::Known::default()))
+    }
+
+    pub(super) fn debug(&mut self, place: PathBuf, wish: debug::Wish, reply: Reply) {
+        let Some(hub) = self.runtime.debugger.clone() else {
+            return reply.give(self, Err("There is no debugger here.".into()));
+        };
+        let me = self.me.clone();
+        // One after the other, as far as they do not have to wait for the program.
+        let mut work = Box::pin(async move { hub.fulfil(&place, wish).await });
+        let settle = move |server: &mut Self, answer: anyhow::Result<String>| {
+            // Whoever gets the answer has seen what came of it.
+            server.tell_debugger();
+            reply.give(server, answer.map_err(|error| format!("{error:#}")));
+        };
+        let begun = {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            work.as_mut().poll(&mut context)
+        };
+        if let std::task::Poll::Ready(answer) = begun {
+            return settle(self, answer);
+        }
+        spawn_local(async move {
+            let answer = work.await;
+            if let Some(server) = me.upgrade() {
+                let mut server = server.borrow_mut();
+                settle(&mut server, answer);
+                server.tell();
+            }
+        });
     }
 
     pub(super) fn all_apps(&self) -> Vec<(String, tui::Piece)> {

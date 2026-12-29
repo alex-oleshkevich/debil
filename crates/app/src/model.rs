@@ -284,8 +284,8 @@ impl Model {
         runtime.browser = Some(hub.clone());
         let android = debil_core::android::Hub::new(store.root.join("android"));
         runtime.android = Some(android.clone());
-        let debugger = debil_core::debug::Hub::new(store.root.join("breakpoints.json"));
-        runtime.debugger = Some(debugger.clone());
+        runtime.debugger = Some(debil_core::debug::Hub::new(store.root.join("breakpoints.json")));
+        let (debugger, errands) = debil_core::debug::Hub::copy();
         runtime.terminal_app = Some(debil_core::tui::Hub::new());
         let (screen, looking) = Screen::new(store.root.join("remote-control.token"));
         screen.limit(&settings.computer_program);
@@ -379,6 +379,10 @@ impl Model {
         model.load_logins(renewed, cx);
         model.load_forges(cx);
         model.watch_browser(cx);
+        for piece in start.debug {
+            model.debugger.take(piece);
+        }
+        model.run_errands(errands, cx);
         crate::tui_view::watch(&model.tui, cx);
         crate::android_view::watch(android, cx);
         model
@@ -1126,6 +1130,23 @@ impl Model {
         .detach();
     }
 
+    /// Takes what a person does with the debugger to the server it is for.
+    fn run_errands(&self, mut errands: UnboundedReceiver<debil_core::debug::Errand>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Some(errand) = errands.recv().await {
+                let done = errand.done;
+                let Ok(answer) = this.read_with(cx, |this, _| this.client.ask(errand.ask)) else {
+                    return;
+                };
+                cx.background_spawn(async move {
+                    done(answer.await.unwrap_or_else(|_| Err("It was stopped.".into())));
+                })
+                .detach();
+            }
+        })
+        .detach();
+    }
+
     fn hear(&mut self, told: Told, cx: &mut Context<Self>) {
         for told in self.client.hear(told) {
             self.take(told, cx);
@@ -1178,9 +1199,11 @@ impl Model {
                 cx.emit(ModelEvent::Files(session));
             }
             Told::Tests(piece) => return self.tests.take(piece),
+            Told::Debug(piece) => return self.debugger.take(*piece),
             Told::App(id, piece) => return self.tui.take(&id, piece.map(|piece| *piece)),
             Told::Anew(host) => {
                 self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host));
+                self.debugger.lose(&host);
                 let there = |s: &Session| host::of(&s.meta.cwd).as_ref() == Some(&host);
                 self.tui.lose(|id| self.session(id).is_some_and(there));
                 return;

@@ -65,6 +65,8 @@ pub struct DebugPanel {
     model: Entity<Model>,
     hub: Arc<Hub>,
     folder: Option<PathBuf>,
+    /// The command of the last time stands there, or stood.
+    recalled_command: bool,
     /// What there is to run is being looked for.
     looking: bool,
     ask: Ask,
@@ -161,6 +163,7 @@ impl DebugPanel {
             model,
             hub,
             folder: None,
+            recalled_command: false,
             looking: false,
             ask,
             command,
@@ -209,9 +212,9 @@ impl DebugPanel {
         if self.folder.as_ref() == Some(&folder) {
             return;
         }
-        let command = self.hub.command(&folder).unwrap_or_default();
+        self.recalled_command = false;
         self.command
-            .update(cx, |input, cx| input.set_value(command, window, cx));
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.tests.update(cx, |tests, cx| tests.set_folder(folder.clone(), window, cx));
         self.folder = Some(folder);
         (self.targets, self.near) = (vec![], None);
@@ -262,6 +265,16 @@ impl DebugPanel {
         let Some(folder) = self.folder.clone() else {
             return;
         };
+        // A server may say only later what was run there.
+        if !self.recalled_command
+            && let Some(command) = self.hub.command(&folder)
+        {
+            self.recalled_command = true;
+            if self.command.read(cx).value().is_empty() {
+                self.command
+                    .update(cx, |input, cx| input.set_value(command, window, cx));
+            }
+        }
         let look = self.hub.look(&folder);
         self.points = self.hub.points_in(&folder);
         let (seen, fresh, news) = self.hub.news(&folder, self.seen);

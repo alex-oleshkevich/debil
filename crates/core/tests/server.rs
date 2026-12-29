@@ -5,6 +5,7 @@
 use alacritty_terminal::grid::Dimensions as _;
 use debil_core::calls::Bytes;
 use debil_core::config::{Agent, Backend};
+use debil_core::debug;
 use debil_core::event::{Answer, Body, Event, Item, Level, Mode, Prompt, TurnEnd};
 use debil_core::host::{self, Host};
 use debil_core::rules::RuleStore;
@@ -84,12 +85,14 @@ fn main() {
         ("what_cannot_be_sent_comes_back", what_cannot_be_sent_comes_back),
         ("tests_run_where_the_folder_is", tests_run_where_the_folder_is),
         ("a_terminal_app_runs_where_the_session_is", a_terminal_app_runs_where_the_session_is),
+        ("breakpoints_are_kept_where_the_file_is", breakpoints_are_kept_where_the_file_is),
     ];
     let far: &[Test] = &[
         ("agents_go_on_without_a_connection", agents_go_on_without_a_connection),
         ("nothing_is_done_twice", nothing_is_done_twice),
         ("tests_go_on_without_a_connection", tests_go_on_without_a_connection),
         ("a_terminal_app_goes_on_without_a_connection", a_terminal_app_goes_on_without_a_connection),
+        ("breakpoints_wait_for_the_connection", breakpoints_wait_for_the_connection),
         ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
         ("two_windows_see_the_same", two_windows_see_the_same),
         ("a_key_is_only_sent_where_its_agent_is_used", a_key_is_only_sent_where_its_agent_is_used),
@@ -210,6 +213,8 @@ fn talk(mut stream: TcpStream, says: &Mutex<Receiver<&str>>, tell: &Sender<Strin
     let _ = write!(stream, "data: [DONE]\n\n");
 }
 
+type Answered = tokio::sync::oneshot::Receiver<Result<String, String>>;
+
 /// The part of a window that this is about.
 struct Desk {
     client: Client,
@@ -222,6 +227,9 @@ struct Desk {
     /// A copy, as a window has one.
     tests: Arc<testing::Hub>,
     apps: Arc<Screens>,
+    debug: Arc<debug::Hub>,
+    errands: UnboundedReceiver<debug::Errand>,
+    waiting: Vec<(Answered, debug::Errand)>,
     wants_key: Vec<(Host, String)>,
     answers: HashMap<u64, Result<String, String>>,
     mock: Mock,
@@ -249,6 +257,7 @@ fn git(dir: &Path, args: &[&str]) {
 fn open(root: &Path, way: Way) -> (Client, UnboundedReceiver<Told>, Arc<Runtime>) {
     let mut runtime = Runtime::new();
     runtime.terminal_app = Some(tui::Hub::new());
+    runtime.debugger = Some(debug::Hub::new(root.join("breakpoints.json")));
     let runtime = Arc::new(runtime);
     // Threads of the one before may still be at their end.
     let start = Instant::now();
@@ -286,6 +295,7 @@ fn desk(way: Way, name: &str) -> Desk {
     git(&dir, &["commit", "-qm", "first"]);
     let (client, told, runtime) = open(&root, way);
     let host = (way == Way::Far).then(|| Host::ssh(name).unwrap());
+    let copy = debug::Hub::copy();
     let mut desk = Desk {
         client,
         told,
@@ -295,6 +305,9 @@ fn desk(way: Way, name: &str) -> Desk {
         tallies: HashMap::new(),
         tests: testing::Hub::new(),
         apps: Screens::new(),
+        debug: copy.0,
+        errands: copy.1,
+        waiting: vec![],
         wants_key: vec![],
         answers: HashMap::new(),
         mock: mock(),
@@ -344,6 +357,7 @@ impl Desk {
                     self.order.push(update.session.clone());
                     self.sessions.insert(update.session.clone(), Session::copy(update));
                 }
+                start.debug.into_iter().for_each(|piece| self.debug.take(piece));
             }
             Told::Session { update, .. } => match self.sessions.get_mut(&update.session) {
                 Some(copy) => assert!(copy.follow(*update), "nothing gets lost on the way"),
@@ -364,8 +378,10 @@ impl Desk {
             Told::Anew(host) => {
                 self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host));
                 let there = |s: &Session| host::of(&s.meta.cwd).as_ref() == Some(&host);
+                self.debug.lose(&host);
                 self.apps.lose(|id| self.sessions.get(id).is_some_and(there));
             }
+            Told::Debug(piece) => self.debug.take(*piece),
             Told::App(id, piece) => self.apps.take(&id, piece.map(|piece| *piece)),
             Told::Spaces(_) | Told::Automations(_) | Told::Link(..) => {}
             Told::There(..) => panic!("the client tells it as if it were from here"),
@@ -377,6 +393,7 @@ impl Desk {
     fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         let start = Instant::now();
         while !done(self) {
+            self.run_errands();
             match self.told.try_recv() {
                 Ok(told) => self.hear(told),
                 Err(_) if start.elapsed() < PATIENCE => {
@@ -389,6 +406,19 @@ impl Desk {
                     self.news,
                     self.sessions.values().map(|s| &s.items).collect::<Vec<_>>()
                 ),
+            }
+        }
+    }
+
+    /// What the copy of the debugger wants from the server.
+    fn run_errands(&mut self) {
+        while let Ok(errand) = self.errands.try_recv() {
+            self.waiting.push((self.client.ask(errand.ask.clone()), errand));
+        }
+        for (mut answer, errand) in std::mem::take(&mut self.waiting) {
+            match answer.try_recv() {
+                Ok(answer) => (errand.done)(answer),
+                Err(_) => self.waiting.push((answer, errand)),
             }
         }
     }
@@ -475,6 +505,7 @@ impl Desk {
         self.runtime.shutdown();
         drop((self.client, self.told, self.runtime));
         let (client, told, runtime) = open(&self.root, self.way);
+        let copy = debug::Hub::copy();
         let mut desk = Desk {
             client,
             told,
@@ -485,6 +516,9 @@ impl Desk {
             tallies: HashMap::new(),
             tests: testing::Hub::new(),
             apps: Screens::new(),
+            debug: copy.0,
+            errands: copy.1,
+            waiting: vec![],
             wants_key: vec![],
             answers: HashMap::new(),
             ..self
@@ -787,6 +821,7 @@ fn from_elsewhere(desk: &Desk) -> Desk {
     let host = Host::ssh(&name).unwrap();
     let root = desk.root.join("other");
     let (client, told, runtime) = open(&root, Way::Far);
+    let copy = debug::Hub::copy();
     Desk {
         client,
         told,
@@ -797,6 +832,9 @@ fn from_elsewhere(desk: &Desk) -> Desk {
         tallies: HashMap::new(),
         tests: testing::Hub::new(),
         apps: Screens::new(),
+        debug: copy.0,
+        errands: copy.1,
+        waiting: vec![],
         wants_key: vec![],
         answers: HashMap::new(),
         mock: mock(),
@@ -992,6 +1030,65 @@ fn a_terminal_app_goes_on_without_a_connection(mut desk: Desk) {
     assert!(desk.apps.look(&id).unwrap().end.unwrap().contains("server"));
     let within = |v: &str| v.strip_prefix("HOME=").is_some_and(|v| Path::new(v) == home);
     desk.until("the end of the program", |_| processes(|line| line.contains("app.py"), within).is_empty());
+}
+
+fn lines(desk: &Desk, file: &Path) -> Vec<u32> {
+    desk.debug.points(file).iter().map(|point| point.line).collect()
+}
+
+fn breakpoints_are_kept_where_the_file_is(mut desk: Desk) {
+    let file = desk.dir.join("a.txt");
+    desk.debug.toggle(&file, 1);
+    assert_eq!(lines(&desk, &file), [1]);
+    let kept = match desk.way {
+        Way::Far => desk.kept.with_file_name("breakpoints.json"),
+        _ => desk.root.join("breakpoints.json"),
+    };
+    let name = format!("{:?}", desk.real.join("a.txt"));
+    let has = |_: &Desk| std::fs::read_to_string(&kept).is_ok_and(|text| text.contains(&name));
+    desk.until("the file", has);
+    // A command that is no program. The debugger says so, and the window hears it.
+    let dir = desk.dir.clone();
+    let hub = desk.debug.clone();
+    let runtime = desk.runtime.clone();
+    let mut begun = runtime.run(move || async move { hub.start(&dir, "./nothing", None).await });
+    let answered = std::cell::Cell::new(false);
+    desk.until("the answer", |_| {
+        answered.set(answered.get() || begun.try_recv().is_ok());
+        answered.get()
+    });
+    let dir = desk.dir.clone();
+    desk.until("the error", |d| d.debug.look(&dir).error.is_some());
+    assert_eq!(desk.debug.look(&dir).command, "./nothing");
+    desk.until("the command", |d| d.debug.command(&dir).as_deref() == Some("./nothing"));
+    // The next window has it all.
+    let desk = match desk.way {
+        Way::Far => {
+            let mut other = from_elsewhere(&desk);
+            other.client.meet(&other.host.clone().unwrap());
+            let file = other.dir.join("a.txt");
+            other.until("the breakpoints", |d| lines(d, &file) == [1]);
+            return;
+        }
+        _ => desk.restart(),
+    };
+    assert_eq!(lines(&desk, &file), [1]);
+}
+
+fn breakpoints_wait_for_the_connection(mut desk: Desk) {
+    desk.create("one");
+    let file = desk.dir.join("a.txt");
+    desk.debug.toggle(&file, 1);
+    let kept = desk.kept.with_file_name("breakpoints.json");
+    desk.until("the file", |_| kept.exists());
+    desk.cut();
+    desk.debug.toggle(&file, 2);
+    desk.debug.toggle(&file, 1);
+    assert_eq!(lines(&desk, &file), [2]);
+    desk.back();
+    let is = |text: String| text.contains("\"line\":2") && !text.contains("\"line\":1");
+    desk.until("the change", |_| std::fs::read_to_string(&kept).is_ok_and(is));
+    assert_eq!(lines(&desk, &file), [2]);
 }
 
 fn a_newer_server_takes_over(mut desk: Desk) {

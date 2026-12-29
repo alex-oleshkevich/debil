@@ -120,6 +120,7 @@ impl Far for Start {
             lost: self.lost.at(host),
             tests: self.tests.at(host),
             apps: self.apps,
+            debug: self.debug.at(host),
         }
     }
 }
@@ -152,6 +153,7 @@ impl Far for Told {
             }
             Told::News(news) => Told::News(news.at(host)),
             Told::Tests(piece) => Told::Tests(piece.at(host)),
+            Told::Debug(piece) => Told::Debug(Box::new(piece.at(host))),
             other => other,
         }
     }

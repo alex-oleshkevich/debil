@@ -2,6 +2,7 @@
 //! each, since signing in takes its time.
 
 use super::*;
+use crate::debug::Wish;
 use crate::host;
 use crate::rules::Rule;
 use crate::serve::{Down, Up};
@@ -91,6 +92,11 @@ fn need(ask: &Ask) -> Need {
         Ask::Adopt(_) => Need::Nothing,
         Ask::To(_, Do::App(App::Start { .. } | App::Stop)) => Need::Now,
         Ask::To(_, Do::App(App::Close)) => Need::Later,
+        Ask::Debug(_, wish) => match **wish {
+            Wish::Points(_) | Wish::Watch(_) | Wish::Traps(_) | Wish::Adopt(_) => Need::Later,
+            Wish::Start(_) | Wish::Stop => Need::Now,
+            _ => Need::Nothing,
+        },
         // Keys that arrive much later would do something else.
         Ask::To(_, Do::App(_)) => Need::Nothing,
         Ask::BringSpace(_) => Need::Later,
@@ -322,6 +328,7 @@ impl There {
             lost: vec![],
             tests: vec![],
             apps: vec![],
+            debug: vec![],
         };
         if start == Start::default() {
             let _ = std::fs::remove_file(file);

@@ -76,7 +76,7 @@ struct Moving {
 
 /// The computer whose own server has the sessions in this folder. Containers are on this
 /// computer and lose what is in them when they are built again, so theirs are kept here.
-fn server_of(path: &Path) -> Option<Host> {
+pub(crate) fn server_of(path: &Path) -> Option<Host> {
     host::of(path).filter(|host| !host.is_container())
 }
 
@@ -211,7 +211,7 @@ impl Client {
             Ask::To(id, _) => having(&|known| known.sessions.contains(id)),
             Ask::Create(new, _) => place(server_of(&new.dir)),
             Ask::Distrust(dir) | Ask::AddSpace(dir) => place(server_of(dir)),
-            Ask::Test(dir, _) | Ask::StopTests(dir) => place(server_of(dir)),
+            Ask::Test(dir, _) | Ask::StopTests(dir) | Ask::Debug(dir, _) => place(server_of(dir)),
             Ask::TakeWorktree(tree, ..) => {
                 let kept = self.old.borrow().values().any(|old| old.dir.starts_with(&tree.path));
                 place(server_of(&tree.origin).filter(|_| !kept))
@@ -546,6 +546,7 @@ impl Client {
                 all.extend([self.all_spaces(), self.all_automations()]);
                 all.push(Told::Anew(host.clone()));
                 all.extend(start.tests.into_iter().map(Told::Tests));
+                all.extend(start.debug.into_iter().map(|piece| Told::Debug(Box::new(piece))));
                 let apps = start.apps.into_iter();
                 all.extend(apps.map(|(id, piece)| Told::App(id, Some(Box::new(piece)))));
                 return all;
