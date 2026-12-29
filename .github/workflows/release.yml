@@ -30,24 +30,7 @@ jobs:
   server:
     needs: version
     if: ${{ !failure() && !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: |
-          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
-          rustup default stable
-      - run: cargo build --locked --release --target x86_64-unknown-linux-musl -p debil-core --bin debil-server
-        env:
-          CC_x86_64_unknown_linux_musl: gcc
-      - run: mv target/x86_64-unknown-linux-musl/release/debil-server debil-server-x86_64
-      - uses: actions/upload-artifact@v7
-        with:
-          name: server
-          path: debil-server-x86_64
-          if-no-files-found: error
+    uses: ./.github/workflows/server.yml
 
   app:
     needs: server
