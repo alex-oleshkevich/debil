@@ -93,6 +93,9 @@ fn path_pattern(kind: &str, path: &Path, workspace: &Path) -> String {
     let path = path
         .strip_prefix(resolve(workspace, workspace))
         .unwrap_or(&path);
+    if path.as_os_str().is_empty() {
+        return format!("{kind}(**)");
+    }
     format!("{kind}({})", globset::escape(&path.display().to_string()))
 }
 
@@ -243,7 +246,8 @@ impl Rule {
 
     fn covers(&self, body: &str, paths: &[PathBuf], folders: &[PathBuf], project: &Path) -> bool {
         let allows = self.effect == Effect::Allow;
-        let Some(glob) = path_glob(body) else {
+        // Without a path it would be read as the whole disk.
+        let Some(glob) = path_glob(body).filter(|_| !body.is_empty()) else {
             return false;
         };
         let absolute = glob.glob().glob().starts_with('/');
@@ -328,7 +332,7 @@ fn read(pattern: &str) -> Result<String, String> {
             let short = short.unwrap_or(body);
             let (host, path) = short.split_once('/').unwrap_or((short, ""));
             globset::Glob::new(host).map_err(|e| e.to_string())?;
-            if host.is_empty() || host.contains(':') {
+            if host.is_empty() || host.contains(':') && ipv6(host).is_none() {
                 return Err("Give a host, for example Fetch(docs.rs), or an address, for example Fetch(https://docs.rs/tokio/*)".into());
             }
             Ok(match path {
@@ -347,7 +351,15 @@ fn read(pattern: &str) -> Result<String, String> {
     }
 }
 
+/// The brackets of `[::1]` are no pattern.
+fn ipv6(host: &str) -> Option<std::net::Ipv6Addr> {
+    host.strip_prefix('[')?.strip_suffix(']')?.parse().ok()
+}
+
 fn fits_host(pattern: &str, host: &str) -> Option<usize> {
+    if let Some(address) = ipv6(pattern) {
+        return (ipv6(host) == Some(address)).then_some(EXACT);
+    }
     let glob = globset::GlobBuilder::new(pattern)
         .case_insensitive(true)
         .build()
@@ -789,6 +801,8 @@ impl RuleStore {
     }
 
     pub fn add(&self, project: &Path, rule: Rule) -> anyhow::Result<()> {
+        // One rule that cannot be read again would switch off all the others.
+        let rule = Rule::parse(rule.effect, &rule.pattern).map_err(anyhow::Error::msg)?;
         self.save(&mut self.state(), |rules| {
             let list = rules
                 .entry(project.to_string_lossy().into_owned())
@@ -943,6 +957,69 @@ mod tests {
             ),
             Some(Effect::Allow)
         );
+    }
+
+    #[test]
+    fn what_is_always_allowed_stays_in_its_place_and_can_be_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let w = root.join("w");
+        std::fs::create_dir_all(w.join("src")).unwrap();
+        let file = root.join("rules.json");
+        let fetch = |url: &str| Subject::Fetch(url.into());
+        let edit = |path: PathBuf| Subject::Edit(vec![path]);
+        for (allowed, inside, outside) in [
+            (
+                Subject::Read(w.clone()),
+                Subject::Read(w.join("src/a")),
+                Subject::Read("/etc/passwd".into()),
+            ),
+            (
+                Subject::Read(".".into()),
+                Subject::Read(w.clone()),
+                Subject::Read(root.clone()),
+            ),
+            (
+                edit(w.clone()),
+                edit(w.join("src/a")),
+                edit("/opt/x/file".into()),
+            ),
+            (
+                edit(w.clone()),
+                edit(w.join("b")),
+                edit(w.join(".git/config")),
+            ),
+            (
+                fetch("http://[::1]:3000/"),
+                fetch("http://[::1]:3000/a"),
+                fetch("http://[::2]/"),
+            ),
+        ] {
+            let _ = std::fs::remove_file(&file);
+            let store = RuleStore::load(file.clone());
+            for pattern in allowed.patterns(&w) {
+                let effect = Effect::Allow;
+                store.add(&w, Rule { effect, pattern }).unwrap();
+            }
+            let again = RuleStore::load(file.clone());
+            assert_eq!(again.problem(), None, "{allowed:?}");
+            for rules in [store.for_project(&w), again.for_project(&w)] {
+                let say = |subject| decide(&rules, subject, &w, &w);
+                assert_eq!(say(&inside), Some(Effect::Allow), "{inside:?}");
+                assert_eq!(say(&outside), None, "{outside:?}");
+            }
+        }
+        let store = RuleStore::load(file.clone());
+        let before = store.all();
+        let effect = Effect::Allow;
+        let pattern = "Read()".to_owned();
+        let unreadable = Rule { effect, pattern };
+        assert_eq!(
+            decide([&unreadable], &Subject::Read("/etc/x".into()), &w, &w),
+            None
+        );
+        assert!(store.add(&w, unreadable).is_err());
+        assert_eq!(store.all(), before);
     }
 
     #[test]

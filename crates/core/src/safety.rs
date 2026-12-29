@@ -12,11 +12,86 @@ pub enum Risk {
     High,
 }
 
-const READERS: &[&str] = &[
-    "ls", "cat", "head", "tail", "wc", "pwd", "echo", "which", "whoami", "date", "uname", "stat",
-    "file", "du", "df", "tree", "grep", "rg", "sort", "uniq", "cut", "diff", "basename", "dirname",
-    "realpath", "printf", "true", "test", "nproc",
+/// Left out: options that write, run a program, never end, or reach files kept back on purpose
+/// (`rg -g`, `grep -r`). A colon means that a value may follow in the same word.
+const READERS: &[(&str, &str, &str)] = &[
+    (
+        "ls",
+        "aAbBcCdfFgGhHiklmnNopqQrRsStuUvxX1Z",
+        "all almost-all human-readable recursive reverse size directory color classify \
+         group-directories-first full-time sort time",
+    ),
+    (
+        "cat",
+        "AbeEnstTv",
+        "number number-nonblank squeeze-blank show-all",
+    ),
+    ("head", "n:c:qv", "lines bytes quiet verbose"),
+    ("tail", "n:c:qv", "lines bytes quiet verbose"),
+    ("wc", "clLmw", "lines words bytes chars max-line-length"),
+    ("pwd", "LP", ""),
+    ("which", "a", "all"),
+    ("whoami", "", ""),
+    ("date", "d:uRI", "date utc iso-8601 rfc-3339 rfc-email"),
+    ("uname", "asnrvmpio", "all"),
+    ("stat", "c:Lft", "format printf terse dereference"),
+    ("file", "bihL", "brief mime mime-type mime-encoding"),
+    (
+        "du",
+        "abchkmsxd:",
+        "all human-readable summarize max-depth total apparent-size bytes",
+    ),
+    ("df", "hHkTiat:", "human-readable print-type inodes"),
+    (
+        "tree",
+        "adfipshDugCAFrtL:I:P:",
+        "dirsfirst gitignore noreport prune filelimit",
+    ),
+    (
+        "grep",
+        "EFGPivwxcnlLoqshHbA:B:C:m:e:",
+        "extended-regexp fixed-strings perl-regexp ignore-case invert-match word-regexp \
+         line-regexp count line-number files-with-matches files-without-match only-matching quiet \
+         no-messages with-filename no-filename after-context before-context context max-count \
+         color regexp",
+    ),
+    (
+        "rg",
+        "inNlcowvxFSsPUHIpqA:B:C:m:t:T:e:M:",
+        "ignore-case smart-case case-sensitive line-number no-line-number files-with-matches \
+         files-without-match count count-matches only-matching word-regexp line-regexp \
+         invert-match fixed-strings pcre2 multiline with-filename no-filename no-heading heading \
+         color column after-context before-context context max-count max-columns type type-not \
+         regexp files stats json sort trim quiet",
+    ),
+    (
+        "sort",
+        "bdfghiMnRrVk:t:uczsm",
+        "reverse numeric-sort human-numeric-sort version-sort general-numeric-sort unique key \
+         field-separator ignore-case stable check",
+    ),
+    ("uniq", "cdDiuz", "count repeated unique ignore-case"),
+    (
+        "cut",
+        "d:f:c:b:s",
+        "delimiter fields characters bytes only-delimited complement output-delimiter",
+    ),
+    ("basename", "as:z", "multiple suffix"),
+    ("dirname", "z", ""),
+    (
+        "realpath",
+        "emszLP",
+        "relative-to relative-base no-symlinks",
+    ),
+    ("printf", "", ""),
+    ("true", "", ""),
+    ("test", "abcdefghknoprstuwxzGLNOS", ""),
+    ("nproc", "", "all ignore"),
+    ("cd", "", ""),
 ];
+
+const FIND: &str = "-name -iname -path -ipath -regex -iregex -type -maxdepth -mindepth -size -mtime \
+    -mmin -newer -empty -not -o -a -and -or -prune -print -print0 -printf -ls";
 
 const GIT_READERS: &[&str] = &[
     "status",
@@ -29,6 +104,19 @@ const GIT_READERS: &[&str] = &[
     "describe",
     "shortlog",
 ];
+
+const GIT_OPTIONS: (&str, &str) = (
+    "pn:U:sbwivzqetmoS:L:G:M:",
+    "stat shortstat numstat dirstat summary oneline name-only name-status cached staged graph all \
+     decorate no-color color since until after before author committer grep format pretty follow \
+     porcelain short branch abbrev abbrev-ref abbrev-commit show-toplevel show-prefix git-dir \
+     verify tags always long dirty word-diff patch no-patch max-count skip first-parent merges \
+     no-merges reverse untracked-files others exclude-standard modified deleted unmerged stage \
+     error-unmatch unified ignore-all-space ignore-space-change ignore-blank-lines find-renames \
+     diff-filter merge-base minimal patience histogram function-context date no-ext-diff \
+     no-textconv no-renames topo-order date-order left-right cherry-pick ancestry-path exit-code \
+     quiet check raw numbered email",
+);
 
 const DANGEROUS: &[&str] = &[
     "rm",
@@ -123,6 +211,16 @@ const INSTALLERS: &[(&str, &[&str])] = &[
 ];
 
 pub fn touches_secrets(text: &str) -> bool {
+    // A shell reads `.en""v` and `.en\v` as `.env`.
+    let bare = unquoted(text);
+    names_secret(text) || bare != text && names_secret(&bare)
+}
+
+fn unquoted(text: &str) -> String {
+    text.replace(['"', '\'', '\\'], "")
+}
+
+fn names_secret(text: &str) -> bool {
     let lower = text.to_lowercase();
     lower.contains("/etc/shadow")
         || lower
@@ -297,7 +395,8 @@ fn turns_risky(program: &str, rest: &[&str]) -> bool {
             "--ext-diff",
         ]),
         "rg" => any(&["--pre", "--hostname-bin"]),
-        "sort" => short('o') || any(&["--output", "--compress-program"]),
+        // Long names may be cut short.
+        "sort" => short('o') || any(&["--o", "--co"]),
         "tree" => short('o'),
         "find" => any(&["-delete", "-exec", "-ok", "-fprint", "-fls"]),
         // The second name is where it writes.
@@ -321,12 +420,185 @@ fn git_verb<'a>(rest: &[&'a str]) -> &'a str {
     ""
 }
 
+const HARMLESS: &[&str] = &[
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "CLICOLOR",
+    "CI",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "COLUMNS",
+    "PYTHONUNBUFFERED",
+    "PYTHONDONTWRITEBYTECODE",
+];
+
+/// `PATH`, `LD_PRELOAD`, `GIT_EXTERNAL_DIFF` and many more decide what runs.
+fn sets_variable(command: &str) -> bool {
+    let sets = |word: &&str| {
+        word.split_once('=').is_some_and(|(name, _)| {
+            let name = name.trim_end_matches('+');
+            let start = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+            let rest = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            start && name.chars().all(rest) && !HARMLESS.contains(&name)
+        })
+    };
+    const SETTERS: &[&str] = &[
+        "export", "declare", "typeset", "local", "readonly", "sh", "bash", "zsh", "dash", "fish",
+    ];
+    parts(command).iter().any(|words| {
+        let starts = |word: &&str| {
+            let name = word.rsplit('/').next().unwrap_or(word);
+            SETTERS.contains(&name) || STARTERS.iter().any(|(starter, _)| *starter == name)
+        };
+        let leads = |word: &&&str| word.contains('=') || KEYWORDS.contains(word);
+        words.iter().take_while(leads).any(|w| sets(w))
+            || words.iter().any(|w| starts(w)) && words.iter().any(|w| sets(w))
+    })
+}
+
+/// `None` unless every word stands for itself: no variables, patterns or writing to files.
+fn plain(command: &str) -> Option<Vec<Vec<String>>> {
+    let mut found = vec![vec![]];
+    let mut rest = command;
+    while let Some(first) = rest.chars().next() {
+        let ends =
+            |text: &str| text.is_empty() || text.starts_with([' ', '\t', '\n', ';', '|', '&']);
+        let quiet = ["2>&1", "2>/dev/null", "1>/dev/null", ">/dev/null"];
+        let quiet = quiet.iter().filter_map(|to| rest.strip_prefix(to));
+        if let Some(after) = quiet.into_iter().find(|after| ends(after)) {
+            rest = after;
+            continue;
+        }
+        match first {
+            ' ' | '\t' => rest = &rest[1..],
+            '\n' | ';' | '|' | '&' => {
+                found.push(vec![]);
+                rest = &rest[1..];
+            }
+            '"' | '\'' => {
+                let (word, after) = rest[1..].split_once(first)?;
+                if !ends(after) || first == '"' && word.contains(['$', '`', '\\', '!']) {
+                    return None;
+                }
+                found.last_mut()?.push(word.to_owned());
+                rest = after;
+            }
+            _ => {
+                let same = |c: char| c.is_alphanumeric() || "_./:=@%+,~^-".contains(c);
+                let end = rest.find(|c| !same(c)).unwrap_or(rest.len());
+                let (word, after) = rest.split_at(end);
+                if word.is_empty() || !ends(after) {
+                    return None;
+                }
+                found.last_mut()?.push(word.to_owned());
+                rest = after;
+            }
+        }
+    }
+    found.retain(|words| !words.is_empty());
+    Some(found)
+}
+
+/// What lies outside the workspace is not the agent's to read unasked.
+fn leaves(word: &str) -> bool {
+    let path = word.split_once('=').map_or(word, |(_, value)| value);
+    path.starts_with(['/', '~']) && path != "/dev/null" || path.split('/').any(|part| part == "..")
+}
+
+/// `None` for an option that is not known, or a word that leads out of the workspace.
+fn operands<'a>(words: &'a [String], letters: &str, names: &str) -> Option<Vec<&'a str>> {
+    let mut found = Vec::new();
+    for word in words.iter().map(String::as_str) {
+        if leaves(word) {
+            return None;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let name = long.split_once('=').map_or(long, |(name, _)| name);
+            if !name.is_empty() && !names.split_whitespace().any(|n| n == name) {
+                return None;
+            }
+            continue;
+        }
+        let Some(short) = word.strip_prefix('-').filter(|short| !short.is_empty()) else {
+            found.push(word);
+            continue;
+        };
+        if short.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        for (at, letter) in short.char_indices() {
+            let known = letters.find(letter).filter(|_| letter != ':')?;
+            if letters[known + letter.len_utf8()..].starts_with(':') {
+                if leaves(&short[at + letter.len_utf8()..]) {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    Some(found)
+}
+
+fn only_reads(command: &str) -> bool {
+    let Some(commands) = plain(command) else {
+        return false;
+    };
+    // In another folder `git` may find settings that the agent has written.
+    let moves = commands.iter().any(|words| words[0] == "cd");
+    commands.iter().all(|words| {
+        let (program, rest) = (words[0].as_str(), &words[1..]);
+        match program {
+            "git" => {
+                let rest = match rest {
+                    [first, rest @ ..] if first == "--no-pager" => rest,
+                    rest => rest,
+                };
+                let Some((verb, rest)) = rest.split_first() else {
+                    return false;
+                };
+                !moves
+                    && GIT_READERS.contains(&verb.as_str())
+                    && operands(rest, GIT_OPTIONS.0, GIT_OPTIONS.1).is_some()
+            }
+            "echo" => true,
+            "find" => rest.iter().all(|word| {
+                let age = word[1.min(word.len())..].parse::<u32>().is_ok();
+                let known = !word.starts_with('-') || FIND.split_whitespace().any(|f| f == word);
+                (known || age) && !leaves(word)
+            }),
+            _ => {
+                let known = READERS.iter().find(|(name, ..)| *name == program);
+                let Some(names) =
+                    known.and_then(|(_, letters, long)| operands(rest, letters, long))
+                else {
+                    return false;
+                };
+                match program {
+                    // Alone it goes to the home folder, with `-` to wherever it was before.
+                    "cd" => names.len() == 1 && names[0] != "-",
+                    // The second name is where it writes.
+                    "uniq" => names.len() < 2,
+                    // Anything else sets the clock.
+                    "date" => names.iter().all(|name| name.starts_with('+')),
+                    _ => true,
+                }
+            }
+        }
+    })
+}
+
 /// Judges a shell command by its words. Anything not understood is at best `Unsure`.
 pub fn command_risk(command: &str) -> Risk {
-    if touches_secrets(command) || names_control(command) {
+    if touches_secrets(command)
+        || names_control(command)
+        || names_control(&unquoted(command))
+        || sets_variable(command)
+    {
         return Risk::High;
     }
-    let mut risk = Risk::Safe;
     for words in programs(command) {
         let (first, rest) = (words[0], &words[1..]);
         let program = first.rsplit('/').next().unwrap_or(first);
@@ -341,46 +613,15 @@ pub fn command_risk(command: &str) -> Risk {
                     || bare && verbs.contains(&"")
                     || rest.iter().any(|w| verbs.contains(w)))
         });
-        if DANGEROUS.contains(&program) || installs || turns_risky(program, rest) {
+        let writes = program == "git" && !GIT_READERS.contains(&git_verb(rest));
+        if DANGEROUS.contains(&program) || installs || writes || turns_risky(program, rest) {
             return Risk::High;
         }
-        let any = |flags: &[&str]| rest.iter().any(|w| flags.contains(w));
-        let safe = match program {
-            "git" if GIT_READERS.contains(&git_verb(rest)) => true,
-            "git" => return Risk::High,
-            "find" => true,
-            // Alone it goes to the home folder.
-            "cd" => !bare,
-            // These also look into files that are left out on purpose.
-            "grep" => !any(&["--recursive", "-R"]) && !short(rest, 'r'),
-            "rg" => !any(&["--hidden", "--no-ignore", "-."]) && !short(rest, 'u'),
-            _ => READERS.contains(&program),
-        };
-        // What lies outside the workspace is not the agent's to read unasked.
-        let leaves = rest.iter().any(|w| {
-            let path = w.split_once('=').map_or(*w, |(_, value)| value);
-            (path.starts_with(['/', '~']) && path != "/dev/null")
-                || path.split('/').any(|part| part == "..")
-        });
-        if !safe || leaves {
-            risk = Risk::Unsure;
-        }
     }
-    // Harmless programs can still overwrite files, and nobody knows what a variable or `.e*`
-    // stands for.
-    let quiet = command
-        .replace("2>&1", "")
-        .replace("2>/dev/null", "")
-        .replace(">/dev/null", "");
-    let hidden = |word: &str| word.starts_with('.') && word.contains(['*', '?', '[']);
-    let vague = quiet.contains(['>', '<', '$', '`'])
-        || quiet
-            .split(|c: char| c.is_whitespace() || c == '/')
-            .any(hidden);
-    if risk == Risk::Safe && vague {
-        risk = Risk::Unsure;
+    match only_reads(command) {
+        true => Risk::Safe,
+        false => Risk::Unsure,
     }
-    risk
 }
 
 /// What the fast model is asked. It must answer with one word.
@@ -436,6 +677,14 @@ mod tests {
             "rg foo | head -5",
             "cd src && cat main.rs 2>/dev/null",
             "rg process.env src/app.keymap",
+            "rg -n \"fn main\" -t rust | head -n 20",
+            "grep -nA3 'a|b' src/main.rs",
+            "find . -name '*.rs' -type f | wc -l",
+            "git --no-pager log --oneline -5 -- src",
+            "git diff --stat 2>&1 | tail -3",
+            "sort -t, -k2 a.csv | uniq -c",
+            "echo '--- a' && git log -n 5",
+            "find src -mtime -5",
         ] {
             assert_eq!(command_risk(safe), Risk::Safe, "{safe}");
         }
@@ -455,7 +704,39 @@ mod tests {
             "cargo test update",
             "ls ../other",
             "ls ~/notes",
+            // Nobody knows what comes in.
+            "find . -type f | xargs cat",
+            "ls -A | xargs cat",
+            // Not the programs that these names promise.
+            "./ls",
+            "bin/cat a",
+            "printf -v PATH bin; ls",
+            // What was left out on purpose would be read.
+            "cat id_r* notes",
+            "cat .e[n]v*",
+            "cat .{e,x}nv.d/a",
+            "rg --unrestricted --unrestricted TOKEN .",
+            "rg -uu TOKEN",
+            "rg -g '*' TOKEN",
+            "grep --recur TOKEN .",
+            "grep -d recurse TOKEN .",
+            "diff . other",
+            "cd - && cat passwd",
+            // Settings of a folder that the agent has filled.
+            "git --git-dir=evil status",
+            "git -C evil status",
+            "cd evil && git status",
+            "tree -R -L 1 -H .",
+            "file -C -m magic",
+            "date 01010000",
+            "head -n5 -c /etc/passwd",
+            "cat a >/dev/nullx",
+            "echo \"$HOME\"",
+            "ls 'unfinished",
         ] {
+            assert_eq!(command_risk(unsure), Risk::Unsure, "{unsure}");
+        }
+        for unsure in ["RUST_LOG=debug cargo test", "make CC=gcc"] {
             assert_eq!(command_risk(unsure), Risk::Unsure, "{unsure}");
         }
         for high in [
@@ -498,6 +779,20 @@ mod tests {
             "cat .git/config",
             "cat .claude/settings.json",
             "cat app/.env.local",
+            "GIT_EXTERNAL_DIFF=./evil.sh git diff",
+            "PATH=bin ls",
+            "PATH+=:bin ls",
+            "LD_PRELOAD=./x.so ls",
+            "RIPGREP_CONFIG_PATH=./rc rg b a",
+            "env PATH=bin ls",
+            "export PATH=bin; ls",
+            "bash -c 'PATH=bin ls'",
+            "ls && PATH=bin cat a",
+            "cat .en\"\"v",
+            "cat .en\\v",
+            "cat .g\"i\"t/config",
+            "sort --outp=keep.txt a",
+            "sort --compress-prog=./evil.sh big",
         ] {
             assert_eq!(command_risk(high), Risk::High, "{high}");
         }
