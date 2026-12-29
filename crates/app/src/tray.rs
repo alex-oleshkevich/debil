@@ -4,6 +4,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// What somebody chose in the menu of the icon.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), expect(dead_code))]
 pub enum Wish {
     Show,
     New,
@@ -20,6 +21,7 @@ pub struct News {
 }
 
 impl News {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn text(&self) -> String {
         let agents = |n: usize| if n == 1 { "agent" } else { "agents" };
         match (self.waiting.len(), self.working) {

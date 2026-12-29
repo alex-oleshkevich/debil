@@ -1648,7 +1648,7 @@ mod tests {
         }
 
         fn keys(&mut self, keys: &str) {
-            self.cx.simulate_keystrokes(keys);
+            self.cx.simulate_keystrokes(&crate::keys::pressed(keys));
             self.settle();
         }
 
@@ -2099,7 +2099,7 @@ mod tests {
     fn every_place_has_its_key(cx: &mut TestAppContext) {
         let bench = bench("", cx);
         for (n, place) in crate::places::Place::ALL.into_iter().enumerate() {
-            bench.cx.simulate_keystrokes(&format!("ctrl-{}", n + 1));
+            bench.cx.simulate_keystrokes(&crate::keys::pressed(&format!("ctrl-{}", n + 1)));
             bench.cx.run_until_parked();
             let at = bench.cx.read(|cx| bench.shell.read(cx).place());
             assert_eq!(at, place);
