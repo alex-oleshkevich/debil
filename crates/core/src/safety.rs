@@ -454,8 +454,8 @@ fn sets_variable(command: &str) -> bool {
             SETTERS.contains(&name) || STARTERS.iter().any(|(starter, _)| *starter == name)
         };
         let leads = |word: &&&str| word.contains('=') || KEYWORDS.contains(word);
-        words.iter().take_while(leads).any(|w| sets(w))
-            || words.iter().any(|w| starts(w)) && words.iter().any(|w| sets(w))
+        words.iter().take_while(leads).any(&sets)
+            || words.iter().any(starts) && words.iter().any(&sets)
     })
 }
 
