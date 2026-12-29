@@ -717,10 +717,10 @@ impl There {
 
     /// Sends rules and trusted folders if they are not what the server has.
     fn lend(&mut self) {
-        let offered = Some(self.lender.hands.tools());
-        if self.joined && self.offered != offered {
-            self.offered = offered.clone();
-            self.send(0, false, Ask::Offer(offered.unwrap_or_default()));
+        let offered = self.lender.hands.tools();
+        if self.joined && self.offered.as_ref() != Some(&offered) {
+            self.offered = Some(offered.clone());
+            self.send(0, false, Ask::Offer(offered));
         }
         let Some(link) = self.link.as_ref().filter(|_| self.joined) else {
             return;

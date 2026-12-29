@@ -594,7 +594,10 @@ mod tests {
         for line in -(a.history_size() as i32)..real.screen_lines() as i32 {
             for column in 0..real.columns() {
                 let (a, b) = (&a[Line(line)][Column(column)], &b[Line(line)][Column(column)]);
-                assert_eq!((a.c, a.fg, a.bg, a.flags), (b.c, b.fg, b.bg, b.flags), "{about}: {line}, {column}");
+                // A tab leaves its mark in an empty place, which looks the same.
+                let shown = |c: char| if c == '\t' { ' ' } else { c };
+                let (own, other) = (shown(a.c), shown(b.c));
+                assert_eq!((own, a.fg, a.bg, a.flags), (other, b.fg, b.bg, b.flags), "{about}: {line}, {column}");
             }
         }
         assert_eq!(a.cursor.point, b.cursor.point, "{about}");

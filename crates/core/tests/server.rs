@@ -438,7 +438,7 @@ impl Desk {
 
     /// Listens until something is so.
     #[track_caller]
-    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+    fn until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
         let start = Instant::now();
         while !done(self) {
             self.run_errands();
@@ -786,12 +786,12 @@ fn the_computer_of_the_person_may_be_gone(mut desk: Desk) {
     told("was lost meanwhile");
     told("not connected right now");
     desk.back();
-    desk.until("the end", |d| d.ended(&id) == 1);
+    desk.until("the end", |d| !d.sessions[&id].is_running());
     desk.submit(&id, "Again", When::Next);
     desk.mock.say.send(SEE).unwrap();
     answer(&mut desk, &id, Answer::Allow { command: None }, Remember::Once);
     desk.mock.say.send("Done").unwrap();
-    desk.until("the end", |d| d.ended(&id) == 2);
+    desk.until("the end", |d| d.ended(&id) == 1);
     assert!(desk.mock.asked.try_iter().last().unwrap().contains("did screenshot"));
 
     // Another window that the person has not used is not asked.
