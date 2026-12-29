@@ -325,6 +325,9 @@ pub enum Told {
     There(Host, Box<Told>),
     /// How the connection to one is.
     Link(Host, Link),
+    /// A session or an automation there needs the key of an agent that was not used there from
+    /// here. What the person wanted was not done.
+    WantsKey(Host, String),
 }
 
 /// The folders of a session, each with the tree its changes count from and the agent's turns.

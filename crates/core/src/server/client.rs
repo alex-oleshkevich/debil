@@ -59,6 +59,7 @@ pub struct Client {
 }
 
 struct Old {
+    agent: String,
     dir: PathBuf,
     /// A window shows its transcript.
     loaded: bool,
@@ -155,6 +156,13 @@ impl Client {
     }
 
     /// Connects now. The person may be asked for a password.
+    /// This agent may work there with its key from now on.
+    pub fn lend_key(&self, host: &Host, agent: &str) {
+        if let Some(known) = self.far.borrow().get(host) {
+            let _ = known.to.send(To::Allow(agent.into()));
+        }
+    }
+
     pub fn connect(&self, host: &Host) {
         self.meet(host);
         if let Some(known) = self.far.borrow().get(host) {
@@ -366,14 +374,15 @@ impl Client {
     }
 
     fn note(&self, update: &Update) {
-        let Some((_, dir)) = update.about() else {
+        let Some((agent, dir)) = update.about() else {
             return;
         };
         let mut old = self.old.borrow_mut();
         match server_of(dir) {
             Some(_) => {
                 let (dir, loaded) = (dir.into(), update.is_loaded());
-                old.insert(update.session.clone(), Old { dir, loaded })
+                let agent = agent.into();
+                old.insert(update.session.clone(), Old { agent, dir, loaded })
             }
             None => old.remove(&update.session),
         };
@@ -449,6 +458,10 @@ impl Client {
         };
         match answer {
             Ok(_) => {
+                // The person had it work there before.
+                if let Some(old) = self.old.borrow().get(&id) {
+                    self.lend_key(&host, &old.agent);
+                }
                 let step = self.tell_server(&host, Ask::Adopt(id.clone()), true);
                 if let Some(moving) = self.moving.borrow_mut().get_mut(&id) {
                     moving.step = step;
@@ -514,6 +527,8 @@ impl Client {
             return vec![];
         };
         match told {
+            // These are only said on this computer.
+            Told::There(..) | Told::Link(..) | Told::Anew(_) | Told::WantsKey(..) => return vec![],
             Told::Start(start) => {
                 let now = start.sessions.iter().map(|s| s.session.clone()).collect();
                 let old = std::mem::replace(&mut known.sessions, now);

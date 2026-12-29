@@ -315,6 +315,22 @@ impl Shell {
 
     fn model_event(&mut self, event: &ModelEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            ModelEvent::WantsKey(host, agent) if crate::windows::speaks(window, cx) => {
+                let model = self.model.read(cx);
+                let name = visible(&model.agent(agent).map_or(agent.clone(), |a| a.name.clone()));
+                let (place, key) = (visible(host.name()), (host.clone(), agent.clone()));
+                let model = self.model.clone();
+                confirm(
+                    format!("Send the key of {name} to {place}?"),
+                    format!(
+                        "You have not used {name} there from this computer. Whoever controls {place} can use the key. Afterwards do again what you wanted."
+                    ),
+                    "Send the key",
+                    window,
+                    cx,
+                    move |_, cx| model.read(cx).lend_key(&key.0, &key.1),
+                );
+            }
             ModelEvent::Reached(_, said) => {
                 for text in said {
                     window.remove_notification1::<Said>(SharedString::from(text.clone()), cx);

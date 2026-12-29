@@ -26,6 +26,8 @@ pub(super) enum To {
     /// From the connection with this number. `None` is its end.
     Up(u64, Option<Up>),
     Connect,
+    /// The person lets this agent work there with its key.
+    Allow(String),
     Forget,
     Quit(mpsc::Sender<()>),
 }
@@ -42,6 +44,9 @@ pub(super) struct Lender {
 struct Page {
     host: Host,
     start: Start,
+    /// Agents the person told to work there. Only their keys are sent, whatever the server says.
+    #[serde(default)]
+    agents: BTreeSet<String>,
 }
 
 impl Lender {
@@ -91,6 +96,12 @@ fn need(ask: &Ask) -> Need {
         Ask::To(_, Do::Open) => Need::Quiet,
         _ => Need::Now,
     }
+}
+
+/// Whether the person has chosen the agent here. Of everything else only the server says which
+/// agent it is.
+fn is_own(ask: &Ask) -> bool {
+    matches!(ask, Ask::Create(..) | Ask::Automation(_))
 }
 
 /// Whether an agent may begin to work because of it, which needs its key.
@@ -143,7 +154,7 @@ pub(super) struct There {
     order: Vec<String>,
     spaces: Vec<Space>,
     automations: Vec<Automation>,
-    keys: HashSet<String>,
+    agents: BTreeSet<String>,
     lent: Option<Lent>,
     logins: HashMap<PathBuf, Instant>,
     retry: Option<Instant>,
@@ -183,7 +194,7 @@ impl There {
                 order: vec![],
                 spaces: vec![],
                 automations: vec![],
-                keys: HashSet::new(),
+                agents: BTreeSet::new(),
                 lent: None,
                 logins: HashMap::new(),
                 retry: None,
@@ -223,6 +234,7 @@ impl There {
                         self.told(Told::News(News::Message(Level::Error, error)));
                     }
                 }
+                Ok(To::Allow(agent)) => self.allow(agent),
                 Ok(To::Forget) => {
                     let _ = std::fs::remove_file(self.lender.file(&self.host));
                     return;
@@ -260,6 +272,7 @@ impl There {
         let Some(page) = read_json::<Page>(&self.lender.file(&self.host)) else {
             return;
         };
+        self.agents = page.agents;
         self.note_start(&page.start);
         self.changed = false;
         self.told(Told::Start(page.start));
@@ -307,7 +320,8 @@ impl There {
             return;
         }
         let host = self.host.clone();
-        if let Err(error) = write_json(&file, &Page { host, start }) {
+        let agents = self.agents.clone();
+        if let Err(error) = write_json(&file, &Page { host, start, agents }) {
             log::error!("{}: {error:#}", file.display());
         }
     }
@@ -495,6 +509,18 @@ impl There {
     }
 
     fn flush(&mut self) {
+        let waiting = std::mem::take(&mut self.waiting);
+        let (strange, known) = waiting.into_iter().partition(|w| !w.sent && self.is_strange(&w.ask));
+        self.waiting = known;
+        let strange: VecDeque<_> = strange;
+        for waiting in strange {
+            let agent = self.about(&waiting.ask).map(|(agent, _)| agent).unwrap_or_default();
+            let known = self.setup.agents.iter().find(|a| a.id == agent);
+            let name = known.map_or(agent.clone(), |a| a.name.clone());
+            let error = format!("{} does not have the key of {name}.", self.host.name());
+            self.give_back(waiting, &error);
+            let _ = self.say.send(Told::WantsKey(self.host.clone(), agent));
+        }
         for index in 0..self.waiting.len() {
             let waiting = &mut self.waiting[index];
             if std::mem::replace(&mut waiting.sent, true) {
@@ -528,37 +554,66 @@ impl There {
         });
     }
 
-    /// The settings, with those keys only that are needed there.
+    /// The settings, with those keys only that the person needs there. What the server tells of
+    /// its sessions and automations does not count, since it could name any agent.
     fn shared_setup(&self) -> Setup {
-        let jobs = self.automations.iter().filter(|a| a.enabled);
-        let used: HashSet<&String> = jobs.map(|a| &a.agent).chain(&self.keys).collect();
         let mut setup = self.setup.clone();
-        setup.keys.retain(|agent, _| used.contains(agent));
-        for agent in used {
+        setup.keys.retain(|agent, _| self.agents.contains(agent));
+        for agent in &self.agents {
             setup.keys.entry(agent.clone()).or_default();
         }
         setup
     }
 
-    /// Lends what the agent needs that begins to work with this.
-    fn prepare(&mut self, ask: &Ask) {
-        let (agent, folder) = match ask {
-            Ask::Create(new, _) => (new.agent.clone(), new.dir.clone()),
+    /// The agent that begins to work with this, and where. For what is there already, that is
+    /// only what the server says.
+    fn about(&self, ask: &Ask) -> Option<(String, PathBuf)> {
+        match ask {
+            Ask::Create(new, _) => Some((new.agent.clone(), new.dir.clone())),
+            Ask::Automation(job) => Some((job.agent.clone(), job.dir.clone())),
             Ask::To(id, what) if wakes(what) => {
-                let about = self.sessions.get(id).and_then(|s| s.about());
-                let Some((agent, folder)) = about else { return };
-                (agent.to_owned(), folder.to_owned())
+                let (agent, folder) = self.sessions.get(id)?.about()?;
+                Some((agent.to_owned(), folder.to_owned()))
             }
             Ask::RunAutomation(id) => {
-                let job = self.automations.iter().find(|a| a.id == *id);
-                let Some(job) = job else { return };
-                (job.agent.clone(), job.dir.clone())
+                let job = self.automations.iter().find(|a| a.id == *id)?;
+                Some((job.agent.clone(), job.dir.clone()))
             }
-            _ => return,
-        };
-        self.keys.insert(agent);
+            _ => None,
+        }
+    }
+
+    /// Whether this needs a key that the person has not sent there yet.
+    fn is_strange(&self, ask: &Ask) -> bool {
+        if is_own(ask) {
+            return false;
+        }
+        let has_key = |agent: &String| self.setup.keys.get(agent).is_some_and(|key| !key.is_empty());
+        let about = self.about(ask);
+        about.is_some_and(|(agent, _)| !self.agents.contains(&agent) && has_key(&agent))
+    }
+
+    fn allow(&mut self, agent: String) {
+        if self.agents.insert(agent) {
+            self.changed = true;
+        }
+        self.share();
+    }
+
+    fn share(&self) {
+        if self.joined {
+            self.send(0, false, Ask::Setup(self.shared_setup()));
+        }
+    }
+
+    /// Lends what the agent needs that begins to work with this.
+    fn prepare(&mut self, ask: &Ask) {
+        let Some((agent, folder)) = self.about(ask) else { return };
         // Each time, since another window may have other agents.
-        self.send(0, false, Ask::Setup(self.shared_setup()));
+        match is_own(ask) {
+            true => self.allow(agent),
+            false => self.share(),
+        }
         if self.logins.get(&folder).is_none_or(|at| at.elapsed() > LOGINS) {
             self.lend_logins(&folder);
             self.logins.insert(folder, Instant::now());

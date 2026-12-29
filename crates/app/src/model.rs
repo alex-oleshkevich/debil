@@ -51,6 +51,8 @@ pub enum ModelEvent {
     Transcript(String),
     /// A turn ended or a question came up.
     Attention(String),
+    /// The key of an agent is needed on this computer, and only the person can say yes.
+    WantsKey(Host, String),
     /// This computer is there again, and what was said about it before is no longer so.
     Reached(Host, Vec<String>),
     /// The person has stopped the agent of this session.
@@ -1175,6 +1177,7 @@ impl Model {
                 self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host));
                 return;
             }
+            Told::WantsKey(host, agent) => return cx.emit(ModelEvent::WantsKey(host, agent)),
             Told::News(news) => self.hear_news(news, cx),
         }
         cx.notify();
@@ -2253,6 +2256,10 @@ impl Model {
     /// The computers with sessions of their own that are known here.
     pub fn servers(&self) -> Vec<Host> {
         self.client.hosts()
+    }
+
+    pub fn lend_key(&self, host: &Host, agent: &str) {
+        self.client.lend_key(host, agent);
     }
 
     /// The person may be asked for a password.

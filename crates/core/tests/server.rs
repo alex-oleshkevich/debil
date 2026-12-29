@@ -87,6 +87,7 @@ fn main() {
         ("tests_go_on_without_a_connection", tests_go_on_without_a_connection),
         ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
         ("two_windows_see_the_same", two_windows_see_the_same),
+        ("a_key_is_only_sent_where_its_agent_is_used", a_key_is_only_sent_where_its_agent_is_used),
         ("a_newer_server_takes_over", a_newer_server_takes_over),
         ("older_sessions_move_to_their_server", older_sessions_move_to_their_server),
         ("its_sessions_can_leave_the_list", its_sessions_can_leave_the_list),
@@ -210,6 +211,7 @@ struct Desk {
     tallies: HashMap<String, Tally>,
     /// A copy, as a window has one.
     tests: Arc<testing::Hub>,
+    wants_key: Vec<(Host, String)>,
     answers: HashMap<u64, Result<String, String>>,
     mock: Mock,
     /// The folder of the project, and what it is called where it is.
@@ -279,6 +281,7 @@ fn desk(way: Way, name: &str) -> Desk {
         news: vec![],
         tallies: HashMap::new(),
         tests: testing::Hub::new(),
+        wants_key: vec![],
         answers: HashMap::new(),
         mock: mock(),
         dir: host.as_ref().map_or(dir.clone(), |host| host.join(&dir)),
@@ -342,6 +345,7 @@ impl Desk {
             Told::News(news) => self.news.push(news),
             Told::Answer(number, answer) => drop(self.answers.insert(number, answer)),
             Told::Tests(piece) => self.tests.take(piece),
+            Told::WantsKey(host, agent) => self.wants_key.push((host, agent)),
             Told::Anew(host) => self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host)),
             Told::Spaces(_) | Told::Automations(_) | Told::Link(..) => {}
             Told::There(..) => panic!("the client tells it as if it were from here"),
@@ -454,6 +458,7 @@ impl Desk {
             news: vec![],
             tallies: HashMap::new(),
             tests: testing::Hub::new(),
+            wants_key: vec![],
             answers: HashMap::new(),
             ..self
         };
@@ -749,14 +754,13 @@ fn a_server_that_was_killed_starts_again(mut desk: Desk) {
     assert_eq!(desk.said(&id)[..2], ["> one", "1"]);
 }
 
-fn two_windows_see_the_same(mut desk: Desk) {
-    let id = desk.create("one");
-    // The same computer under another name, as from somewhere else.
+/// The same computer under another name, as from somewhere else.
+fn from_elsewhere(desk: &Desk) -> Desk {
     let name = format!("me@{}", desk.host.as_ref().unwrap().name());
     let host = Host::ssh(&name).unwrap();
     let root = desk.root.join("other");
     let (client, told, runtime) = open(&root, Way::Far);
-    let mut other = Desk {
+    Desk {
         client,
         told,
         runtime,
@@ -765,6 +769,7 @@ fn two_windows_see_the_same(mut desk: Desk) {
         news: vec![],
         tallies: HashMap::new(),
         tests: testing::Hub::new(),
+        wants_key: vec![],
         answers: HashMap::new(),
         mock: mock(),
         dir: host.join(&desk.real),
@@ -772,9 +777,39 @@ fn two_windows_see_the_same(mut desk: Desk) {
         kept: desk.kept.clone(),
         root,
         way: Way::Far,
-        host: Some(host.clone()),
+        host: Some(host),
         _folder: None,
-    };
+    }
+}
+
+/// A server can say of any session that some agent works in it.
+fn a_key_is_only_sent_where_its_agent_is_used(mut desk: Desk) {
+    let id = desk.create("one");
+    desk.mock.say.send("1").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    let mut other = from_elsewhere(&desk);
+    other.setup();
+    let host = other.host.clone().unwrap();
+    other.client.meet(&host);
+    other.until("the session", |d| d.sessions.contains_key(&id));
+    other.submit(&id, "two", When::Next);
+    other.until("the question", |d| !d.wants_key.is_empty());
+    assert_eq!(other.wants_key, [(host.clone(), "mock".to_string())]);
+    let back = News::Unsent(id.clone(), "two".into());
+    assert!(other.news.contains(&back), "{:?}", other.news);
+    assert!(!other.sessions[&id].is_running());
+    other.client.lend_key(&host, "mock");
+    other.submit(&id, "two", When::Next);
+    other.until("the turn", |d| d.sessions[&id].is_running());
+    assert_eq!(other.wants_key.len(), 1);
+    // Where a session was started from here, nobody is asked.
+    assert!(desk.wants_key.is_empty());
+}
+
+fn two_windows_see_the_same(mut desk: Desk) {
+    let id = desk.create("one");
+    let mut other = from_elsewhere(&desk);
+    let host = other.host.clone().unwrap();
     other.client.meet(&host);
     other.until("the session", |d| d.sessions.contains_key(&id));
     assert_eq!(other.sessions[&id].meta.cwd, other.dir);

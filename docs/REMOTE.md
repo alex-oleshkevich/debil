@@ -62,7 +62,8 @@ debil (GPUI)
   nothing is done twice after a lost connection.
 - **Permission rules stay on the laptop** and are sent with each connection and when they change. The server decides with them, since it knows
   where links lead. While nobody is connected, it uses the last ones.
-- **An API key** is sent when a session of that agent is told to work, and only held in memory. After a restart of the server such a session waits
+- **An API key** is sent when you tell a session of that agent to work there, and only held in memory. The app remembers which agents you used on which
+  server. If a session there names another one, as one made from elsewhere does, it asks before it sends that key. After a restart of the server such a session waits
   for the app. Agents such as Claude and Codex use the login they have on the server.
 - **The window never waits long.** Its own thread gives up after 0.4 seconds and never connects. Everything else runs in the background.
 - **ssh asks through the app.** The app starts itself as `SSH_ASKPASS`, and what is typed goes over a local socket to ssh. It is not kept.
