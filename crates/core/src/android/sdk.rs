@@ -22,7 +22,7 @@ pub struct Avd {
     pub version: String,
     /// The upright screen, in pixels.
     pub size: (u32, u32),
-    /// Whether it takes letters from a keyboard. Otherwise they have to go through adb.
+    /// Whether it takes letters and keys from a keyboard. Otherwise they have to go through adb.
     pub keyboard: bool,
 }
 

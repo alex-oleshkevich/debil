@@ -652,7 +652,10 @@ async fn an_agent_and_a_person_share_a_device(dir: &Path) {
 
     touch(true);
     hub.input("s", Input::Key("back"));
-    until("the key", || calls().contains("sendKey").then_some(())).await;
+    until("a device without a keyboard gets the key from adb", || {
+        calls().contains("shell input keyevent 4\n").then_some(())
+    })
+    .await;
 
     // Closing the tab lifts the finger and leaves the device alone, but the agent has to ask
     // again.
