@@ -277,7 +277,7 @@ impl Server {
     }
 
     fn apply(&mut self, id: &str, events: Vec<Event>) {
-        let looking = self.looking.contains(id);
+        let looking = self.is_looking(id);
         let Some(session) = self.sessions.find_mut(id) else {
             return;
         };

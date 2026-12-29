@@ -20,6 +20,12 @@ pub enum Doing {
 }
 
 impl Doing {
+    /// The file or the folder it is about.
+    pub fn place(&self) -> &Path {
+        let (Doing::Edited(place, _) | Doing::Ran(place, _)) = self;
+        place
+    }
+
     /// Nothing if the text is the same.
     pub fn edited(path: &Path, before: &str, after: &str) -> Option<Self> {
         let short = before.len().max(after.len()) < 1_000_000;

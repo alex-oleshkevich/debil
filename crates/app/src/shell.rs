@@ -22,7 +22,8 @@ use debil_core::config::{Appearance, Backend, Grouping};
 use debil_core::container::{self, Build};
 use debil_core::event::Level;
 use debil_core::server::{Ask, Do};
-use debil_core::{host, store};
+use debil_core::host::{self, Host};
+use debil_core::store;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
@@ -314,6 +315,11 @@ impl Shell {
 
     fn model_event(&mut self, event: &ModelEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            ModelEvent::Reached(_, said) => {
+                for text in said {
+                    window.remove_notification1::<Said>(SharedString::from(text.clone()), cx);
+                }
+            }
             ModelEvent::Message(level, text) if crate::windows::speaks(window, cx) => {
                 let note = match level {
                     Level::Info => Notification::info(text.clone()),
@@ -1459,21 +1465,38 @@ impl Shell {
                 let _ = shell.update(cx, |this, cx| {
                     for id in &ids {
                         this.model.read(cx).to(id, Do::Delete);
-                        this.sessions.remove(id);
                     }
-                    // Earlier pages may still point at them.
-                    for page in this.tabs.iter_mut().flat_map(|t| &mut t.history) {
-                        if let Page::Sessions(shown) = page {
-                            shown.retain(|i| !ids.contains(i));
-                            if shown.is_empty() {
-                                *page = Page::Home;
-                            }
-                        }
-                    }
-                    this.show(window, cx);
+                    this.leave(&ids, window, cx);
                 });
             },
         );
+    }
+
+    /// These sessions are no longer in the list.
+    fn leave(&mut self, ids: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        for id in ids {
+            self.sessions.remove(id);
+        }
+        // Earlier pages may still point at them.
+        for page in self.tabs.iter_mut().flat_map(|t| &mut t.history) {
+            if let Page::Sessions(shown) = page {
+                shown.retain(|i| !ids.contains(i));
+                if shown.is_empty() {
+                    *page = Page::Home;
+                }
+            }
+        }
+        self.show(window, cx);
+    }
+
+    /// The sessions on this computer leave the list and go on there.
+    pub fn forget_server(&mut self, host: &Host, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let there = |id: &String| model.link_of(id).is_some_and(|(at, _)| at == *host);
+        let ids = model.sessions.iter().map(|s| s.meta.id.clone()).filter(there);
+        let ids: Vec<_> = ids.collect();
+        model.forget_server(host);
+        self.leave(&ids, window, cx);
     }
 
     pub fn open_settings(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {

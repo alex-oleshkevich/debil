@@ -79,6 +79,15 @@ impl Home {
         let composer = cx.new(|cx| Composer::new(Target::Home, model.clone(), window, cx));
         let subscriptions = vec![
             cx.observe(&model, |_, _, cx| cx.notify()),
+            cx.subscribe(&model, |this, _, event, cx| {
+                if let ModelEvent::Reached(host, _) = event
+                    && let Some(dir) = this.model.read(cx).draft.dir.clone()
+                    && host::of(&dir).as_ref() == Some(host)
+                {
+                    this.load_models(cx);
+                    this.check(cx);
+                }
+            }),
             cx.subscribe_in(
                 &composer,
                 window,
@@ -120,6 +129,7 @@ impl Home {
         self.model.update(cx, |model, cx| {
             cx.emit(ModelEvent::Draft);
             model.draft.dir = Some(dir.into());
+            model.meet(dir);
             model.draft.extra.clear();
             model.draft.place = Place::Local;
             model.draft.parent = None;

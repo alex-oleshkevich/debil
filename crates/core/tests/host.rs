@@ -7,7 +7,7 @@ use debil_core::oauth::Logins;
 use debil_core::provider::SessionSpec;
 use debil_core::rules::RuleStore;
 use debil_core::runtime::Runtime;
-use debil_core::{askpass, customize, git, tools};
+use debil_core::{askpass, customize, git, search};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -52,6 +52,8 @@ fn works_in_a_folder_on_another_computer() {
         std::env::set_var("DEBIL_SERVER_DIR", &bin);
         std::env::set_var("HOME", &root);
         std::env::set_var("SHELL", "/bin/sh");
+        // The server stays for a moment when this is over.
+        std::env::set_var("DEBIL_SERVER_REST", "1");
         for name in [
             "XDG_CACHE_HOME",
             "XDG_DATA_HOME",
@@ -127,7 +129,7 @@ fn works_in_a_folder_on_another_computer() {
         assert!(text.ends_with("hello!"));
     }
 
-    let (files, more) = tools::files(&dir, 10);
+    let (files, more) = search::files(&dir, 10);
     assert!(files.contains(&"a.txt".into()) && !more);
     let found = customize::load(&dir, false);
     assert_eq!(found.rules[0].path, dir.join(".debil/rules/style.md"));

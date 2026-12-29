@@ -3,11 +3,16 @@
 //!
 //! What goes to and fro is plain data. It can be sent as lines of JSON.
 
+mod client;
+mod far;
 mod files;
+mod moving;
 mod places;
 mod sessions;
 mod turns;
 
+pub(crate) use client::start;
+pub use client::{Client, Link};
 pub use sessions::{Sessions, slug_of};
 pub use turns::{plans, wants_long_plan};
 
@@ -23,15 +28,16 @@ use crate::store::{
     read_or_keep, write_json,
 };
 use crate::undo::Undo;
+use crate::host::Host;
 use crate::{diff, git, host, pull};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::cell::{Cell, RefCell};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, spawn_blocking, spawn_local};
 
@@ -39,8 +45,8 @@ use tokio::task::{JoinHandle, spawn_blocking, spawn_local};
 const TICK: Duration = Duration::from_secs(20);
 /// Seconds after which an agent without work is ended.
 const IDLE: u64 = 2 * 60 * 60;
-/// How long the app waits for everything to be saved when it quits.
-const SAVE: Duration = Duration::from_secs(3);
+/// What a person has to know is kept until a window comes, but not without end.
+const KEPT: usize = 100;
 
 /// What a person has set up that counts for all sessions.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -231,10 +237,18 @@ pub enum Ask {
     RenameSpace(String, String),
     FoldSpace(String, bool),
     DropSpace(String),
+    /// Sends a session that is kept here to the server that works on it, unless it is at work.
+    Pack(String),
+    /// The files of this one were sent. It is told as a new one.
+    Adopt(String),
+    /// It is kept there now, and not here any more.
+    Moved(String),
+    /// A workspace that was kept elsewhere.
+    BringSpace(Space),
+    LeaveSpaces(host::Host),
     Did(Doing),
     /// A file was written by the person.
     Wrote(PathBuf),
-    Quit,
 }
 
 /// Something a person may want to know about.
@@ -297,6 +311,10 @@ pub enum Told {
     News(News),
     /// What came of the request with this number.
     Answer(u64, Result<String, String>),
+    /// From another computer.
+    There(Host, Box<Told>),
+    /// How the connection to one is.
+    Link(Host, Link),
 }
 
 /// The folders of a session, each with the tree its changes count from and the agent's turns.
@@ -309,111 +327,6 @@ pub fn unseen(meta: &SessionMeta) -> Vec<(Option<String>, Option<Spans>, PathBuf
         .collect()
 }
 
-// ---- The side of the window ----
-
-/// The way to a server.
-pub struct Client {
-    asks: UnboundedSender<(u64, Ask)>,
-    next: Cell<u64>,
-    waiting: RefCell<HashMap<u64, oneshot::Sender<Result<String, String>>>>,
-    saved: std::sync::mpsc::Receiver<()>,
-}
-
-impl Client {
-    /// Starts a server in this process. With `lines` everything is sent as it would be to
-    /// another computer, which shows what would not arrive there.
-    pub fn here(parts: Parts, lines: bool) -> (Self, UnboundedReceiver<Told>) {
-        let (asks, heard) = unbounded_channel();
-        let (say, told) = unbounded_channel();
-        let (done, saved) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("server".into())
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("tokio runtime");
-                let local = tokio::task::LocalSet::new();
-                local.block_on(&runtime, async move {
-                    match lines {
-                        true => run(parts, through_json(heard), as_json(say)).await,
-                        false => run(parts, heard, say).await,
-                    }
-                });
-                // Something slow, such as git on a lost disk, does not hold up the end.
-                drop(local);
-                runtime.shutdown_background();
-                let _ = done.send(());
-            })
-            .expect("server thread");
-        let client = Self {
-            asks,
-            next: Cell::new(1),
-            waiting: RefCell::default(),
-            saved,
-        };
-        (client, told)
-    }
-
-    pub fn tell(&self, ask: Ask) {
-        let _ = self.asks.send((0, ask));
-    }
-
-    /// The answer comes after everything that led to it.
-    pub fn ask(&self, ask: Ask) -> oneshot::Receiver<Result<String, String>> {
-        let (tx, rx) = oneshot::channel();
-        let number = self.next.replace(self.next.get() + 1);
-        self.waiting.borrow_mut().insert(number, tx);
-        let _ = self.asks.send((number, ask));
-        rx
-    }
-
-    pub fn settle(&self, number: u64, answer: Result<String, String>) {
-        if let Some(waiting) = self.waiting.borrow_mut().remove(&number) {
-            let _ = waiting.send(answer);
-        }
-    }
-
-    /// Returns once everything is saved, or after a few seconds.
-    pub fn quit(&self) {
-        self.tell(Ask::Quit);
-        let _ = self.saved.recv_timeout(SAVE);
-    }
-}
-
-fn turned<T: Serialize + DeserializeOwned>(message: T) -> Option<T> {
-    let line = serde_json::to_string(&message).and_then(|line| serde_json::from_str(&line));
-    line.map_err(|error| log::error!("a message was lost: {error}"))
-        .ok()
-}
-
-fn through_json<T>(mut from: UnboundedReceiver<T>) -> UnboundedReceiver<T>
-where
-    T: Serialize + DeserializeOwned + 'static,
-{
-    let (tx, rx) = unbounded_channel();
-    spawn_local(async move {
-        while let Some(message) = from.recv().await {
-            turned(message).map(|message| tx.send(message));
-        }
-    });
-    rx
-}
-
-fn as_json<T>(to: UnboundedSender<T>) -> UnboundedSender<T>
-where
-    T: Serialize + DeserializeOwned + 'static,
-{
-    let (tx, rx) = unbounded_channel();
-    let mut rx = through_json(rx);
-    spawn_local(async move {
-        while let Some(message) = rx.recv().await {
-            let _ = to.send(message);
-        }
-    });
-    tx
-}
-
 // ---- The server ----
 
 /// What a server works with.
@@ -421,6 +334,30 @@ pub struct Parts {
     pub store: Arc<Store>,
     pub rules: Arc<RuleStore>,
     pub runtime: Arc<Runtime>,
+    /// Ends after so much time without windows and without anything to do.
+    pub rest: Option<Duration>,
+}
+
+/// What a server hears. The numbers tell the windows apart.
+pub(crate) enum Heard {
+    /// With the sessions whose transcript it has open, or none if it wants all of all.
+    Came(u64, Option<Vec<String>>, UnboundedSender<Told>),
+    /// The connection is lost. The window may come back.
+    Left(u64),
+    /// The second number is not 0 if somebody waits for the answer.
+    Ask(u64, u64, Ask),
+    /// Somebody is connected, or is not any more. Not all of them have a window.
+    Connected(bool),
+    /// Whether something would be lost if it were replaced by a newer one now.
+    Needed(oneshot::Sender<bool>),
+    End,
+}
+
+struct Window {
+    out: UnboundedSender<Told>,
+    looking: HashSet<String>,
+    /// The sessions whose transcript it has. `None` is all.
+    open: Option<HashSet<String>>,
 }
 
 struct Server {
@@ -433,43 +370,62 @@ struct Server {
     spaces: Vec<Space>,
     automations: Vec<Automation>,
     doings: Doings,
-    looking: HashSet<String>,
+    windows: HashMap<u64, Window>,
+    connections: usize,
+    /// For windows that are not here now, and those for any with 0.
+    kept: Vec<(u64, Told)>,
+    /// Windows that want the transcript of a session.
+    opening: Vec<(u64, String)>,
+    alone: Instant,
     /// Copies of sessions whose agent does not know the conversation yet.
     copying: HashSet<String>,
+    /// Sessions that were sent to their server, and when they had changed last.
+    packed: HashMap<String, u64>,
     /// Sessions whose changes are being read for a quick review.
     reviewing: HashSet<String>,
     counted: HashSet<String>,
     pumps: HashMap<String, JoinHandle<()>>,
     /// Sessions that have changed, and whether that was more than their conversation.
     changed: Vec<(String, bool)>,
-    /// Said after those.
-    news: Vec<Told>,
-    out: UnboundedSender<Told>,
+    /// Said after those, to all windows or to one.
+    news: Vec<(Option<u64>, Told)>,
+    /// Answers nobody has given.
+    unanswered: Unanswered,
 }
 
+type Unanswered = Rc<RefCell<Vec<(u64, u64)>>>;
+
 /// An answer that somebody waits for. It is given in any case.
-struct Reply(u64, UnboundedSender<Told>);
+struct Reply {
+    window: u64,
+    number: u64,
+    unanswered: Unanswered,
+}
 
 impl Reply {
     /// The answer goes out after everything that led to it.
     fn give(mut self, server: &mut Server, answer: Result<String, String>) {
-        let number = std::mem::take(&mut self.0);
+        let number = std::mem::take(&mut self.number);
         if number > 0 {
-            server.news.push(Told::Answer(number, answer));
+            let answer = Told::Answer(number, answer);
+            server.news.push((Some(self.window), answer));
         }
     }
 }
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        if self.0 > 0 {
-            let _ = self.1.send(Told::Answer(self.0, Err("It was stopped.".into())));
+        if self.number > 0 {
+            let mut unanswered = self.unanswered.borrow_mut();
+            unanswered.push((self.window, self.number));
         }
     }
 }
 
-async fn run(parts: Parts, mut asks: UnboundedReceiver<(u64, Ask)>, out: UnboundedSender<Told>) {
-    let server = Server::open(parts, out);
+/// Works until somebody ends it, or there is nothing left to do.
+pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
+    let rest = parts.rest;
+    let server = Server::open(parts);
     let ticking = server.clone();
     spawn_local(async move {
         loop {
@@ -480,45 +436,61 @@ async fn run(parts: Parts, mut asks: UnboundedReceiver<(u64, Ask)>, out: Unbound
             server.tell();
         }
     });
-    while let Some((number, ask)) = asks.recv().await {
+    loop {
+        let next = tokio::select! {
+            next = heard.recv() => next,
+            // Looks at this now and then, also if nobody says anything.
+            () = tokio::time::sleep(rest.unwrap_or(TICK).min(TICK)), if rest.is_some() => {
+                let mut server = server.borrow_mut();
+                if server.is_busy() || server.automations.iter().any(|a| a.enabled) {
+                    server.alone = Instant::now();
+                } else if server.alone.elapsed() >= rest.unwrap_or_default() {
+                    break;
+                }
+                continue;
+            }
+        };
         let mut server = server.borrow_mut();
-        if ask == Ask::Quit {
-            break;
+        server.alone = Instant::now();
+        match next {
+            None | Some(Heard::End) => break,
+            Some(Heard::Came(window, open, out)) => server.welcome(window, open, out),
+            Some(Heard::Left(window)) => drop(server.windows.remove(&window)),
+            Some(Heard::Connected(true)) => server.connections += 1,
+            Some(Heard::Connected(false)) => server.connections -= 1,
+            Some(Heard::Needed(answer)) => drop(answer.send(server.is_busy())),
+            Some(Heard::Ask(window, number, ask)) => {
+                let unanswered = server.unanswered.clone();
+                let reply = Reply {
+                    window,
+                    number,
+                    unanswered,
+                };
+                server.hear(window, ask, reply);
+            }
         }
-        let reply = Reply(number, server.out.clone());
-        server.hear(ask, reply);
         server.tell();
     }
     server.borrow_mut().save();
 }
 
 impl Server {
-    fn open(parts: Parts, out: UnboundedSender<Told>) -> Rc<RefCell<Self>> {
+    fn open(parts: Parts) -> Rc<RefCell<Self>> {
         let Parts {
             store,
             rules,
             runtime,
+            rest: _,
         } = parts;
-        let sessions = store.sessions();
-        let lost = store.unreadable(&sessions);
-        let sessions = sessions.into_iter();
+        let sessions = store.sessions().into_iter();
         let mut sessions: Vec<_> = sessions.map(|meta| Session::restore(meta, &store)).collect();
         let automations = read_or_keep(&store.root.join("automations.json")).unwrap_or_default();
         let spaces = store.spaces();
-        let start = Start {
-            sessions: (sessions.iter_mut())
-                .map(|session| {
-                    // From now on only what changes is told.
-                    session.update();
-                    session.everything()
-                })
-                .collect(),
-            spaces: spaces.clone(),
-            automations: Vec::clone(&automations),
-            lost,
-        };
-        let _ = out.send(Told::Start(start));
-        let server = Rc::new_cyclic(|me| {
+        for session in &mut sessions {
+            // From now on only what changes is told.
+            session.update();
+        }
+        Rc::new_cyclic(|me| {
             RefCell::new(Self {
                 me: me.clone(),
                 store,
@@ -529,18 +501,21 @@ impl Server {
                 spaces,
                 automations,
                 doings: Doings::default(),
-                looking: HashSet::new(),
+                windows: HashMap::new(),
+                connections: 0,
+                kept: vec![],
+                opening: vec![],
+                alone: Instant::now(),
                 copying: HashSet::new(),
+                packed: HashMap::new(),
                 reviewing: HashSet::new(),
                 counted: HashSet::new(),
                 pumps: HashMap::new(),
                 changed: vec![],
                 news: vec![],
-                out,
+                unanswered: Unanswered::default(),
             })
-        });
-        server.borrow().count_recent();
-        server
+        })
     }
 
     /// Runs something slow beside everything else, and then goes on with what came of it.
@@ -553,7 +528,15 @@ impl Server {
         spawn_local(async move {
             let done = match spawn_blocking(work).await {
                 Ok(done) => done,
-                Err(error) => return log::error!("{error}"),
+                Err(error) => {
+                    log::error!("{error}");
+                    // Whoever waits for this learns that nothing comes of it.
+                    drop(then);
+                    if let Some(server) = me.upgrade() {
+                        server.borrow_mut().tell();
+                    }
+                    return;
+                }
             };
             if let Some(server) = me.upgrade() {
                 let mut server = server.borrow_mut();
@@ -588,7 +571,62 @@ impl Server {
     }
 
     fn say(&mut self, news: News) {
-        self.news.push(Told::News(news));
+        self.news.push((None, Told::News(news)));
+    }
+
+    /// A window is there, for the first time or again.
+    fn welcome(&mut self, window: u64, open: Option<Vec<String>>, out: UnboundedSender<Told>) {
+        // The others get this first, and the new one only what comes after its start.
+        self.tell();
+        // It knows no counts and no branches yet, also if they were told before.
+        self.counted.clear();
+        self.count_recent();
+        let known: Vec<_> = self.sessions.iter().map(|s| s.meta.clone()).collect();
+        let open: Option<HashSet<String>> = open.map(|open| open.into_iter().collect());
+        if let Some(open) = &open {
+            for session in self.sessions.0.iter_mut().filter(|s| open.contains(&s.meta.id)) {
+                session.load(&self.store);
+            }
+        }
+        let whole = |s: &Session| open.as_ref().is_none_or(|open| open.contains(&s.meta.id));
+        let start = Start {
+            sessions: (self.sessions.iter())
+                .map(|session| match whole(session) {
+                    true => session.everything(),
+                    false => session.outline(),
+                })
+                .collect(),
+            spaces: self.spaces.clone(),
+            automations: self.automations.clone(),
+            lost: self.store.unreadable(&known),
+        };
+        let _ = out.send(Told::Start(start));
+        let mine = |(to, _): &mut (u64, Told)| *to == 0 || *to == window;
+        for (_, told) in self.kept.extract_if(.., mine) {
+            let _ = out.send(told);
+        }
+        self.windows.insert(
+            window,
+            Window {
+                out,
+                looking: HashSet::new(),
+                open,
+            },
+        );
+    }
+
+    /// Whether somebody is connected, or an agent works or is about to.
+    fn is_busy(&self) -> bool {
+        let waits = |s: &Session| !s.meta.queue.is_empty() && !s.meta.queue_paused;
+        !self.windows.is_empty()
+            || self.connections > 0
+            || !self.copying.is_empty()
+            || !self.reviewing.is_empty()
+            || self.sessions.iter().any(|s| s.is_needed() || s.is_live() && waits(s))
+    }
+
+    fn is_looking(&self, id: &str) -> bool {
+        self.windows.values().any(|w| w.looking.contains(id))
     }
 
     fn message(&mut self, level: Level, text: impl Into<String>) {
@@ -608,15 +646,63 @@ impl Server {
             if let Some(session) = self.sessions.find_mut(&id)
                 && let Some(update) = session.update()
             {
-                let _ = self.out.send(Told::Session {
-                    update: Box::new(update),
-                    quiet: !loud,
+                for window in self.windows.values() {
+                    let whole = window.open.as_ref().is_none_or(|open| open.contains(&id));
+                    let update = match whole {
+                        true => Some(update.clone()),
+                        false => update.without_items(),
+                    };
+                    if let Some(update) = update {
+                        let _ = window.out.send(Told::Session {
+                            update: Box::new(update),
+                            quiet: !loud,
+                        });
+                    }
+                }
+            }
+        }
+        for (window, id) in std::mem::take(&mut self.opening) {
+            let session = self.sessions.find(&id);
+            let window = self.windows.get_mut(&window);
+            let open = window.and_then(|w| Some((w.open.as_mut()?, &w.out)));
+            if let (Some(session), Some((open, out))) = (session, open)
+                && open.insert(id)
+            {
+                let _ = out.send(Told::Session {
+                    update: Box::new(session.everything()),
+                    quiet: false,
                 });
             }
         }
-        for news in std::mem::take(&mut self.news) {
-            let _ = self.out.send(news);
+        for (window, number) in self.unanswered.borrow_mut().drain(..) {
+            let answer = Told::Answer(number, Err("It was stopped.".into()));
+            self.news.push((Some(window), answer));
         }
+        for (window, told) in std::mem::take(&mut self.news) {
+            match window {
+                Some(id) => match self.windows.get(&id) {
+                    Some(window) => drop(window.out.send(told)),
+                    None => self.keep_for(id, told),
+                },
+                None if self.windows.is_empty() => {
+                    use News::{Message, Refused, Unsent};
+                    if let Told::News(Message(..) | Refused(..) | Unsent(..)) = told {
+                        self.keep_for(0, told);
+                    }
+                }
+                None => {
+                    for window in self.windows.values() {
+                        let _ = window.out.send(told.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn keep_for(&mut self, window: u64, told: Told) {
+        self.kept.push((window, told));
+        let extra = self.kept.len().saturating_sub(KEPT);
+        self.kept.drain(..extra);
     }
 
     /// Runs `change` on a session together with the store it is saved to.
@@ -639,10 +725,28 @@ impl Server {
         Some(agent)
     }
 
-    fn hear(&mut self, ask: Ask, reply: Reply) {
+    fn hear(&mut self, window: u64, ask: Ask, reply: Reply) {
         match ask {
-            Ask::Setup(setup) => self.setup = setup,
-            Ask::Looking(ids) => self.looking = ids,
+            Ask::Setup(mut setup) => {
+                // Another computer only sends the keys that it needs here. An empty one is gone.
+                if self.windows.get(&window).is_some_and(|w| w.open.is_some()) {
+                    for (agent, key) in std::mem::take(&mut self.setup.keys) {
+                        setup.keys.entry(agent).or_insert(key);
+                    }
+                    setup.keys.retain(|_, key| !key.is_empty());
+                }
+                self.setup = setup;
+            }
+            Ask::Looking(ids) => {
+                if let Some(window) = self.windows.get_mut(&window) {
+                    window.looking = ids;
+                }
+            }
+            Ask::To(id, Do::Open) => {
+                self.with(&id, |s, store| s.load(store));
+                self.opening.push((window, id.clone()));
+                reply.give(self, Ok(id));
+            }
             Ask::To(id, what) => self.act(&id, what, reply),
             Ask::Create(new, prompt) => {
                 self.create(*new, prompt, |this, created| reply.give(this, created))
@@ -703,6 +807,11 @@ impl Server {
                     });
                 }
             }
+            Ask::Pack(id) => self.pack(id, reply),
+            Ask::Adopt(id) => self.adopt(id, reply),
+            Ask::Moved(id) => self.moved(id, reply),
+            Ask::BringSpace(space) => self.bring_space(space),
+            Ask::LeaveSpaces(host) => self.leave_spaces(&host),
             Ask::Did(doing) => self.doings.add(doing),
             Ask::Wrote(path) => {
                 let near = self.sessions.iter().filter(|s| {
@@ -716,16 +825,12 @@ impl Server {
                     self.count(&id);
                 }
             }
-            Ask::Quit => {}
         }
     }
 
     fn act(&mut self, id: &str, what: Do, reply: Reply) {
         match what {
-            Do::Open => {
-                self.with(id, |s, store| s.load(store));
-                reply.give(self, Ok(id.into()));
-            }
+            Do::Open => {}
             Do::Submit {
                 prompt,
                 when,
@@ -892,7 +997,7 @@ impl Server {
         if let Err(error) = self.store.save_spaces(&self.spaces) {
             log::error!("spaces: {error:#}");
         }
-        self.news.push(Told::Spaces(self.spaces.clone()));
+        self.news.push((None, Told::Spaces(self.spaces.clone())));
     }
 
     // ---- What happens by itself ----
@@ -902,7 +1007,8 @@ impl Server {
         if let Err(error) = write_json(&file, &self.automations) {
             self.message(Level::Error, format!("{error:#}"));
         }
-        self.news.push(Told::Automations(self.automations.clone()));
+        let told = Told::Automations(self.automations.clone());
+        self.news.push((None, told));
     }
 
     /// Ends the processes of agents that have had nothing to do for long. The next message
@@ -910,7 +1016,7 @@ impl Server {
     fn rest(&mut self) {
         let old = now().saturating_sub(IDLE);
         let idle = self.sessions.iter().filter(|s| {
-            let seen = self.looking.contains(&s.meta.id);
+            let seen = self.is_looking(&s.meta.id);
             s.is_live() && !s.is_needed() && s.meta.updated < old && !seen
         });
         self.close_all(idle.map(|s| s.meta.id.clone()).collect());
