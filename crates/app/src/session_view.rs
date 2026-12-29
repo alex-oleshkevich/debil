@@ -1229,7 +1229,7 @@ impl SessionView {
                     .aria_label(label.clone())
                     .test_support()
                     .aria_expanded(open)
-                    .h(px(26.))
+                    .min_h(px(26.))
                     .gap(px(8.))
                     .text_color(p.soft)
                     .hover(|style| style.text_color(p.text))
@@ -1239,9 +1239,10 @@ impl SessionView {
                         } else {
                             IconName::ChevronRight
                         })
-                        .small(),
+                        .small()
+                        .flex_none(),
                     )
-                    .child(label)
+                    .child(div().min_w_0().child(label))
                     .child(counts(added, removed, cx))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(&key, cx))),
             )
