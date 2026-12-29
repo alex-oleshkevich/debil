@@ -1743,9 +1743,16 @@ impl SessionView {
             } else {
                 Button::new(name).small().outline()
             };
+            // The agent words these, and in a narrow chat all of it has to be read.
+            let label = visible(&choice.label);
             buttons.push(
                 button
-                    .label(choice.label.clone())
+                    .h_auto()
+                    .min_h(px(24.))
+                    .max_w_full()
+                    .py_0p5()
+                    .accessibility_label(label.clone())
+                    .child(div().min_w_0().whitespace_normal().child(label))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let answer = Answer::Option(option.clone());
                         this.answer(&id, answer, Remember::Once, window, cx)
