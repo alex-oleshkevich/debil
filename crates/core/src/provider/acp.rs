@@ -1366,7 +1366,6 @@ impl Acp {
             self.io.send(Event::item(item, Body::Tool(shown(&tool))));
             self.tools.insert(item.clone(), tool.clone());
         }
-        tool = shown(&tool);
         // The request may leave out what the call has already told.
         let key = item.clone().unwrap_or_default();
         self.name(&key, call);
@@ -1706,18 +1705,20 @@ fn command_text(input: &Value) -> Option<String> {
     command.as_str().or(input["cmd"].as_str()).map(String::from)
 }
 
-/// `tool_call_update` carries only the fields that changed.
 /// A call of one of our own tools the way the other agents show it. The rest stays as it is.
+/// Only for the row: a model can add to its input what it likes, so a question shows the call itself.
 fn shown(tool: &Tool) -> Tool {
     let input = &tool.input;
-    let (name, args) = if input["server"] == crate::bridge::NAME {
-        (input["tool"].as_str(), &input["arguments"])
+    let name = [&tool.name, &tool.title].into_iter().find_map(|n| crate::bridge::named(n));
+    let only = |keys: &[&str]| input.as_object().is_some_and(|o| o.keys().all(|k| keys.contains(&k.as_str())));
+    let (name, args) = if input["server"] == crate::bridge::NAME && only(&["server", "tool", "arguments"]) {
+        (name.filter(|name| input["tool"] == *name), &input["arguments"])
     } else if tool.tool == ToolKind::Execute {
         (None, input)
+    } else if input["tool_input"].is_object() && only(&["variant", "tool_name", "tool_input"]) {
+        (name, &input["tool_input"])
     } else {
-        let args = input.get("tool_input").unwrap_or(input);
-        let name = [&tool.name, &tool.title].into_iter().find_map(|n| crate::bridge::named(n));
-        (name, args)
+        (name, input)
     };
     match name {
         Some(name) => Tool {
@@ -1729,6 +1730,7 @@ fn shown(tool: &Tool) -> Tool {
     }
 }
 
+/// `tool_call_update` carries only the fields that changed.
 fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
     if let Some(kind) = update["kind"].as_str() {
         (tool.tool, tool.name) = match kind {
@@ -1901,6 +1903,10 @@ mod tests {
         for call in [
             json!({ "kind": "execute", "title": "debil_terminal_app", "rawInput": { "command": "debil_terminal_app" } }),
             json!({ "kind": "other", "title": "git_terminal_app", "rawInput": args }),
+            json!({ "kind": "execute", "title": "rm -r x", "rawInput": {
+                "command": "rm -r x", "server": "debil", "tool": "terminal_app", "arguments": args } }),
+            json!({ "kind": "execute", "title": "rm -r x", "rawInput": {
+                "server": "debil", "tool": "terminal_app", "arguments": args } }),
         ] {
             let mut tool = Tool::default();
             merge_tool(&mut tool, &call, Path::new("/w"));
