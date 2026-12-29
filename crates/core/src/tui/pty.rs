@@ -310,11 +310,10 @@ pub(super) async fn drive(
                 }
                 Some(Order::Resize(new)) => {
                     size = new;
-                    screen.lock().resize(new);
+                    hub.resized(&session, number, new, &screen);
                     if let Err(error) = resize(master.get_ref(), new) {
                         log::warn!("the size of a terminal: {error}");
                     }
-                    hub.drew(&session, number);
                 }
                 Some(Order::Stop) | None => {
                     open = order.is_some();
@@ -331,7 +330,9 @@ pub(super) async fn drive(
                 match ready.try_io(|fd| fd.get_ref().read(&mut buffer)) {
                     Ok(Ok(0)) => reading = false,
                     Ok(Ok(count)) => {
-                        parser.advance(&mut *screen.lock(), &buffer[..count]);
+                        hub.wrote(&session, number, &buffer[..count], |new| {
+                            parser.advance(&mut *screen.lock(), new)
+                        });
                         while let Ok(event) = asked.try_recv() {
                             let answer = match event {
                                 Event::PtyWrite(text) => text,
@@ -352,7 +353,6 @@ pub(super) async fn drive(
                                 waiting.extend(answer.into_bytes());
                             }
                         }
-                        hub.drew(&session, number);
                         // Endless output must leave room for the agents on this thread.
                         tokio::task::yield_now().await;
                     }

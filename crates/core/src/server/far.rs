@@ -119,6 +119,7 @@ impl Far for Start {
             automations: self.automations.at(host),
             lost: self.lost.at(host),
             tests: self.tests.at(host),
+            apps: self.apps,
         }
     }
 }

@@ -89,6 +89,10 @@ fn need(ask: &Ask) -> Need {
     match ask {
         Ask::Did(_) | Ask::Wrote(_) | Ask::To(_, Do::Count | Do::Problems(_)) => Need::Nothing,
         Ask::Adopt(_) => Need::Nothing,
+        Ask::To(_, Do::App(App::Start { .. } | App::Stop)) => Need::Now,
+        Ask::To(_, Do::App(App::Close)) => Need::Later,
+        // Keys that arrive much later would do something else.
+        Ask::To(_, Do::App(_)) => Need::Nothing,
         Ask::BringSpace(_) => Need::Later,
         Ask::Renew(_) | Ask::CloseIdle | Ask::Restart(_) | Ask::Distrust(_) => Need::Later,
         Ask::Automation(_) | Ask::DropAutomation(_) | Ask::FoldSpace(..) => Need::Later,
@@ -317,6 +321,7 @@ impl There {
             automations: self.automations.clone(),
             lost: vec![],
             tests: vec![],
+            apps: vec![],
         };
         if start == Start::default() {
             let _ = std::fs::remove_file(file);

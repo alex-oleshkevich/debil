@@ -33,7 +33,7 @@ use debil_core::store::{
 use debil_core::undo::Undo;
 use debil_core::{event, git};
 use gpui_kit::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -200,7 +200,10 @@ pub struct Model {
     /// Breakpoints, and the programs that are debugged.
     pub debugger: Arc<debil_core::debug::Hub>,
     pub tests: Arc<debil_core::testing::Hub>,
-    pub tui: Arc<debil_core::tui::Hub>,
+    /// The screens of terminal apps, which run where the server is.
+    pub tui: Arc<debil_core::tui::Screens>,
+    /// The background was light when the last message was sent.
+    light: Cell<bool>,
     /// What voice input works with, once somebody wanted it.
     pub speech: Option<&'static SpeechModel>,
     speech_load: Option<SpeechLoad>,
@@ -283,8 +286,7 @@ impl Model {
         runtime.android = Some(android.clone());
         let debugger = debil_core::debug::Hub::new(store.root.join("breakpoints.json"));
         runtime.debugger = Some(debugger.clone());
-        let tui = debil_core::tui::Hub::new();
-        runtime.terminal_app = Some(tui.clone());
+        runtime.terminal_app = Some(debil_core::tui::Hub::new());
         let (screen, looking) = Screen::new(store.root.join("remote-control.token"));
         screen.limit(&settings.computer_program);
         let screen = Arc::new(screen);
@@ -329,7 +331,8 @@ impl Model {
             android: android.clone(),
             debugger,
             tests: debil_core::testing::Hub::new(),
-            tui,
+            tui: debil_core::tui::Screens::new(),
+            light: Cell::default(),
             speech: speech::installed(),
             speech_load: None,
             looking: Some(looking),
@@ -1075,6 +1078,7 @@ impl Model {
             keys: self.keys.clone(),
             spend_limit: self.settings.spend_limit,
             tell_edits: self.settings.tell_edits,
+            light: self.light.get(),
         };
         if *self.setup.borrow() != setup {
             self.client.tell(Ask::Setup(setup.clone()));
@@ -1155,6 +1159,7 @@ impl Model {
             Told::Gone(id) => {
                 self.sessions.forget(&id);
                 self.reviews.remove(&id);
+                self.tui.take(&id, None);
             }
             Told::Spaces(spaces) => self.spaces = spaces,
             Told::Automations(automations) => self.automations = automations,
@@ -1173,8 +1178,11 @@ impl Model {
                 cx.emit(ModelEvent::Files(session));
             }
             Told::Tests(piece) => return self.tests.take(piece),
+            Told::App(id, piece) => return self.tui.take(&id, piece.map(|piece| *piece)),
             Told::Anew(host) => {
                 self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host));
+                let there = |s: &Session| host::of(&s.meta.cwd).as_ref() == Some(&host);
+                self.tui.lose(|id| self.session(id).is_some_and(there));
                 return;
             }
             Told::WantsKey(host, agent) => return cx.emit(ModelEvent::WantsKey(host, agent)),
@@ -1250,8 +1258,8 @@ impl Model {
     /// What the terminal shows, for a message that is about it.
     fn terminal_for(&self, id: &str, dir: &Path, prompt: &Prompt, cx: &App) -> Option<String> {
         // Programs in the tab for them draw in the colors of the window.
-        self.tui
-            .set_light(!gpui_kit::component::ActiveTheme::theme(cx).is_dark());
+        self.light.set(!gpui_kit::component::ActiveTheme::theme(cx).is_dark());
+        self.tell_setup();
         let about = prompt.text.contains("@terminal");
         about.then(|| self.terminal_text(id, dir, cx)).flatten()
     }

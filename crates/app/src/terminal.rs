@@ -15,8 +15,10 @@ use alacritty_terminal::term::{Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use debil_core::assist;
+use debil_core::calls::Bytes;
 use debil_core::doings::Doing;
 use debil_core::event::Level;
+use debil_core::server::{self, Do};
 use debil_core::tui::keys::{Held, mouse_bytes};
 use debil_core::tui::{self, Proxy, screen};
 use gpui_kit::assets::IconName;
@@ -313,13 +315,22 @@ impl Terminal {
         to_chat: ToChat,
         cx: &mut Context<Self>,
     ) -> Self {
-        let hub = model.read(cx).tui.clone();
+        let (typed, mut keys) = unbounded_channel::<Vec<u8>>();
         let sender: Sender = Rc::new(move |message| {
             if let Msg::Input(bytes) = message {
-                hub.input(&session, bytes.into_owned());
+                let _ = typed.send(bytes.into_owned());
             }
         });
-        let mut this = Self::with(term, Some(sender), Task::ready(()), (dir, None), model, to_chat, cx);
+        let to = model.clone();
+        let task = cx.spawn(async move |_, cx| {
+            while let Some(mut bytes) = keys.recv().await {
+                while let Ok(more) = keys.try_recv() {
+                    bytes.extend(more);
+                }
+                to.read_with(cx, |model, _| model.to(&session, Do::App(server::App::Input(Bytes(bytes)))));
+            }
+        });
+        let mut this = Self::with(term, Some(sender), task, (dir, None), model, to_chat, cx);
         this.grid = Grid { columns: look.size.columns, lines: look.size.rows };
         this.stage = Some(Stage {
             theme: crate::theme::with_light(look.light, cx),

@@ -30,7 +30,8 @@ use crate::store::{
 };
 use crate::undo::Undo;
 use crate::host::Host;
-use crate::{diff, git, host, pull, testing};
+use crate::calls::Bytes;
+use crate::{diff, git, host, pull, testing, tui};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -58,6 +59,8 @@ pub struct Setup {
     pub spend_limit: Option<f64>,
     /// Agents hear what the person does in the editor and the terminal.
     pub tell_edits: bool,
+    /// The window has a light background, which programs may want to know.
+    pub light: bool,
 }
 
 /// Where a new session works.
@@ -136,6 +139,26 @@ pub struct Queued {
 /// File, line and what is wrong there.
 pub type Problem = (PathBuf, u32, String);
 
+/// What a person does with the terminal app of a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum App {
+    /// Answers once it runs.
+    Start {
+        command: String,
+        size: tui::Size,
+        light: bool,
+    },
+    Input(Bytes),
+    Resize(tui::Size),
+    Light(bool),
+    /// Keeps the agent from typing, or lets it again.
+    Take(bool),
+    Stop,
+    /// Ends it and forgets its screen.
+    Close,
+}
+
 /// What a person wants from one session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -205,6 +228,7 @@ pub enum Do {
     Review(Option<String>),
     /// New errors in its folders. Answers with an empty text if there is nothing to tell.
     Problems(Vec<Problem>),
+    App(App),
     /// These answer with the id of the new session.
     Duplicate,
     SideChat,
@@ -292,6 +316,8 @@ pub struct Start {
     pub lost: Vec<PathBuf>,
     /// The last ones of each folder.
     pub tests: Vec<testing::Piece>,
+    /// The terminal apps, by session.
+    pub apps: Vec<(String, tui::Piece)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -317,6 +343,8 @@ pub enum Told {
     News(News),
     /// What is new about the tests of a folder.
     Tests(testing::Piece),
+    /// The same about the terminal app of a session. `None` if it was closed.
+    App(String, Option<Box<tui::Piece>>),
     /// Whatever ran on this computer before has ended, and what is told next runs there now.
     Anew(Host),
     /// What came of the request with this number.
@@ -400,6 +428,8 @@ struct Server {
     tests: Arc<testing::Hub>,
     /// What the windows know of them.
     tested: HashMap<PathBuf, testing::Known>,
+    /// The same for the terminal apps.
+    shown: HashMap<String, tui::Known>,
     pumps: HashMap<String, JoinHandle<()>>,
     /// Sessions that have changed, and whether that was more than their conversation.
     changed: Vec<(String, bool)>,
@@ -530,6 +560,7 @@ impl Server {
                 counted: HashSet::new(),
                 tests: testing::Hub::new(),
                 tested: HashMap::new(),
+                shown: HashMap::new(),
                 pumps: HashMap::new(),
                 changed: vec![],
                 news: vec![],
@@ -537,6 +568,7 @@ impl Server {
             })
         });
         server.borrow().follow_tools();
+        server.borrow().follow_apps();
         server
     }
 
@@ -622,6 +654,7 @@ impl Server {
             automations: self.automations.clone(),
             lost: self.store.unreadable(&known),
             tests: self.all_tests(),
+            apps: self.all_apps(),
         };
         let _ = out.send(Told::Start(start));
         let mine = |(to, _): &mut (u64, Told)| *to == 0 || *to == window;
@@ -646,6 +679,7 @@ impl Server {
             || !self.copying.is_empty()
             || !self.reviewing.is_empty()
             || self.tests.is_running()
+            || self.runtime.terminal_app.as_ref().is_some_and(|hub| hub.is_running())
             || self.sessions.iter().any(|s| s.is_needed() || s.is_live() && waits(s))
     }
 
@@ -758,6 +792,9 @@ impl Server {
                         setup.keys.entry(agent).or_insert(key);
                     }
                     setup.keys.retain(|_, key| !key.is_empty());
+                }
+                if let Some(hub) = &self.runtime.terminal_app {
+                    hub.set_light(setup.light);
                 }
                 self.setup = setup;
             }
@@ -922,6 +959,7 @@ impl Server {
             Do::AddFolder(dir) => self.add_folder(id, dir),
             Do::DropFolder(dir) => self.drop_folder(id, &dir),
             Do::Count => self.count(id),
+            Do::App(what) => self.app(id, what, reply),
             Do::Accept => self.accept(id),
             Do::AcceptShown(dir, tree) => self.accept_shown(id, dir, tree),
             Do::AcceptSome(dir, what) => self.accept_some(id, dir, what),

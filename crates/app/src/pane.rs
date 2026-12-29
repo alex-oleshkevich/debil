@@ -15,7 +15,7 @@ use crate::theme::{HEADER, palette};
 use crate::tui_view::TuiView;
 use crate::ui::*;
 use debil_core::event::{Level, Prompt};
-use debil_core::server::Do;
+use debil_core::server::{self, Do};
 use debil_core::store;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -400,7 +400,7 @@ impl Pane {
             }
             Kind::TerminalApp => {
                 self.app = None;
-                self.model.read(cx).tui.close(&self.id);
+                self.model.read(cx).to(&self.id, Do::App(server::App::Close));
             }
             Kind::Android => {
                 self.android = None;

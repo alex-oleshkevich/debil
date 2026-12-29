@@ -2,17 +2,20 @@
 //! Everything runs three times: inside the process, over lines of JSON, and with the server on
 //! another computer, where a stand-in for `ssh` runs it in another home folder right here.
 
+use alacritty_terminal::grid::Dimensions as _;
+use debil_core::calls::Bytes;
 use debil_core::config::{Agent, Backend};
 use debil_core::event::{Answer, Body, Event, Item, Level, Mode, Prompt, TurnEnd};
 use debil_core::host::{self, Host};
 use debil_core::rules::RuleStore;
 use debil_core::runtime::Runtime;
 use debil_core::server::{
-    Ask, Back, Client, Do, Link, NewSession, News, Parts, Place, Queued, Sessions, Setup, Tally, Told,
+    App, Ask, Back, Client, Do, Link, NewSession, News, Parts, Place, Queued, Sessions, Setup, Tally, Told,
 };
 use debil_core::session::{Found, Remember, Session, When};
 use debil_core::store::{SessionMeta, Space, Store, write_json};
 use debil_core::testing::{self, Outcome};
+use debil_core::tui::{self, Screens, Size};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -80,11 +83,13 @@ fn main() {
         ("a_worktree_comes_and_goes", a_worktree_comes_and_goes),
         ("what_cannot_be_sent_comes_back", what_cannot_be_sent_comes_back),
         ("tests_run_where_the_folder_is", tests_run_where_the_folder_is),
+        ("a_terminal_app_runs_where_the_session_is", a_terminal_app_runs_where_the_session_is),
     ];
     let far: &[Test] = &[
         ("agents_go_on_without_a_connection", agents_go_on_without_a_connection),
         ("nothing_is_done_twice", nothing_is_done_twice),
         ("tests_go_on_without_a_connection", tests_go_on_without_a_connection),
+        ("a_terminal_app_goes_on_without_a_connection", a_terminal_app_goes_on_without_a_connection),
         ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
         ("two_windows_see_the_same", two_windows_see_the_same),
         ("a_key_is_only_sent_where_its_agent_is_used", a_key_is_only_sent_where_its_agent_is_used),
@@ -182,11 +187,16 @@ fn talk(mut stream: TcpStream, says: &Mutex<Receiver<&str>>, tell: &Sender<Strin
         let chunk = serde_json::json!({"choices": [{"index": 0, "delta": delta, "finish_reason": end}]});
         let _ = write!(stream, "data: {chunk}\n\n");
     };
-    match answer.strip_prefix("$ ") {
-        Some(command) => {
-            let args = serde_json::json!({"command": command}).to_string();
+    // A command, or what to do with the terminal app.
+    let call = match answer.split_once(' ') {
+        Some(("$", command)) => Some(("bash", serde_json::json!({"command": command}).to_string())),
+        Some(("app", args)) => Some((tui::NAME, args.to_owned())),
+        _ => None,
+    };
+    match call {
+        Some((name, args)) => {
             let call = serde_json::json!({"index": 0, "id": "c1", "type": "function",
-                "function": {"name": "bash", "arguments": args}});
+                "function": {"name": name, "arguments": args}});
             chunk(serde_json::json!({"tool_calls": [call]}), Some("tool_calls"));
         }
         None => {
@@ -211,6 +221,7 @@ struct Desk {
     tallies: HashMap<String, Tally>,
     /// A copy, as a window has one.
     tests: Arc<testing::Hub>,
+    apps: Arc<Screens>,
     wants_key: Vec<(Host, String)>,
     answers: HashMap<u64, Result<String, String>>,
     mock: Mock,
@@ -236,7 +247,9 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn open(root: &Path, way: Way) -> (Client, UnboundedReceiver<Told>, Arc<Runtime>) {
-    let runtime = Arc::new(Runtime::new());
+    let mut runtime = Runtime::new();
+    runtime.terminal_app = Some(tui::Hub::new());
+    let runtime = Arc::new(runtime);
     // Threads of the one before may still be at their end.
     let start = Instant::now();
     let store = loop {
@@ -281,6 +294,7 @@ fn desk(way: Way, name: &str) -> Desk {
         news: vec![],
         tallies: HashMap::new(),
         tests: testing::Hub::new(),
+        apps: Screens::new(),
         wants_key: vec![],
         answers: HashMap::new(),
         mock: mock(),
@@ -313,6 +327,7 @@ impl Desk {
             keys: [("mock".to_string(), "secret".to_string())].into(),
             spend_limit: None,
             tell_edits: true,
+            light: false,
         }));
     }
 
@@ -346,7 +361,12 @@ impl Desk {
             Told::Answer(number, answer) => drop(self.answers.insert(number, answer)),
             Told::Tests(piece) => self.tests.take(piece),
             Told::WantsKey(host, agent) => self.wants_key.push((host, agent)),
-            Told::Anew(host) => self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host)),
+            Told::Anew(host) => {
+                self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host));
+                let there = |s: &Session| host::of(&s.meta.cwd).as_ref() == Some(&host);
+                self.apps.lose(|id| self.sessions.get(id).is_some_and(there));
+            }
+            Told::App(id, piece) => self.apps.take(&id, piece.map(|piece| *piece)),
             Told::Spaces(_) | Told::Automations(_) | Told::Link(..) => {}
             Told::There(..) => panic!("the client tells it as if it were from here"),
         }
@@ -435,6 +455,12 @@ impl Desk {
         said.collect()
     }
 
+    /// What the terminal app of a session shows.
+    fn screen(&self, id: &str) -> String {
+        let screen = self.apps.screen(id);
+        screen.map_or(String::new(), |screen| tui::screen::text(&*screen.lock()).trim_end().to_owned())
+    }
+
     fn messages(&self) -> Vec<String> {
         let texts = self.news.iter().filter_map(|n| match n {
             News::Message(_, text) => Some(text.clone()),
@@ -458,6 +484,7 @@ impl Desk {
             news: vec![],
             tallies: HashMap::new(),
             tests: testing::Hub::new(),
+            apps: Screens::new(),
             wants_key: vec![],
             answers: HashMap::new(),
             ..self
@@ -769,6 +796,7 @@ fn from_elsewhere(desk: &Desk) -> Desk {
         news: vec![],
         tallies: HashMap::new(),
         tests: testing::Hub::new(),
+        apps: Screens::new(),
         wants_key: vec![],
         answers: HashMap::new(),
         mock: mock(),
@@ -885,6 +913,85 @@ fn tests_go_on_without_a_connection(mut desk: Desk) {
     desk.until("the end", |d| !d.tests.look(&dir).running);
     assert!(desk.tests.look(&dir).error.unwrap().contains("server stopped"));
     std::fs::write(desk.real.join("go"), "").unwrap();
+}
+
+/// Shows each key, and says so when there is a file.
+fn write_app(desk: &Desk) {
+    let text = "import os, select, sys, tty\ntty.setraw(0)\ndef say(text):\n    sys.stdout.write(text)\n    sys.stdout.flush()\nsay('\\x1b[?1049h\\x1b[2J\\x1b[Hready\\r\\n')\nsaid = False\nwhile True:\n    if select.select([0], [], [], 0.05)[0]:\n        key = os.read(0, 1).decode()\n        if key == 'q': break\n        say('<' + key + '>')\n    if not said and os.path.exists('go'):\n        said = True\n        say('\\x1b[31mgone on\\x1b[0m')\n";
+    std::fs::write(desk.real.join("app.py"), text).unwrap();
+}
+
+fn start_app(desk: &mut Desk, id: &str) {
+    write_app(desk);
+    let (command, size) = ("python3 app.py".to_owned(), Size { columns: 40, rows: 10 });
+    desk.ask(Ask::To(id.into(), Do::App(App::Start { command, size, light: false }))).unwrap();
+    assert!(desk.apps.look(id).unwrap().end.is_none());
+    desk.until("the screen", |d| d.screen(id).contains("ready"));
+}
+
+fn a_terminal_app_runs_where_the_session_is(mut desk: Desk) {
+    let id = desk.create("What do I see?");
+    let nothing = App::Start { command: " ".into(), size: Size::default(), light: false };
+    assert!(desk.ask(Ask::To(id.clone(), Do::App(nothing))).is_err());
+    start_app(&mut desk, &id);
+    desk.to(&id, Do::App(App::Input(Bytes(b"ab".into()))));
+    desk.until("the keys", |d| d.screen(&id).contains("<a><b>"));
+    let size = Size { columns: 30, rows: 8 };
+    desk.to(&id, Do::App(App::Resize(size)));
+    desk.until("the size", |d| d.apps.screen(&id).unwrap().lock().columns() == 30);
+    assert_eq!(desk.apps.look(&id).unwrap().size, size);
+    assert!(desk.screen(&id).contains("<a><b>"));
+    // The agent sees the same, once the person lets it.
+    desk.mock.say.send("app {\"action\": \"read\"}").unwrap();
+    desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
+    let request = desk.sessions[&id].requests[0].id.clone();
+    let answer = Answer::Allow { command: None };
+    desk.to(&id, Do::Answer { request, answer, remember: Remember::Session });
+    while !desk.mock.asked.recv_timeout(PATIENCE).unwrap().contains("<a><b>") {}
+    desk.mock.say.send("Two keys").unwrap();
+    desk.until("the end of the turn", |d| d.ended(&id) == 1);
+    desk.to(&id, Do::App(App::Take(true)));
+    desk.until("the other hands", |d| d.apps.look(&id).unwrap().taken);
+    desk.to(&id, Do::App(App::Input(Bytes(b"q".into()))));
+    desk.until("the end", |d| d.apps.look(&id).unwrap().end.is_some());
+    assert_eq!(desk.apps.look(&id).unwrap().end.as_deref(), Some("Ended with code 0"));
+    desk.to(&id, Do::App(App::Close));
+    desk.until("nothing", |d| d.apps.look(&id).is_none());
+}
+
+fn a_terminal_app_goes_on_without_a_connection(mut desk: Desk) {
+    let id = desk.create("one");
+    desk.mock.say.send("1").unwrap();
+    desk.until("the end of the turn", |d| d.ended(&id) == 1);
+    start_app(&mut desk, &id);
+    desk.cut();
+    std::fs::write(desk.real.join("go"), "").unwrap();
+    // Nobody wants to have this typed much later.
+    desk.to(&id, Do::App(App::Input(Bytes(b"x".into()))));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!desk.screen(&id).contains("gone on"));
+    desk.back();
+    desk.until("what it has drawn", |d| d.screen(&id).contains("gone on"));
+    assert!(!desk.screen(&id).contains("<x>"));
+    // Another window has the same screen.
+    let mut other = from_elsewhere(&desk);
+    let host = other.host.clone().unwrap();
+    other.client.meet(&host);
+    other.until("the screen", |d| d.screen(&id).contains("gone on"));
+    other.to(&id, Do::App(App::Input(Bytes(b"y".into()))));
+    for desk in [&mut desk, &mut other] {
+        desk.until("the key", |d| d.screen(&id).contains("<y>"));
+        assert_eq!(desk.screen(&id), "ready\ngone on<y>");
+    }
+    other.to(&id, Do::App(App::Close));
+    desk.until("nothing", |d| d.apps.look(&id).is_none());
+    start_app(&mut desk, &id);
+    let home = desk.real.parent().unwrap().to_owned();
+    kill(&servers(&home));
+    desk.until("the end", |d| d.apps.look(&id).unwrap().end.is_some());
+    assert!(desk.apps.look(&id).unwrap().end.unwrap().contains("server"));
+    let within = |v: &str| v.strip_prefix("HOME=").is_some_and(|v| Path::new(v) == home);
+    desk.until("the end of the program", |_| processes(|line| line.contains("app.py"), within).is_empty());
 }
 
 fn a_newer_server_takes_over(mut desk: Desk) {

@@ -93,7 +93,9 @@ pub fn daemon() -> Result<()> {
     unsafe { std::env::set_var("SSH_AUTH_SOCK", &keys) };
     crate::config::load_shell_path();
     let store = Arc::new(Store::open(home.clone())?);
-    let runtime = Arc::new(Runtime::new());
+    let mut runtime = Runtime::new();
+    runtime.terminal_app = Some(crate::tui::Hub::new());
+    let runtime = Arc::new(runtime);
     let rules = Arc::new(RuleStore::load(home.join("rules.json")));
     std::thread::spawn(|| forget_pictures(&data_dir().join("pictures")));
     let (heard, hears) = unbounded_channel();

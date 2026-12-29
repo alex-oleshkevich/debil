@@ -18,6 +18,7 @@ ssh came first. Since then the server keeps running, and the sessions live there
 | Server | Linux, x86_64. arm64 is prepared but was never built | macOS |
 | Files, search, editor, git, changes, worktrees, pull requests, terminal | on the server | |
 | Agents: Claude, Codex, ACP, API | run on the server, with the login that is there | |
+| Tests, terminal apps | run on the server, for you and for the agent, and go on while the laptop is away | in containers |
 | Skills, rules, MCP servers, hooks | those of the server | a button to copy yours |
 | List of sessions and transcripts | on the server, the laptop keeps the last known list; those of a container on the laptop | older sessions, which are still on the laptop, move there |
 | Laptop goes offline | the agent keeps working, also through the queue; a question waits for you; the app connects again by itself | |
@@ -55,7 +56,8 @@ debil (GPUI)
   the first time, over the same connection (`docker exec` for a container). The hash is that of the file, so app and server always fit together. It needs
   no port, no root and no internet.
 - **The daemon** is started by the first connection and stays when that ends. There is one for each person. Its data is in `~/.local/share/debil/server`,
-  which only its user can open: sessions, pictures, a log and the socket. It ends after half an hour without a window, work, queued messages and automations.
+  which only its user can open: sessions, pictures, a log and the socket. It ends after half an hour without a window, work, queued messages, automations,
+  tests and terminal apps that run.
 - **Sessions in a container** are not kept by its daemon but by the app, since a container that is built again starts empty.
 - **After an update of the app** an idle daemon is replaced by the new one. One that is at work goes on if both speak the same protocol.
 - **Lines of JSON** go over stdin, stdout and the socket. A call has an id and gets one answer. Requests about sessions have numbers, so that

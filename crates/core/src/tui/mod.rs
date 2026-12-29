@@ -3,6 +3,7 @@
 //! Starting one is running a command, with the same questions, rules and sandbox. What is typed
 //! into it afterwards is a permission of its own, since a program can run what it is told to.
 
+mod copy;
 pub mod keys;
 #[cfg(unix)]
 mod pty;
@@ -14,17 +15,19 @@ use crate::provider::SessionSpec;
 use crate::rules::{Effect, Subject};
 use crate::sandbox::Sandbox;
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Term, TermMode};
 use anyhow::{Context as _, Result, bail, ensure};
+pub use copy::{Known, Piece, Screens};
 use keys::Key;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
@@ -52,7 +55,7 @@ const SHELL: &str = "This is a shell or another prompt that runs what is typed. 
 const ENDED: &str = "The program has ended. Use start.";
 const NOTHING: &str = "No program was started here. Use start.";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Size {
     pub columns: usize,
     pub rows: usize,
@@ -105,7 +108,7 @@ impl EventListener for Proxy {
 pub type Screen = Arc<FairMutex<Term<Proxy>>>;
 
 /// How the program of a session stands.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Look {
     pub number: u64,
     pub command: String,
@@ -139,10 +142,14 @@ struct Run {
     /// It has shown something.
     begun: bool,
     line: Line,
+    follower: copy::Follower,
+    /// How often the agent has typed something.
+    typed: u64,
     /// Keeps the temporary folder of the sandbox.
     _sandbox: Option<Sandbox>,
 }
 
+/// Runs the programs. Windows see them through their own [`Screens`].
 pub struct Hub {
     runs: Mutex<HashMap<String, Run>>,
     counter: Mutex<u64>,
@@ -341,7 +348,12 @@ impl Hub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             runs: Mutex::default(),
-            counter: Mutex::default(),
+            // No other server gives these numbers, also not the next one here.
+            counter: Mutex::new(
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |time| time.as_millis() as u64),
+            ),
             light: AtomicBool::default(),
             changed: watch::channel(0).0,
             drawn: watch::channel(0).0,
@@ -386,7 +398,7 @@ impl Hub {
         ensure!(!start.command.trim().is_empty(), "say what to run");
         ensure!(
             crate::host::of(start.folder).is_none(),
-            "This works only for folders on this computer."
+            "This does not work in containers."
         );
         let before = self.look(session);
         if start.agent {
@@ -402,8 +414,7 @@ impl Hub {
             start.sandbox,
         )?;
         let (proxy, asked) = pty::channel();
-        let config = Config { scrolling_history: 1000, ..Config::default() };
-        let screen = Arc::new(FairMutex::new(Term::new(config, &start.size, proxy)));
+        let screen = Arc::new(FairMutex::new(Term::new(copy::config(), &start.size, proxy)));
         let (orders, received) = unbounded_channel();
         let number = {
             let mut counter = self.counter.lock().unwrap_or_else(|e| e.into_inner());
@@ -432,6 +443,8 @@ impl Hub {
             drawn: Instant::now(),
             begun: false,
             line: Line::default(),
+            follower: copy::Follower::default(),
+            typed: 0,
             _sandbox: start.sandbox.map(|sandbox| sandbox.beside(&[])),
         };
         {
@@ -454,11 +467,50 @@ impl Hub {
     }
 
     #[cfg(unix)]
-    fn drew(&self, session: &str, number: u64) {
-        if let Some(run) = self.runs().get_mut(session).filter(|run| run.look.number == number) {
+    fn wrote(&self, session: &str, number: u64, bytes: &[u8], draw: impl FnOnce(&[u8])) {
+        // The screen and what the windows are told of it change as one.
+        let mut runs = self.runs();
+        let run = runs.get_mut(session).filter(|run| run.look.number == number);
+        let own_screen = |run: &Run| run.screen.lock().mode().contains(TermMode::ALT_SCREEN);
+        let own = run.as_deref().is_some_and(own_screen);
+        draw(bytes);
+        if let Some(run) = run {
             (run.drawn, run.begun) = (Instant::now(), true);
+            run.follower.wrote(bytes);
+            if own && !own_screen(run) {
+                run.follower.left_screen();
+            }
         }
+        drop(runs);
         self.drawn.send_modify(|count| *count += 1);
+    }
+
+    #[cfg(unix)]
+    fn resized(&self, session: &str, number: u64, size: Size, screen: &Screen) {
+        let mut runs = self.runs();
+        screen.lock().resize(size);
+        if let Some(run) = runs.get_mut(session).filter(|run| run.look.number == number) {
+            (run.drawn, run.begun) = (Instant::now(), true);
+            run.follower.resized();
+        }
+        drop(runs);
+        self.drawn.send_modify(|count| *count += 1);
+    }
+
+    pub fn sessions(&self) -> Vec<String> {
+        self.runs().keys().cloned().collect()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.runs().values().any(|run| run.look.end.is_none())
+    }
+
+    /// What windows that have `known` do not have, and what they have then.
+    pub fn piece(&self, session: &str, known: Option<&Known>) -> Option<(Piece, Known)> {
+        let runs = self.runs();
+        let run = runs.get(session)?;
+        let term = run.screen.lock();
+        run.follower.piece(&run.look, run.typed, &term, known)
     }
 
     #[cfg(unix)]
@@ -715,7 +767,7 @@ impl Hub {
             Stroke::Text(text) => text.replace('\n', "\r").into_bytes(),
             Stroke::Key(key) => key.bytes(app).unwrap_or_default(),
         };
-        run.screen.lock().scroll_display(Scroll::Bottom);
+        run.typed += 1;
         #[cfg(unix)]
         let _ = run.orders.send(pty::Order::Input(bytes));
         #[cfg(not(unix))]

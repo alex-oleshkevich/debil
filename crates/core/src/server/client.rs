@@ -546,6 +546,8 @@ impl Client {
                 all.extend([self.all_spaces(), self.all_automations()]);
                 all.push(Told::Anew(host.clone()));
                 all.extend(start.tests.into_iter().map(Told::Tests));
+                let apps = start.apps.into_iter();
+                all.extend(apps.map(|(id, piece)| Told::App(id, Some(Box::new(piece)))));
                 return all;
             }
             Told::Spaces(spaces) => {
