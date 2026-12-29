@@ -1,7 +1,8 @@
 # Third plan: the core is a server
 
 Asked for on 2026-12-27: remote work built into the core, and a local folder is the same thing with the server in the same process.
-**Approved on 2026-12-27. Steps 1 and 2 are done: `crates/core/src/server.rs` with what is below it, and `crates/core/src/calls.rs`. Step 3 is next.**
+**Approved on 2026-12-27. Steps 1, 2, 3 and 5 are done: `crates/core/src/server.rs` with what is below it, `crates/core/src/calls.rs`,
+`crates/core/src/serve/daemon.rs` and `crates/core/src/server/moving.rs`. Step 4 is next.**
 
 ## Today
 
@@ -31,11 +32,11 @@ Each one leaves an app that works, with all tests passing.
    JSON, as it will to another computer.
 2. **One way to files, git, search and pull requests.** The question "is this path on a server?" is asked in one place, by the client. **Done.**
    A table in each module names its functions, and both sides come from it. With `DEBIL_LINES=1` these calls are lines of JSON as well.
-3. **The server on another computer is a daemon** (asked for again on 2026-12-28: whoever disconnects finds the work done, as in T3 Code). It has a socket only its user can open, and `ssh` starts a small program that connects to it.
+3. **The server on another computer is a daemon** (asked for again on 2026-12-28: whoever disconnects finds the work done, as in T3 Code). **Done.** It has a socket only its user can open, and `ssh` starts a small program that connects to it.
    Transcripts live there. The window says which event it saw last and gets the rest. Every request has a number, so nothing is done twice.
 4. **What was missing there:** tests, terminal, terminal app and debugger run on the server. The browser and computer use stay on the computer
    of the person, and the server asks for them over the same connection.
-5. **Old sessions on servers** are copied over on the first connection. The copy here is only removed when the one there was read back.
+5. **Old sessions on servers** are copied over on the first connection. The copy here is only removed when the one there was read back. **Done.**
 
 ## Step 3 in detail
 
