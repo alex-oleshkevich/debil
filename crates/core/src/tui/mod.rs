@@ -687,13 +687,16 @@ impl Hub {
                     } else if index > 0 && stroke.enters() {
                         self.rest(session, Duration::ZERO).await;
                     }
-                    let look = self.still(session, number, true)?;
-                    if index > 0 && look.end.is_some() {
+                    if let Err(error) = self.may_type(session, number).await {
+                        // Its processes are gone a moment before its end is known.
+                        self.settle(session).await;
+                        if index == 0 || self.still(session, number, true)?.end.is_none() {
+                            return Err(error);
+                        }
                         return Ok(format!("The program ended before it got all of this.\n{}", self.told(session)?));
                     }
                     // Right after Escape many programs take a key for one with Alt.
                     escaped = matches!(&stroke, Stroke::Key(key) if key.name == "escape");
-                    self.may_type(session, number).await?;
                     self.strike(session, stroke);
                     tokio::time::sleep(BETWEEN).await;
                 }
