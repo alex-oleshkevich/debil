@@ -1,4 +1,5 @@
-//! Typing on a device. One without a keyboard takes letters only from adb.
+//! Typing on a device. One without a keyboard takes letters and keys only from adb: the emulator
+//! drops them without an error, Back and Home too.
 
 use super::{Input, Live, wire};
 use anyhow::{Context as _, Result};
@@ -26,8 +27,6 @@ const KEYS: [(&str, u16, &str); 20] = [
     ("page_down", 93, "PageDown"),
     ("paste", 279, ""),
 ];
-/// Every device takes the first of them from the emulator.
-const ALWAYS: usize = 6;
 
 pub(super) fn names() -> Vec<&'static str> {
     KEYS.iter().map(|(name, ..)| *name).collect()
@@ -76,12 +75,11 @@ pub(super) async fn enter(live: &Live, client: &wire::Client, inputs: Vec<Input>
                 }
             }
             Input::Key(name) => {
-                let at = KEYS
+                let (_, number, web) = KEYS
                     .iter()
-                    .position(|(known, ..)| *known == name)
+                    .find(|(known, ..)| *known == name)
                     .context("unknown key")?;
-                let (_, number, web) = KEYS[at];
-                if !web.is_empty() && (at < ALWAYS || live.avd.keyboard) {
+                if !web.is_empty() && live.avd.keyboard {
                     run(live, &mut script).await?;
                     client.key(web).await?;
                 } else {
