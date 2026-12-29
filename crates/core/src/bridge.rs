@@ -38,6 +38,13 @@ pub fn own(name: &str) -> Option<&str> {
     name.strip_prefix("mcp__debil__")
 }
 
+/// The same from the names other agents make up, such as `debil_browser` or `debil: browser`.
+pub fn named(text: &str) -> Option<&str> {
+    let text = text.strip_prefix("mcp__").unwrap_or(text).strip_prefix(NAME)?;
+    let tool = text.trim_start_matches(['_', ':', '.', '/', ' ']);
+    Use::of(tool).map(|_| tool)
+}
+
 pub fn card(tool: &str, args: &Value) -> Tool {
     match tool {
         computer::NAME => computer::card(args),

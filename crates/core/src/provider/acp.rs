@@ -898,7 +898,7 @@ impl Acp {
         for (id, tool) in &mut self.tools {
             if tool.status == ToolStatus::Running {
                 tool.status = status;
-                let item = Event::item(id, Body::Tool(tool.clone()));
+                let item = Event::item(id, Body::Tool(shown(tool)));
                 self.io.send(item);
             }
         }
@@ -1090,7 +1090,7 @@ impl Acp {
                 let mut tool = self.tools.remove(id).unwrap_or_default();
                 merge_tool(&mut tool, update, &self.spec.cwd);
                 self.name(id, update);
-                self.io.send(Event::item(id, Body::Tool(tool.clone())));
+                self.io.send(Event::item(id, Body::Tool(shown(&tool))));
                 self.tools.insert(id.into(), tool);
             }
             "plan" => self.plan("", Some(plan_entries(&update["entries"]))),
@@ -1363,9 +1363,10 @@ impl Acp {
         merge_tool(&mut tool, call, &self.spec.cwd);
         if let Some(item) = &item {
             // The request often says more than the call did, such as the command.
-            self.io.send(Event::item(item, Body::Tool(tool.clone())));
+            self.io.send(Event::item(item, Body::Tool(shown(&tool))));
             self.tools.insert(item.clone(), tool.clone());
         }
+        tool = shown(&tool);
         // The request may leave out what the call has already told.
         let key = item.clone().unwrap_or_default();
         self.name(&key, call);
@@ -1706,6 +1707,28 @@ fn command_text(input: &Value) -> Option<String> {
 }
 
 /// `tool_call_update` carries only the fields that changed.
+/// A call of one of our own tools the way the other agents show it. The rest stays as it is.
+fn shown(tool: &Tool) -> Tool {
+    let input = &tool.input;
+    let (name, args) = if input["server"] == crate::bridge::NAME {
+        (input["tool"].as_str(), &input["arguments"])
+    } else if tool.tool == ToolKind::Execute {
+        (None, input)
+    } else {
+        let args = input.get("tool_input").unwrap_or(input);
+        let name = [&tool.name, &tool.title].into_iter().find_map(|n| crate::bridge::named(n));
+        (name, args)
+    };
+    match name {
+        Some(name) => Tool {
+            status: tool.status,
+            output: tool.output.clone(),
+            ..crate::bridge::card(name, args)
+        },
+        None => tool.clone(),
+    }
+}
+
 fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
     if let Some(kind) = update["kind"].as_str() {
         (tool.tool, tool.name) = match kind {
@@ -1718,6 +1741,10 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
         };
     }
     if let Some(name) = update["name"].as_str() {
+        tool.name = name.into();
+    }
+    // Qwen Code says it only here.
+    if let Some(name) = update["_meta"]["toolName"].as_str().filter(|n| crate::bridge::named(n).is_some()) {
         tool.name = name.into();
     }
     if let Some(title) = update["title"].as_str() {
@@ -1792,10 +1819,11 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
             Value::Null => {}
             Value::String(text) => tool.output = crate::process::strip_ansi(text),
             other => {
-                let text = other["output"].as_str().or(other["stdout"].as_str());
-                tool.output = text
-                    .map(crate::process::strip_ansi)
-                    .unwrap_or_else(|| other.to_string());
+                let text = [&other["output"], &other["stdout"], &other["output"]["OkayOutput"]];
+                let blocks = [&other["content"], &other["result"]["content"]];
+                let text = text.into_iter().find_map(Value::as_str).map(crate::process::strip_ansi);
+                let blocks = || blocks.into_iter().find(|b| b.is_array()).map(super::claude::content_text);
+                tool.output = text.or_else(blocks).unwrap_or_else(|| other.to_string());
             }
         }
     }
@@ -1846,5 +1874,37 @@ mod tests {
             title(json!({ "kind": "edit", "title": "Editing a.rs" })),
             "Editing a.rs"
         );
+    }
+
+    #[test]
+    fn our_own_tools_say_what_they_do_whatever_an_agent_calls_them() {
+        let args = json!({ "action": "keys", "keys": ["j"] });
+        let calls = [
+            json!({ "name": "mcp__debil__terminal_app", "title": "debil: terminal_app", "rawInput": args }),
+            json!({ "kind": "other", "title": "debil_terminal_app", "rawInput": args }),
+            json!({ "kind": "other", "title": "terminal_app (debil MCP Server): {}", "rawInput": args,
+                "_meta": { "toolName": "mcp__debil__terminal_app" } }),
+            json!({ "kind": "other", "title": "debil__terminal_app",
+                "rawInput": { "tool_name": "debil__terminal_app", "tool_input": args } }),
+            json!({ "kind": "execute", "title": "debil: terminal_app",
+                "rawInput": { "server": "debil", "tool": "terminal_app", "arguments": args } }),
+        ];
+        for call in calls {
+            let mut tool = Tool::default();
+            merge_tool(&mut tool, &call, Path::new("/w"));
+            let end = json!({ "status": "completed", "rawOutput": { "result": { "content": [{ "type": "text", "text": "Runs" }] } } });
+            merge_tool(&mut tool, &end, Path::new("/w"));
+            let tool = shown(&tool);
+            assert_eq!((tool.title.as_str(), tool.tool), ("Press j", ToolKind::Other), "{call}");
+            assert_eq!((tool.output.as_str(), tool.status), ("Runs", ToolStatus::Done), "{call}");
+        }
+        for call in [
+            json!({ "kind": "execute", "title": "debil_terminal_app", "rawInput": { "command": "debil_terminal_app" } }),
+            json!({ "kind": "other", "title": "git_terminal_app", "rawInput": args }),
+        ] {
+            let mut tool = Tool::default();
+            merge_tool(&mut tool, &call, Path::new("/w"));
+            assert_eq!(shown(&tool).title, call["title"].as_str().unwrap());
+        }
     }
 }
