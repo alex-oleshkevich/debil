@@ -65,7 +65,7 @@ What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [doc
 - Terminal apps (TUI) on a screen that you and the agent share: it reads the text and the colours, presses keys, clicks, waits for a text and
   changes the size. Pick a size such as 80 × 24, switch the background, compare two screens, add the screen or chosen cells to the message, or take over.
 - A terminal that turns a description into a command, files with pictures, Mermaid diagrams, PDF, tables and sound, progress.
-- An IDE view with search, inline edits (Ctrl+I) and Tab completion, also away from the cursor, which is off for files in `.gitignore`
+- An editor with search, inline edits (Ctrl+I) and Tab completion, also away from the cursor, which is off for files in `.gitignore`
   or `.debilignore`. Language servers add errors, completions, go to definition, rename, format and quick fixes; a missing one is
   downloaded after you agree. A debugger for Python, Rust, C, C++, Go and JavaScript, and a tab for tests with a tree, the output and "Fix".
   What an agent changed can be accepted or rejected there.
@@ -74,7 +74,7 @@ What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [doc
   Cursor, OpenCode and Zed and the hooks of Claude Code; `read_config_from` in `~/.config/debil/config.json` or in `.debil/config.json`
   of a project turns that off. Hooks run for API agents only, as Claude Code and Codex have their own.
 
-More pictures: [new session](docs/screenshots/home.png), [IDE view](docs/screenshots/editor.png), [browser](docs/screenshots/browser.png), [dark theme](docs/screenshots/dark.png).
+More pictures: [new session](docs/screenshots/home.png), [a file and the tests](docs/screenshots/editor.png), [browser](docs/screenshots/browser.png), [panels side by side in the dark theme](docs/screenshots/dark.png).
 
 ## Agents
 
