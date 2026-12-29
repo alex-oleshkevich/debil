@@ -36,7 +36,7 @@ fn asked(request: &Request, cwd: &Path) -> (&'static str, Option<String>) {
         RequestKind::Command { command, .. } => ("Run this command?", Some(command.clone())),
         RequestKind::Outside { command, .. } => ("Run outside the sandbox?", Some(command.clone())),
         RequestKind::Read { path } => (
-            "Read this file?",
+            "Read this?",
             Some(debil_core::diff::display_path(path, cwd)),
         ),
         RequestKind::Link { url } => ("Open this page?", Some(url.clone())),

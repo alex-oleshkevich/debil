@@ -1,5 +1,21 @@
 # Live test
 
+## Smart and "Always allow", 29 December 2026
+
+The debug build of GitHub for the common branch, in a container with Ubuntu 24.04 under Xvfb, injected mouse and keyboard, a scripted model that
+also plays the reviewer of Smart, and a small agent over ACP. The folder had a program named `ls` that leaves a file behind when it runs.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Smart | `git status` runs unasked, `./ls` goes to the reviewer and runs only after its "SAFE" | the reviewer cannot be understood or says "ASK": the person is asked |
+| A variable in front | `PATH=bin ls` always asks the person and never the reviewer | rejected: the trap did not run |
+| A page at `[::1]` | "Always allow" is saved, and the next page there is not asked about | the app started again: the rules can be read. Another address still asks |
+| The whole folder | "Always allow" is saved as `Read(**)`, and a file in it is not asked about | `/etc/passwd` still asks |
+
+Found and fixed, but not seen in the window yet: the question about the folder itself was "Read ?", and its menu spoke of "this file".
+
+**Not tried in the window:** Smart with a real model, rules for a folder on a server, macOS.
+
 ## The server on another computer keeps running, 28 December 2026
 
 Steps 3 and 5 of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model, and a container

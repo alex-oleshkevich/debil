@@ -2320,7 +2320,7 @@ pub fn rule_text(request: &event::Request) -> &'static str {
         RequestKind::Command { .. } => "this exact command",
         RequestKind::Outside { .. } => "this exact command outside the sandbox",
         RequestKind::Edit { .. } => "edits to these files",
-        RequestKind::Read { .. } => "reading this file",
+        RequestKind::Read { .. } => "reading this file or folder",
         _ => match Subject::of(request) {
             Some(Subject::Fetch(_)) => "reading pages of this site",
             Some(Subject::Tool(name)) if name.starts_with("BrowserTab ") => {

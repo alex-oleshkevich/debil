@@ -504,15 +504,23 @@ pub fn moved(piece: &Range<usize>, before: &str, after: &str) -> Option<Range<us
 
 /// Path as shown to people: relative to the workspace when it is inside.
 pub fn display_path(path: &str, cwd: &Path) -> String {
-    Path::new(path)
-        .strip_prefix(cwd)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| path.to_owned())
+    let within = Path::new(path).strip_prefix(cwd).ok();
+    // The folder itself would have no name at all.
+    let within = within.filter(|p| !p.as_os_str().is_empty());
+    within.map_or_else(|| path.to_owned(), |p| p.display().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_named_also_in_itself() {
+        let shown = |path| display_path(path, Path::new("/w"));
+        assert_eq!(shown("/w"), "/w");
+        assert_eq!(shown("/w/a.rs"), "a.rs");
+        assert_eq!(shown("/etc/passwd"), "/etc/passwd");
+    }
 
     #[test]
     fn lines_of_a_diff_are_found() {
