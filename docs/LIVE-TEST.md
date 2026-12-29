@@ -1,5 +1,39 @@
 # Live test
 
+## The server on another computer keeps running, 28 December 2026
+
+Steps 3 and 5 of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model, and a container
+with a real `sshd`. The connection was cut by killing `sshd` and refusing new ones.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| A turn | goes on without the window, and the whole answer is there afterwards | cut in the middle, the app started again without a connection |
+| A question | waits, and the command runs once it is allowed | cut right after the message was sent |
+| Messages | | sent without a connection: it is back in the message box |
+| The server | | killed during an answer: the session says so, and the next message works |
+| Versions | an older server without work makes room for a newer one, and its sessions are there | |
+| Two apps | both show the same answer while it is written | |
+| Older sessions | one that was kept on this computer moved, all 30 events of it | no connection at the start |
+| The list | the sessions of a server leave it and stay there | |
+
+Found and fixed: a message about a lost connection stayed after it was back, also on the start page. The branch and the changed files were missing
+in a window that came back. The kept list was not written while an agent was writing. An empty page did not say why it is empty. Tabs of sessions
+that left the list said "Session deleted".
+
+**Not tried in the window:** a server far away, a laptop that sleeps, real models, an older server that is at work.
+
+## One way to files and git, 28 December 2026
+
+The second step of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model, everything as JSON.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Editor | open from the list and by name, save, overwrite, "Save" while closing | someone else changed the file, unsaved text in a file that is closed |
+| Search | text in all files, with the line | |
+| Worktree | a session in a new one, its changes, stage a file, commit | no name for git, which is shown as git says it |
+
+**Not tried in the window:** the same on a server over ssh (`crates/core/tests/host.rs` does that without a window), pull requests.
+
 ## Sessions in a server inside the app, 28 December 2026
 
 The first step of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model. Every request of

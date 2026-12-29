@@ -40,7 +40,7 @@ use debil_core::event::{Level, Prompt};
 use debil_core::host;
 use debil_core::server::Ask;
 use debil_core::session::workspace_name;
-use debil_core::tools;
+use debil_core::search;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::highlighter::Language;
@@ -316,16 +316,10 @@ enum Look {
 /// read, unless it is in a repository of its own.
 fn is_private(path: &Path, folders: &[PathBuf]) -> bool {
     let kept = |path: &Path, folders: &[PathBuf]| {
-        let repository = match host::of(path) {
-            Some(_) => path.parent().and_then(debil_core::git::root),
-            None => path
-                .ancestors()
-                .find(|d| d.join(".git").exists())
-                .map(Path::to_owned),
-        };
+        let repository = path.parent().and_then(debil_core::git::root);
         let around = folders.iter().filter(|f| path.starts_with(f)).cloned();
         let roots: Vec<PathBuf> = around.chain(repository).collect();
-        roots.is_empty() || roots.iter().any(|root| tools::kept_back(root, path))
+        roots.is_empty() || roots.iter().any(|root| search::kept_back(root, path))
     };
     // A link in the project may lead to a file that is kept back, or outside.
     let real = host::canonicalize(path).unwrap_or_else(|_| path.to_owned());
@@ -936,7 +930,7 @@ impl EditorView {
             let query = serde_json::json!({ "pattern": pattern });
             let (mut hits, mut problem, mut more) = (Vec::new(), None, false);
             for (index, folder) in std::iter::once(&root).chain(&extra).enumerate() {
-                let found = match tools::grep(&query, folder) {
+                let found = match search::grep(folder, &query) {
                     Ok(found) => found,
                     Err(error) => {
                         problem = Some(format!("{error:#}"));
@@ -1119,10 +1113,7 @@ impl EditorView {
         let folders = self.extra.clone();
         let work = cx.background_spawn(async move {
             let branch = debil_core::git::branch(&root);
-            let real = |path: &Path| match debil_core::host::split(path) {
-                Some(_) => path.to_owned(),
-                None => path.canonicalize().unwrap_or_else(|_| path.to_owned()),
-            };
+            let real = |path: &Path| host::canonicalize(path).unwrap_or_else(|_| path.to_owned());
             let here = real(&root);
             let checkouts = debil_core::git::checkouts(&root).unwrap_or_default().into_iter();
             let checkouts: Vec<_> = checkouts
@@ -1133,7 +1124,7 @@ impl EditorView {
                 .collect();
             let mut truncated = false;
             let mut list = |dir: PathBuf| {
-                let (files, more) = tools::files(&dir, MAX_FILES);
+                let (files, more) = search::files(&dir, MAX_FILES);
                 truncated |= more;
                 (dir, files)
             };
@@ -1707,17 +1698,8 @@ impl EditorView {
     /// `look` asks first if someone else changed the file.
     fn write(&mut self, path: &Path, look: bool, window: &mut Window, cx: &mut Context<Self>) {
         let mut open = self.open.iter();
-        let Some(file) = open.find(|f| f.path == path && f.other.is_none()) else {
+        if !open.any(|f| f.path == path && f.other.is_none()) {
             return;
-        };
-        if host::of(path).is_none() {
-            let was = (file.saved.clone(), file.crlf);
-            if let Some(question) = look.then(|| changed_on_disk(path, &was)).flatten() {
-                return self.ask_over(path, question, window, cx);
-            }
-            let text = file.editor.read(cx).value().to_string();
-            let result = host::write(path, with_ends(&text, file.crlf));
-            return self.written(path, text, result, cx);
         }
         let path = path.to_owned();
         // One that is still under way ends first: it says what is on disk afterwards.

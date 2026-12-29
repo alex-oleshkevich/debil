@@ -572,6 +572,11 @@ impl Store {
         write_json(&self.root.join("trusted.json"), &list)
     }
 
+    /// Takes over what somebody decided elsewhere.
+    pub fn trust_only(&self, folders: &[PathBuf]) -> Result<()> {
+        write_json(&self.root.join("trusted.json"), &folders)
+    }
+
     pub fn worktrees_dir(&self) -> PathBuf {
         self.root.join("worktrees")
     }
@@ -716,8 +721,12 @@ pub fn delete_session(dir: &Path) -> Result<Vec<String>> {
         let gone = crate::git::Fork { root: copy.clone(), ..Default::default() };
         let _ = crate::git::drop_fork(copy, &gone);
     }
-    if dir.exists() {
-        std::fs::remove_dir_all(dir)?;
+    // Where they are if the session was kept by the app before.
+    let old = std::fs::read_link(dir.join("agents")).ok();
+    for dir in [Some(dir), old.as_deref().and_then(Path::parent)].into_iter().flatten() {
+        if dir.exists() {
+            std::fs::remove_dir_all(dir)?;
+        }
     }
     Ok(saved)
 }

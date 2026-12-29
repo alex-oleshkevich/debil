@@ -3,7 +3,9 @@
 mod gitea;
 mod github;
 mod gitlab;
+mod here;
 
+use crate::calls::{calls, same};
 use crate::git;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -492,167 +494,59 @@ fn fetched(dir: &Path, branch: &str, start: &str) -> Option<u64> {
     git::is_fetched(dir, branch).then_some(number)
 }
 
-/// The pull request of the branch that is checked out, if there is one.
-pub fn find(dir: &Path) -> Result<Option<Pull>> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.find", (dir,));
-    }
-    // Without a name a server may answer with any pull request at all.
-    let Some(branch) = git::branch(dir).filter(|branch| !branch.is_empty()) else {
-        return Ok(None);
-    };
-    let Some(pull) = with(dir, |service| service.find(&branch))? else {
-        return Ok(None);
-    };
-    Ok(Some(Pull {
-        unpushed: git::since(dir, &pull.commit).unwrap_or_default(),
-        ..pull
-    }))
-}
-
-/// The open pull requests of the project.
-pub fn open(dir: &Path) -> Result<Vec<Brief>> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.open", (dir,));
-    }
-    with(dir, |service| service.open())
-}
-
 fn day(time: &serde_json::Value) -> String {
     time.as_str().unwrap_or_default().chars().take(10).collect()
 }
 
-/// The end of what a failed check wrote.
-pub fn log_of(dir: &Path, check: &Check) -> Result<String> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.log_of", (dir, check));
-    }
-    with(dir, |service| service.log_of(check))
-}
+same!(Pull, Brief);
 
-/// The branch a pull request would go into.
-pub fn default_branch(dir: &Path) -> Option<String> {
-    let remote = git::remotes(dir).into_iter().next()?;
-    if let Some(branch) = git::remote_head(dir, &remote) {
-        return Some(branch);
-    }
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.default_branch", (dir,)).unwrap_or_default();
-    }
-    with(dir, |service| Ok(service.default_branch())).ok()?
-}
+calls! { here at elsewhere:
+    /// The pull request of the branch that is checked out, if there is one.
+    fn find(dir: &Path) -> Result<Option<Pull>>;
 
-/// A branch that everybody works from. Nothing is pushed to it without a pull request.
-fn is_main(dir: &Path, branch: &str) -> bool {
-    match default_branch(dir) {
-        Some(main) => main == branch,
-        None => matches!(branch, "main" | "master" | "trunk"),
-    }
-}
+    /// The open pull requests of the project.
+    fn open(dir: &Path) -> Result<Vec<Brief>>;
 
-/// Pushes the branch and opens a pull request for it.
-pub fn create(dir: &Path, new: &New) -> Result<()> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.create", (dir, new));
-    }
-    ensure!(new.branch != new.base, "The branch cannot go into itself.");
-    let now = git::branch(dir);
-    if now != new.from {
-        let now = match &now {
-            Some(now) => format!("on the branch {now}"),
-            None => "on no branch".into(),
-        };
-        bail!("The folder is {now} now. Look at the commits again.");
-    }
-    ensure!(
-        !is_main(dir, &new.branch),
-        "Nothing was pushed: {} is the main branch, and everybody would get the commits at once.",
-        new.branch
-    );
-    if now.as_deref() != Some(new.branch.as_str()) {
-        git::new_branch(dir, &new.branch)?;
-    }
-    let remotes = git::remotes(dir);
-    let remote = remotes.first().context("This folder has no remote.")?;
-    git::push(dir, remote, &new.branch)?;
-    with(dir, |service| service.create(new))
-}
+    /// The end of what a failed check wrote.
+    fn log_of(dir: &Path, check: &Check) -> Result<String>;
 
-/// `how` is squash, merge or rebase. Fails if the server has other commits than `commit`,
-/// the last one that a person looked at.
-pub fn merge(dir: &Path, number: u64, how: &str, commit: &str) -> Result<()> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.merge", (dir, number, how, commit));
-    }
-    with(dir, |service| service.merge(number, how, commit))
-}
+    /// The branch a pull request would go into.
+    fn default_branch(dir: &Path) -> Option<String>;
 
-/// `what` is ready, close, reopen or checkout.
-pub fn change(dir: &Path, number: u64, what: &str) -> Result<()> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.change", (dir, number, what));
-    }
-    with(dir, |service| match what {
-        "checkout" => service.check_out(number),
-        what => service.change(number, what),
-    })
-}
+    /// Pushes the branch and opens a pull request for it.
+    fn create(dir: &Path, new: &New) -> Result<()>;
 
-/// What a pull request changes, as the server has it.
-pub fn diff(dir: &Path, number: u64) -> Result<String> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.diff", (dir, number));
-    }
-    with(dir, |service| service.diff(number))
-}
+    /// `how` is squash, merge or rebase. Fails if the server has other commits than `commit`,
+    /// the last one that a person looked at.
+    fn merge(dir: &Path, number: u64, how: &str, commit: &str) -> Result<()>;
 
-/// Says something about a line, or about everything.
-pub fn comment(dir: &Path, pull: &Pull, at: Option<&Place>, text: &str) -> Result<()> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.comment", (dir, pull, at, text));
-    }
-    with(dir, |service| service.comment(pull.number, &pull.commit, at, text))
-}
+    /// `what` is ready, close, reopen or checkout.
+    fn change(dir: &Path, number: u64, what: &str) -> Result<()>;
 
-/// Answers in a discussion.
-pub fn reply(dir: &Path, pull: &Pull, thread: &Thread, text: &str) -> Result<()> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.reply", (dir, pull, thread, text));
-    }
-    with(dir, |service| service.reply(pull, thread, text))
-}
+    /// What a pull request changes, as the server has it.
+    fn diff(dir: &Path, number: u64) -> Result<String>;
 
-pub fn resolve(dir: &Path, pull: &Pull, thread: &Thread, on: bool) -> Result<()> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.resolve", (dir, pull, thread, on));
-    }
-    with(dir, |service| service.resolve(pull, thread, on))
-}
+    /// Says something about a line, or about everything.
+    fn comment(dir: &Path, pull: &Pull, at: Option<&Place>, text: &str) -> Result<()>;
 
-pub fn rewrite(dir: &Path, pull: &Pull, thread: &Thread, note: &str, text: Option<&str>) -> Result<()> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.rewrite", (dir, pull, thread, note, text));
-    }
-    let mut notes = pull.remarks.iter().flat_map(|remark| &remark.notes);
-    let hidden = notes.find(|other| other.id == note).map_or("", |other| &other.hidden);
-    let text = text.map(|text| text.to_owned() + hidden);
-    with(dir, |service| service.rewrite(pull, thread, note, text.as_deref()))
-}
+    /// Answers in a discussion.
+    fn reply(dir: &Path, pull: &Pull, thread: &Thread, text: &str) -> Result<()>;
 
-/// Sends a whole review.
-pub fn submit(dir: &Path, pull: &Pull, review: &Review) -> Result<()> {
-    if let Some(host) = elsewhere(dir) {
-        return host.call("pull.submit", (dir, pull, review));
-    }
-    with(dir, |service| service.submit(pull, review))
-}
+    fn resolve(dir: &Path, pull: &Pull, thread: &Thread, on: bool) -> Result<()>;
 
-/// Sends new commits to the pull request of the branch.
-pub fn push(dir: &Path) -> Result<()> {
-    if let Some(host) = crate::host::of(dir) {
-        return host.call("pull.push", (dir,));
-    }
-    git::push_on(dir)
+    fn rewrite(
+        dir: &Path,
+        pull: &Pull,
+        thread: &Thread,
+        note: &str,
+        text: Option<&str>,
+    ) -> Result<()>;
+
+    /// Sends a whole review.
+    fn submit(dir: &Path, pull: &Pull, review: &Review) -> Result<()>;
+
+    /// Sends new commits to the pull request of the branch.
+    fn push(dir: &Path) -> Result<()>;
 }
 
 /// Gets the commits of a pull request and switches to them.

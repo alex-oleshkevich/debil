@@ -1961,7 +1961,7 @@ impl Loop {
                 let work = tokio::task::spawn_blocking(move || {
                     let rules = spec.rules.for_project(&spec.project);
                     // What has to be asked about is not handed out on the side either.
-                    tools::grep_but(&args, &cwd, |file| {
+                    crate::search::grep_but(&cwd, &args, |file| {
                         let subject = Subject::Read(file.to_owned());
                         let secret = || {
                             spec.mode == Mode::Smart

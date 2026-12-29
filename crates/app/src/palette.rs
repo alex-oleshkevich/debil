@@ -1,6 +1,6 @@
 //! Ctrl/Cmd+K: commands, sessions and messages. Ctrl/Cmd+P: files by name.
 
-use crate::model::{Hit, Model};
+use crate::model::{Hit, Link, Model};
 use crate::pane::Kind;
 use crate::settings_view::Section;
 use crate::shell::{Page, Shell};
@@ -9,7 +9,7 @@ use crate::ui::{agent_icon, visible};
 use crate::*;
 use debil_core::container::Build;
 use debil_core::session::first_line;
-use debil_core::tools;
+use debil_core::search;
 use gpui_kit::assets::IconName;
 
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
@@ -261,7 +261,7 @@ pub fn open(
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
-    let commands = vec![
+    let mut commands = vec![
         action("New session", IconName::SquarePen, NewSessionAction),
         action("Open folder…", IconName::FolderOpen, OpenFolder),
         action("Folder on a server…", IconName::Server, OpenOnServer),
@@ -401,6 +401,20 @@ pub fn open(
         ),
     ];
     let list = model.read(cx);
+    for host in list.servers() {
+        let (icon, name) = (crate::remote::host_icon(&host), visible(host.name()));
+        if matches!(list.link(&host), Some(Link::Away(_))) {
+            let host = host.clone();
+            let label = format!("Connect to {name}");
+            commands.push(entry(label, icon, move |shell, _, cx| {
+                shell.model.read(cx).connect(&host)
+            }));
+        }
+        let label = format!("Take the sessions on {name} out of the list, they stay there");
+        commands.push(entry(label, icon, move |shell, window, cx| {
+            shell.forget_server(&host, window, cx)
+        }));
+    }
     let mut sessions: Vec<_> = list.sessions.iter().filter(|s| !s.meta.archived).collect();
     sessions.sort_by_key(|s| std::cmp::Reverse(s.meta.updated));
     let sessions: Vec<Entry> = sessions
@@ -436,7 +450,7 @@ pub fn open_files(
 ) {
     let palette = cx.new(|cx| {
         let dir = folders.first().cloned().unwrap_or_default();
-        let work = cx.background_spawn(async move { tools::files_in(&folders, 50_000) });
+        let work = cx.background_spawn(async move { search::files_in(&folders, 50_000) });
         Palette {
             shell,
             model,

@@ -1,6 +1,6 @@
 //! The places of the app, and the edges of the window that lead to them and tell how it is.
 
-use crate::model::Model;
+use crate::model::{Link, Model};
 use crate::needs;
 use crate::editor::Side;
 use crate::pane::Kind;
@@ -299,7 +299,10 @@ impl Shell {
         let server = dir
             .as_deref()
             .and_then(host::of)
-            .map(|host| (crate::remote::host_icon(&host), host.name().to_owned()));
+            .map(|host| {
+                let away = matches!(model.link(&host), Some(Link::Away(_)));
+                (crate::remote::host_icon(&host), host, away)
+            });
         let agents = session.filter(|_| !self.ide);
         let tally = session.and_then(|s| model.tallies.get(&s.meta.id)).copied();
         let usage = agents.map(|s| s.meta.usage).filter(|u| u.context > 0);
@@ -355,12 +358,23 @@ impl Shell {
                         .test_support(),
                 )
             })
-            .children(server.map(|(icon, name)| {
-                h_flex()
-                    .px(px(7.))
-                    .gap(px(5.))
+            .children(server.map(|(icon, host, away)| {
+                let name = visible(host.name());
+                if !away {
+                    return h_flex()
+                        .px(px(7.))
+                        .gap(px(5.))
+                        .child(Icon::new(icon).xsmall())
+                        .child(name)
+                        .into_any_element();
+                }
+                cell("status-server", "Connect again", cx)
+                    .text_color(p.orange)
                     .child(Icon::new(icon).xsmall())
-                    .child(visible(&name))
+                    .child(format!("{name}, no connection"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.model.read(cx).connect(&host)))
+                    .test_support()
+                    .into_any_element()
             }))
             .children(left)
             .children(tally.filter(|t| t.files > 0).map(|tally| {

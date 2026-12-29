@@ -253,8 +253,7 @@ impl DebugPanel {
             // The cursor may go on.
             cx.background_executor().timer(LINGER).await;
             let work = cx.background_spawn(async move {
-                let near = near.as_ref().map(|(path, line)| (path.as_path(), *line));
-                targets(&folder, near)
+                targets(&folder, near.as_ref())
             });
             let found = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -476,8 +475,7 @@ impl DebugPanel {
         let found = cx.background_spawn({
             let folder = folder.clone();
             async move {
-                let near = near.as_ref().map(|(path, line)| (path.as_path(), *line));
-                targets(&folder, near)
+                targets(&folder, near.as_ref())
             }
         });
         self.looking = true;

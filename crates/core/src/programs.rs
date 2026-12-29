@@ -2,6 +2,7 @@
 //! downloaded before a person agreed to exactly this file.
 
 use crate::config::{data_dir, find_program};
+use crate::calls::{calls, same};
 use crate::host;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
@@ -173,31 +174,44 @@ pub fn installed(id: &str) -> Option<PathBuf> {
     installed_in(&folder(), id)
 }
 
-/// The words that start what was fetched, where a folder is.
-pub fn start(dir: &Path, id: &str) -> Option<Vec<String>> {
-    if let Some(host) = host::of(dir) {
-        return host.call("programs.start", (dir, id)).ok()?;
-    }
-    let file = installed(id)?.to_string_lossy().into_owned();
-    Some(match program(id).ok()?.needs {
-        Some(needs) => vec![needs.to_owned(), file],
-        None => vec![file],
-    })
+calls! { here:
+    /// The words that start what was fetched, where a folder is.
+    fn start(dir: &Path, id: &str) -> Option<Vec<String>>;
+
+    /// The same as [`offer`], for the computer a folder is on.
+    fn offer_for(dir: &Path, id: &str) -> Result<Offer>;
+
+    fn fetch_quietly(dir: &Path, offer: &Offer) -> Result<()>;
 }
 
-/// The same as [`offer`], for the computer a folder is on.
-pub fn offer_for(dir: &Path, id: &str) -> Result<Offer> {
-    match host::of(dir) {
-        Some(host) => host.call("programs.offer", (id,)),
-        None => offer(id),
-    }
-}
+same!(Offer);
 
 /// Fetches it there. Only on this computer it tells how far it is, and can be stopped.
 pub fn fetch_for(dir: &Path, offer: &Offer, tell: impl FnMut(u64) -> bool) -> Result<()> {
     match host::of(dir) {
-        Some(host) => host.call::<PathBuf>("programs.fetch", (offer,)).map(drop),
+        Some(_) => fetch_quietly(dir, offer),
         None => fetch(offer, tell).map(drop),
+    }
+}
+
+/// The folder only says which computer it is.
+mod here {
+    use super::*;
+
+    pub fn start(_: &Path, id: &str) -> Option<Vec<String>> {
+        let file = installed(id)?.to_string_lossy().into_owned();
+        Some(match program(id).ok()?.needs {
+            Some(needs) => vec![needs.to_owned(), file],
+            None => vec![file],
+        })
+    }
+
+    pub fn offer_for(_: &Path, id: &str) -> Result<Offer> {
+        offer(id)
+    }
+
+    pub fn fetch_quietly(_: &Path, offer: &Offer) -> Result<()> {
+        fetch(offer, |_| true).map(drop)
     }
 }
 
