@@ -1,5 +1,32 @@
 # Live test
 
+## Terminal apps with agents over ACP, 29 December 2026
+
+The debug build of GitHub for the common branch, in a container with Ubuntu 24.04 under Xvfb, injected mouse and keyboard. Seven agents as they are
+published, each with a scripted model of 16 steps: start a program in the tab, press keys, type, click, wait, read the screen, change its size until
+the program crashes, start it again, stop it, quit it, and ask for an action that does not exist.
+
+| Agent | The 16 steps | Also tried |
+|---|---|---|
+| Claude, Codex | all | the person takes over: keys, text and clicks are refused, reading and waiting are not; handed back, the agent goes on |
+| Grok, Muse | all | the same, a key of the person in between, Stop while a question is open, the next message |
+| Qwen Code | all | an answer with a long text in a narrow chat |
+| OMP | all; it calls our tools as commands, and they are shown as such | |
+| Muse in a folder it does not trust | it has none of our tools, and the person is told so once, after 20 seconds | a first turn that is shorter: told after the second |
+
+The app was closed while Grok waited for an answer and started again: the question was still there, and after "Allow" the agent went on.
+
+An older release build was tried with real models of Claude and Codex over ACP: both found two bugs in a terminal program, repaired them and showed
+the result in the same tab. There "Reject" was tried with Grok too, for our question and for its own.
+
+Found and fixed: calls of our tools had the names and the JSON of each agent instead of words. Muse was silent about the tools it did not take. An
+answer that an agent offers was cut in a narrow chat, and characters that hide were not shown in it.
+
+Grok, Qwen Code, Muse, Codex and Claude ask by themselves before debil asks, so many steps have two questions.
+
+**Not tried:** the new build with real models; OpenCode, which hangs by itself; Antigravity beyond its sign-in; a finished sign-in of an agent; an
+agent over ACP on a server; the window on macOS, where only the tests ran.
+
 ## The server on another computer keeps running, 28 December 2026
 
 Steps 3 and 5 of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model, and a container
