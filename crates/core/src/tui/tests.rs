@@ -110,6 +110,12 @@ async fn an_answer_shows_what_the_last_key_did() {
     assert!(begun.elapsed() > Duration::from_millis(900), "b came right after Escape");
     let seen = press(&["q", "Escape", "c"]).await.unwrap();
     assert!(seen.starts_with("The program ended before") && seen.contains("<b>"), "{seen}");
+
+    let number = begin(&hub, dir.path(), "bash slow.sh", true).await.unwrap();
+    hub.act("s", number, &json!({ "action": "wait", "text": "ready" })).await.unwrap();
+    let keys = [&["q"][..], &["x"; 30]].concat();
+    let seen = hub.act("s", number, &json!({ "action": "keys", "keys": keys })).await.unwrap();
+    assert!(seen.starts_with("The program ended before") && seen.contains("Ended with code 0"), "{seen}");
 }
 
 #[tokio::test]
