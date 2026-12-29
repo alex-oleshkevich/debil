@@ -323,7 +323,7 @@ impl Shell {
                 confirm(
                     format!("Send the key of {name} to {place}?"),
                     format!(
-                        "You have not used {name} there from this computer. Whoever controls {place} can use the key. Afterwards do again what you wanted."
+                        "You have not used {name} there from this computer. Whoever controls {place} can use the key. Nothing was sent yet, so do it again afterwards."
                     ),
                     "Send the key",
                     window,
