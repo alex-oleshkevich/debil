@@ -2614,7 +2614,7 @@ globs: ["src/**/*.{ts,tsx}"]"#;
     fn skills_say_what_is_allowed() {
         use crate::rules::Subject;
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        let root = &dir.path().canonicalize().unwrap();
         put(
             root,
             ".claude/skills/team/deploy/SKILL.md",

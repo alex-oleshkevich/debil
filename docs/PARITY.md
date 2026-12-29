@@ -9,7 +9,7 @@ so many are counted twice). Most of both were built since. This page says what i
 
 | Page | State | Still different or missing |
 |---|---|---|
-| introducing, getting-started, install | built | No packages: it is built from source. macOS and Windows were never tried. Imports font, theme and simple shortcuts of VS Code, Cursor and Windsurf, not extensions |
+| introducing, getting-started, install | built | Archives for Linux and macOS come from GitHub, without an installer. On macOS only the tests ran, Windows was never tried. Imports font, theme and simple shortcuts of VS Code, Cursor and Windsurf, not extensions |
 | agent-command-center | built | Cloud: agents of others, handing over. Sessions are not locked while an agent works; a message steers it or waits. One setting for sorting and grouping, a filter for each workspace |
 | controls | mostly cloud | Rules, skills and hooks for the whole computer are read from `/etc/debil`. Policies of an organization are cloud |
 | local agent/overview | built | No list of domains for the network of the sandbox. Agents work in a folder that is not trusted, without its hooks and servers |

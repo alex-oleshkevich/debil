@@ -101,7 +101,7 @@ impl Desk<'_> {
     }
 
     fn keys(&mut self, keys: &str) {
-        self.cx.simulate_keystrokes(keys);
+        self.cx.simulate_keystrokes(&crate::keys::pressed(keys));
         self.cx.run_until_parked();
     }
 
