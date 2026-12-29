@@ -1,6 +1,6 @@
 ---
 name: builds
-description: How to build debil on this shared computer - one build at a time through the queue, with shared dependencies, errors collected in one turn. Use before any cargo build, check, clippy, test or run, and when a build waits, fails or slows the computer down.
+description: How to build debil on this shared computer - one build at a time through the queue, with shared dependencies, all errors collected in one turn. Use before any cargo build, check, clippy, test or run, and when a build waits, fails or slows the computer down.
 ---
 
 # Builds
@@ -17,9 +17,12 @@ From your worktree:
 ```
 
 `turn.sh` waits for the place and for other builds of debil, sets the libraries this computer lacks, and shares
-`~/.t3/projects/debil/target`. Everything your script does is one turn. Run it in the background with the longest timeout there is.
+`~/.t3/projects/debil/target`. Everything your script does is one turn. Run it in the background with a `timeout` of 21600000 (six hours):
+whoever is stopped while waiting starts again at the end of the queue.
 
-- One waiting turn per session. More of them take the places of other projects.
+- **The queue is fair, and stays so.** One waiting turn per session, none in reserve. A turn ends when its build ends: no waiting for corrections,
+  no next build in the same place.
+- If another build of debil runs when your turn comes, `turn.sh` gives the place away and queues again.
 - The queue is the only way to a compiler: no `rustc` beside it and no second target folder.
 - A turn builds the files as they are when it starts, so go on editing while you wait. Leave the tree whole: merge in another worktree and
   fast-forward.
@@ -34,6 +37,7 @@ One turn does all of this, so nobody waits twice:
 2. Copy what was built (`debil`, `debil-server`, the test programs named in `--message-format=json`) to a folder of your own. The next build of
    somebody else replaces them.
 3. `cargo clippy --workspace --all-targets --features debil/driver -- -D warnings`.
-4. After a failure wait up to four minutes for a correction, then build again in the same turn. 40 minutes at most, then let go.
+
+A failure costs a whole wait. Read your changes once more before you queue, above all after a merge.
 
 Tests run from the copies, outside of the queue. See `testing`.
