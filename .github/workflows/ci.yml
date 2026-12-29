@@ -4,6 +4,7 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,6 +19,9 @@ env:
   GGML_NATIVE: "OFF"
 
 jobs:
+  server:
+    uses: ./.github/workflows/server.yml
+
   test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -44,3 +48,19 @@ jobs:
         run: cargo test --locked --workspace --features debil/driver --test server
         env:
           DEBIL_LINES: "1"
+      # For a look at the window without a build of one's own.
+      - name: Pack the programs
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          mkdir programs
+          cargo test --locked --workspace --features debil/driver --no-run --message-format=json |
+            jq -r 'select(.executable) | .executable' | xargs -I{} cp {} programs/
+          cp target/debug/debil target/debug/debil-server programs/
+          tar -c --zstd -f programs.tar.zst programs
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        with:
+          name: programs
+          path: programs.tar.zst
+          if-no-files-found: error
+          retention-days: 3

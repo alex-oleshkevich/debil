@@ -78,7 +78,7 @@ The app looks for `debil-server-x86_64` and `debil-server-aarch64` next to itsel
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
-CC_x86_64_unknown_linux_musl=gcc cargo build --release --target x86_64-unknown-linux-musl -p debil-core --bin debil-server
+CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unknown-linux-musl -p debil-core --bin debil-server
 ```
 
 ## Limits
