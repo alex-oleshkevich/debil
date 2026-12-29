@@ -98,6 +98,7 @@ CC_x86_64_unknown_linux_musl=gcc cargo build --release --target x86_64-unknown-l
 
 With a container that runs `sshd`: first copy, session, approval, sandbox, editing a file, changes, terminal, killed server during a turn, next message after that.
 With a stand-in for `ssh` that runs the server on this machine: Claude with a real model in a new worktree.
+With `sshd` in a container again, for the server that keeps running: see [LIVE-TEST.md](LIVE-TEST.md).
 With Docker: a running container, and a dev container that was built from its `devcontainer.json`, with a session, editing, changes and the terminal in it.
 A stopped one starts again, and a failed build says why.
 `crates/core/tests/host.rs` covers calls, a session, passwords and a repaired copy without a window, with a stand-in for `ssh`. Not tried: a server far away, a laptop that sleeps, arm64.
