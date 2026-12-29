@@ -128,6 +128,19 @@ cargo test                                  # unit tests and all four protocols 
 cargo clippy --all-targets -- -D warnings
 ```
 
+GitHub does both for every change, on Linux (x86_64) and macOS (Apple silicon).
+
+## Releases
+
+A tag such as `v0.1.0`, the same as the version in `Cargo.toml`, builds [a release](https://github.com/alex-oleshkevich/debil/releases) for both
+systems, with `debil-server-x86_64` for remote servers. GitHub signs where the files came from:
+
+```sh
+gh attestation verify debil-*.tar.gz --repo alex-oleshkevich/debil
+```
+
+The macOS program is not signed by Apple. After a download with a browser, `xattr -d com.apple.quarantine debil` lets it start.
+
 ## Keys
 
 They follow Zed. All of them can be changed under Settings, Keyboard shortcuts. Use Cmd instead of Ctrl on macOS.
