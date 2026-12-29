@@ -1221,20 +1221,16 @@ impl EditorView {
         if let Some(terminal) = self.terminals.get(&root).filter(|t| !t.read(cx).exited) {
             return Some(terminal.clone());
         }
-        let shell = self.model.read(cx).settings.shell.clone();
-        match terminal::Shell::start(&root, &shell) {
-            Ok(shell) => {
-                let view = cx.weak_entity();
-                let to_chat: terminal::ToChat = Rc::new(move |text, window, cx| {
-                    let _ = view.update(cx, |this, cx| this.send_to_chat(text, window, cx));
-                });
-                let (model, agent) = (self.model.clone(), self.agent(cx));
-                let terminal =
-                    cx.new(|cx| Terminal::new(shell, root.clone(), agent, model, to_chat, cx));
-                self.model.update(cx, |model, _| {
-                    let key = root.to_string_lossy().into_owned();
-                    model.terminals.insert(key, terminal.downgrade())
-                });
+        let view = cx.weak_entity();
+        let to_chat: terminal::ToChat = Rc::new(move |text, window, cx| {
+            let _ = view.update(cx, |this, cx| this.send_to_chat(text, window, cx));
+        });
+        let (model, agent) = (self.model.clone(), self.agent(cx));
+        let key = root.to_string_lossy().into_owned();
+        match Terminal::open(key.clone(), root.clone(), agent, model, to_chat, cx) {
+            Ok(terminal) => {
+                self.model
+                    .update(cx, |model, _| model.terminals.insert(key, terminal.downgrade()));
                 self.terminals.insert(root, terminal.clone());
                 Some(terminal)
             }

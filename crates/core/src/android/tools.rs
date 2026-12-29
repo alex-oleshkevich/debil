@@ -595,16 +595,44 @@ fn logs(live: &Live, args: &Value) -> Result<String> {
     })
 }
 
+/// A file on this computer, which is a copy of one on another computer if the second is true.
+struct Near(PathBuf, bool);
+
+impl Near {
+    async fn of(file: &Path) -> Result<Self> {
+        if crate::host::of(file).is_none() {
+            ensure!(file.is_file(), "there is no file {}", file.display());
+            return Ok(Self(file.into(), false));
+        }
+        // ponytail: it is in memory once as a whole; copy in parts if apps get much larger.
+        let far = file.to_owned();
+        let bytes = tokio::task::spawn_blocking(move || crate::host::read(&far)).await?;
+        let name = format!("debil-{}.apk", uuid::Uuid::new_v4());
+        let near = Self(std::env::temp_dir().join(name), true);
+        tokio::fs::write(&near.0, bytes?).await?;
+        Ok(near)
+    }
+}
+
+impl Drop for Near {
+    fn drop(&mut self) {
+        if self.1 {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 async fn install(live: &Live, path: &str) -> Result<String> {
     let file = Path::new(path);
     ensure!(
         file.extension().is_some_and(|e| e == "apk"),
         "{path} is not an APK file"
     );
-    ensure!(file.is_file(), "there is no file {}", file.display());
     let adb = live.adb()?;
-    let file = file.to_string_lossy();
+    let near = Near::of(file).await?;
+    let file = near.0.to_string_lossy();
     adb.ask(&["install", "-r", "-t", &file], 300).await?;
+    drop(near);
     let apps = log::apps(&adb).await?;
     let names: Vec<String> = apps
         .iter()

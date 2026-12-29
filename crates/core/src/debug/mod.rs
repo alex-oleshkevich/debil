@@ -8,7 +8,7 @@ mod hub;
 pub mod plan;
 
 pub use engine::{run, serve};
-pub use hub::{Hub, NAME, QUESTION, Variable, card, definition, is_block, only_looks, subject, told};
+pub use hub::{Errand, Hub, Kept, Known, NAME, Piece, QUESTION, Variable, Wish, card, definition, is_block, only_looks, subject, told};
 
 use crate::calls::{calls, same};
 use anyhow::Result;

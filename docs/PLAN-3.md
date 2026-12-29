@@ -1,8 +1,8 @@
 # Third plan: the core is a server
 
 Asked for on 2026-12-27: remote work built into the core, and a local folder is the same thing with the server in the same process.
-**Approved on 2026-12-27. Steps 1, 2, 3 and 5 are done: `crates/core/src/server.rs` with what is below it, `crates/core/src/calls.rs`,
-`crates/core/src/serve/daemon.rs` and `crates/core/src/server/moving.rs`. Step 4 is next.**
+**Approved on 2026-12-27. All five steps are done: `crates/core/src/server.rs` with what is below it, `crates/core/src/calls.rs`,
+`crates/core/src/serve/daemon.rs`, `crates/core/src/server/moving.rs` and `crates/core/src/lend.rs`.**
 
 ## Today
 
@@ -35,7 +35,7 @@ Each one leaves an app that works, with all tests passing.
 3. **The server on another computer is a daemon** (asked for again on 2026-12-28: whoever disconnects finds the work done, as in T3 Code). **Done.** It has a socket only its user can open, and `ssh` starts a small program that connects to it.
    Transcripts live there. The window says which event it saw last and gets the rest. Every request has a number, so nothing is done twice.
 4. **What was missing there:** tests, terminal, terminal app and debugger run on the server. The browser and computer use stay on the computer
-   of the person, and the server asks for them over the same connection.
+   of the person, and the server asks for them over the same connection. **Done.**
 5. **Old sessions on servers** are copied over on the first connection. The copy here is only removed when the one there was read back. **Done.**
 
 ## Step 3 in detail
@@ -71,7 +71,7 @@ Short questions, such as a commit message, stay bound to the connection.
 
 ## Step 4 in detail
 
-How it is before this step, for a folder on a server:
+How it was before this step, for a folder on a server:
 
 | Part | The person | The agent |
 |---|---|---|
@@ -92,6 +92,8 @@ Each part has a `Hub` already, which the window and the agent share. It moves in
 5. **Browser, emulator and computer use.** The agent there gets the tools, and the server asks the window to carry them out on the computer of the
    person, with the same questions and rules as for a local session. With no window the agent is told so and goes on without them. Of several
    windows the one that sent the last message is asked. The browser sees `localhost` of the server through the ports that are passed on already.
+
+Whether an agent there may do that is decided and asked on the computer of the person. A server that somebody has taken over could claim any answer.
 
 The server counts as needed while tests, a debugger or a terminal app run. An open terminal alone keeps it for a day.
 

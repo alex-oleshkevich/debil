@@ -16,12 +16,15 @@ ssh came first. Since then the server keeps running, and the sessions live there
 |---|---|---|
 | Connection | the system `ssh`; the app asks for passwords, passphrases and unknown host keys | |
 | Server | Linux, x86_64. arm64 is prepared but was never built | macOS |
-| Files, search, editor, git, changes, worktrees, pull requests, terminal | on the server | |
+| Files, search, editor, git, changes, worktrees, pull requests | on the server | |
 | Agents: Claude, Codex, ACP, API | run on the server, with the login that is there | |
+| Tests, terminal apps, debugger with its breakpoints | run on the server, for you and for the agent, and go on while the laptop is away | in containers |
+| Terminal | belongs to the server: it comes back with the connection, also after the app was closed, and ends with its tab | in containers |
 | Skills, rules, MCP servers, hooks | those of the server | a button to copy yours |
 | List of sessions and transcripts | on the server, the laptop keeps the last known list; those of a container on the laptop | older sessions, which are still on the laptop, move there |
 | Laptop goes offline | the agent keeps working, also through the queue; a question waits for you; the app connects again by itself | |
-| Browser, notifications | on the laptop, for people | agents on the server use it too |
+| Browser, Android emulator, computer use | on the laptop, for you and for agents on the server; the laptop asks you before it does what they want | in containers |
+| Notifications | on the laptop | |
 | Ports of the server | `LocalForward` in the ssh settings | opened when needed |
 
 ## What others do
@@ -46,7 +49,7 @@ debil (GPUI)
      calls: files, git, search, pull        only carries lines        core::serve runs the same functions of debil-core
      sessions: requests ->                                            core::server, the same one that is inside the app
                <- what has changed
-  terminal ──── ssh -tt, same connection ─ login shell in the folder
+               <- what terminals write                                 login shells, terminal apps, tests, debugger
 ```
 
 - **A path tells its computer.** `/ssh:me@server/home/me/app` is an ordinary path to everything that only keeps it: sessions,
@@ -55,15 +58,20 @@ debil (GPUI)
   the first time, over the same connection (`docker exec` for a container). The hash is that of the file, so app and server always fit together. It needs
   no port, no root and no internet.
 - **The daemon** is started by the first connection and stays when that ends. There is one for each person. Its data is in `~/.local/share/debil/server`,
-  which only its user can open: sessions, pictures, a log and the socket. It ends after half an hour without a window, work, queued messages and automations.
+  which only its user can open: sessions, pictures, a log and the socket. It ends after half an hour without a window, work, queued messages, automations,
+  tests, terminal apps and programs in the debugger. An open terminal alone keeps it for a day.
 - **Sessions in a container** are not kept by its daemon but by the app, since a container that is built again starts empty.
 - **After an update of the app** an idle daemon is replaced by the new one. One that is at work goes on if both speak the same protocol.
 - **Lines of JSON** go over stdin, stdout and the socket. A call has an id and gets one answer. Requests about sessions have numbers, so that
   nothing is done twice after a lost connection.
 - **Permission rules stay on the laptop** and are sent with each connection and when they change. The server decides with them, since it knows
   where links lead. While nobody is connected, it uses the last ones.
-- **An API key** is sent when a session of that agent is told to work, and only held in memory. After a restart of the server such a session waits
+- **An API key** is sent when you tell a session of that agent to work there, and only held in memory. The app remembers which agents you used on which
+  server. If a session there names another one, as one made from elsewhere does, it asks before it sends that key. After a restart of the server such a session waits
   for the app. Agents such as Claude and Codex use the login they have on the server.
+- **What agents do on the laptop** (browser, emulator, computer use) is asked for by the server and decided by the app, with its own rules and questions. Nothing that the
+  server says makes it less strict: "Bypass" counts only for sessions where you chose it in this app. Of several windows the one you wrote from last is
+  asked. With none the agent is told so and goes on. `localhost` in such a page is the server.
 - **The window never waits long.** Its own thread gives up after 0.4 seconds and never connects. Everything else runs in the background.
 - **ssh asks through the app.** The app starts itself as `SSH_ASKPASS`, and what is typed goes over a local socket to ssh. It is not kept.
 - **A dev container gets what its settings say:** the user, `remoteEnv`, and the start commands again after it was stopped. Only
@@ -87,12 +95,14 @@ CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unkn
 - Programs on a server cannot use the ssh keys of the laptop unless you allow it in the settings, since whoever controls the server could use them too.
 - A model at `localhost` means the server's own. `RemoteForward 11434 127.0.0.1:11434` in the ssh settings brings the one of the laptop there.
 - All folders of a session are on one computer.
-- Agents on a server have no browser tool. Pictures in their answers are not shown.
+- Pictures in the answers of agents on a server are not shown.
+- In "Smart" mode the app asks you about each new page and program, since it does not leave that to the model on the server.
 - Plugins are installed on the laptop only.
 - A computer without certificates of its own gets Mozilla's list beside the server, in `certificates.pem`. It is as old as the app.
 - systemd may end the daemon when you log out. `loginctl enable-linger` on the server prevents that. Otherwise the next connection starts it
   again, and an interrupted turn says so.
-- A server that is taken over can use the agent logins and keys that are there. It can also answer calls with anything, but it cannot ask the laptop to do something.
+- A server that is taken over can use the agent logins and keys that are there. It can also answer calls with anything, and ask for your browser, an emulator or, if you
+  switched that on, your screen. The app asks you first, as it does for any agent. Pages at `localhost`, which come from that server, need no question.
 
 ## Tested
 

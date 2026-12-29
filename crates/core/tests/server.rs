@@ -2,21 +2,28 @@
 //! Everything runs three times: inside the process, over lines of JSON, and with the server on
 //! another computer, where a stand-in for `ssh` runs it in another home folder right here.
 
+use alacritty_terminal::grid::Dimensions as _;
+use debil_core::calls::Bytes;
+use debil_core::computer::{self, Computer};
 use debil_core::config::{Agent, Backend};
+use debil_core::debug;
 use debil_core::event::{Answer, Body, Event, Item, Level, Mode, Prompt, TurnEnd};
 use debil_core::host::{self, Host};
 use debil_core::rules::RuleStore;
 use debil_core::runtime::Runtime;
 use debil_core::server::{
-    Ask, Back, Client, Do, Link, NewSession, News, Parts, Place, Queued, Sessions, Setup, Tally, Told,
+    App, Ask, Back, Client, Do, Link, NewSession, News, Parts, Place, Queued, Sessions, Setup, Tally, Told,
 };
 use debil_core::session::{Found, Remember, Session, When};
 use debil_core::store::{SessionMeta, Space, Store, write_json};
+use debil_core::testing::{self, Outcome};
+use debil_core::tui::{self, Screens, Size};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -82,12 +89,22 @@ fn main() {
         ("copies_side_chats_and_the_end_of_them", copies_side_chats_and_the_end_of_them),
         ("a_worktree_comes_and_goes", a_worktree_comes_and_goes),
         ("what_cannot_be_sent_comes_back", what_cannot_be_sent_comes_back),
+        ("tests_run_where_the_folder_is", tests_run_where_the_folder_is),
+        ("a_terminal_app_runs_where_the_session_is", a_terminal_app_runs_where_the_session_is),
+        ("breakpoints_are_kept_where_the_file_is", breakpoints_are_kept_where_the_file_is),
+        ("an_agent_uses_the_computer_of_the_person", an_agent_uses_the_computer_of_the_person),
     ];
     let far: &[Test] = &[
         ("agents_go_on_without_a_connection", agents_go_on_without_a_connection),
         ("nothing_is_done_twice", nothing_is_done_twice),
+        ("tests_go_on_without_a_connection", tests_go_on_without_a_connection),
+        ("a_terminal_app_goes_on_without_a_connection", a_terminal_app_goes_on_without_a_connection),
+        ("a_terminal_stays_on_the_server", a_terminal_stays_on_the_server),
+        ("breakpoints_wait_for_the_connection", breakpoints_wait_for_the_connection),
+        ("the_computer_of_the_person_may_be_gone", the_computer_of_the_person_may_be_gone),
         ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
         ("two_windows_see_the_same", two_windows_see_the_same),
+        ("a_key_is_only_sent_where_its_agent_is_used", a_key_is_only_sent_where_its_agent_is_used),
         ("a_newer_server_takes_over", a_newer_server_takes_over),
         ("older_sessions_move_to_their_server", older_sessions_move_to_their_server),
         ("its_sessions_can_leave_the_list", its_sessions_can_leave_the_list),
@@ -184,11 +201,17 @@ fn talk(mut stream: TcpStream, says: &Mutex<Receiver<&str>>, tell: &Sender<Strin
         let chunk = serde_json::json!({"choices": [{"index": 0, "delta": delta, "finish_reason": end}]});
         let _ = write!(stream, "data: {chunk}\n\n");
     };
-    match answer.strip_prefix("$ ") {
-        Some(command) => {
-            let args = serde_json::json!({"command": command}).to_string();
+    // A command, or what to do with the terminal app.
+    let call = match answer.split_once(' ') {
+        Some(("$", command)) => Some(("bash", serde_json::json!({"command": command}).to_string())),
+        Some(("app", args)) => Some((tui::NAME, args.to_owned())),
+        Some(("computer", args)) => Some((computer::NAME, args.to_owned())),
+        _ => None,
+    };
+    match call {
+        Some((name, args)) => {
             let call = serde_json::json!({"index": 0, "id": "c1", "type": "function",
-                "function": {"name": "bash", "arguments": args}});
+                "function": {"name": name, "arguments": args}});
             chunk(serde_json::json!({"tool_calls": [call]}), Some("tool_calls"));
         }
         None => {
@@ -202,6 +225,37 @@ fn talk(mut stream: TcpStream, says: &Mutex<Receiver<&str>>, tell: &Sender<Strin
     let _ = write!(stream, "data: [DONE]\n\n");
 }
 
+/// A screen that nobody has to look at.
+struct Pretend;
+
+impl computer::Desktop for Pretend {
+    fn act(&self, args: &serde_json::Value, stop: &AtomicBool) -> anyhow::Result<(String, Option<String>)> {
+        // It types into this file until somebody stops it.
+        if let Some(file) = args["text"].as_str() {
+            std::fs::write(file, "")?;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::fs::remove_file(file)?;
+        }
+        Ok((format!("did {}", args["action"].as_str().unwrap()), None))
+    }
+
+    fn is_taken_over(&self) -> bool {
+        false
+    }
+
+    fn typed_command(&self, _: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    fn how_to_stop(&self) -> &'static str {
+        "Press Escape."
+    }
+}
+
+type Answered = tokio::sync::oneshot::Receiver<Result<String, String>>;
+
 /// The part of a window that this is about.
 struct Desk {
     client: Client,
@@ -211,6 +265,14 @@ struct Desk {
     order: Vec<String>,
     news: Vec<News>,
     tallies: HashMap<String, Tally>,
+    /// A copy, as a window has one.
+    tests: Arc<testing::Hub>,
+    apps: Arc<Screens>,
+    shells: Arc<Screens>,
+    debug: Arc<debug::Hub>,
+    errands: UnboundedReceiver<debug::Errand>,
+    waiting: Vec<(Answered, debug::Errand)>,
+    wants_key: Vec<(Host, String)>,
     answers: HashMap<u64, Result<String, String>>,
     mock: Mock,
     /// The folder of the project, and what it is called where it is.
@@ -235,7 +297,13 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn open(root: &Path, way: Way) -> (Client, UnboundedReceiver<Told>, Arc<Runtime>) {
-    let runtime = Arc::new(Runtime::new());
+    let mut runtime = Runtime::new();
+    runtime.terminal_app = Some(tui::Hub::new());
+    runtime.debugger = Some(debug::Hub::new(root.join("breakpoints.json")));
+    let computer = Computer::new(Arc::new(Pretend));
+    computer.switch(true);
+    runtime.computer = Some(computer);
+    let runtime = Arc::new(runtime);
     // Threads of the one before may still be at their end.
     let start = Instant::now();
     let store = loop {
@@ -272,6 +340,7 @@ fn desk(way: Way, name: &str) -> Desk {
     git(&dir, &["commit", "-qm", "first"]);
     let (client, told, runtime) = open(&root, way);
     let host = (way == Way::Far).then(|| Host::ssh(name).unwrap());
+    let copy = debug::Hub::copy();
     let mut desk = Desk {
         client,
         told,
@@ -279,6 +348,13 @@ fn desk(way: Way, name: &str) -> Desk {
         order: vec![],
         news: vec![],
         tallies: HashMap::new(),
+        tests: testing::Hub::new(),
+        apps: Screens::new(tui::HISTORY),
+        shells: Screens::new(tui::SHELL_HISTORY),
+        debug: copy.0,
+        errands: copy.1,
+        waiting: vec![],
+        wants_key: vec![],
         answers: HashMap::new(),
         mock: mock(),
         dir: host.as_ref().map_or(dir.clone(), |host| host.join(&dir)),
@@ -310,6 +386,7 @@ impl Desk {
             keys: [("mock".to_string(), "secret".to_string())].into(),
             spend_limit: None,
             tell_edits: true,
+            light: false,
         }));
     }
 
@@ -326,6 +403,7 @@ impl Desk {
                     self.order.push(update.session.clone());
                     self.sessions.insert(update.session.clone(), Session::copy(update));
                 }
+                start.debug.into_iter().for_each(|piece| self.debug.take(piece));
             }
             Told::Session { update, .. } => match self.sessions.get_mut(&update.session) {
                 Some(copy) => assert!(copy.follow(*update), "nothing gets lost on the way"),
@@ -341,6 +419,24 @@ impl Desk {
             Told::Tally { session, tally, .. } => drop(self.tallies.insert(session, tally)),
             Told::News(news) => self.news.push(news),
             Told::Answer(number, answer) => drop(self.answers.insert(number, answer)),
+            Told::Tests(piece) => self.tests.take(piece),
+            Told::WantsKey(host, agent) => self.wants_key.push((host, agent)),
+            Told::Anew(host) => {
+                self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host));
+                let there = |s: &Session| host::of(&s.meta.cwd).as_ref() == Some(&host);
+                self.debug.lose(&host);
+                self.shells.lose(|name| host::of(Path::new(name)).as_ref() == Some(&host));
+                self.apps.lose(|id| self.sessions.get(id).is_some_and(there));
+            }
+            Told::Shell(name, piece) => self.shells.take(&name, piece.map(|piece| *piece)),
+            Told::Debug(piece) => self.debug.take(*piece),
+            Told::App(id, piece) => self.apps.take(&id, piece.map(|piece| *piece)),
+            Told::Asks(id, requests) => {
+                if let Some(copy) = self.sessions.get_mut(&id) {
+                    copy.asks_here(requests);
+                }
+            }
+            Told::Want(..) | Told::Unwant(_) => panic!("the client takes care of it"),
             Told::Spaces(_) | Told::Automations(_) | Told::Link(..) => {}
             Told::There(..) => panic!("the client tells it as if it were from here"),
         }
@@ -348,9 +444,10 @@ impl Desk {
 
     /// Listens until something is so.
     #[track_caller]
-    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+    fn until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
         let start = Instant::now();
         while !done(self) {
+            self.run_errands();
             match self.told.try_recv() {
                 Ok(told) => self.hear(told),
                 Err(_) if start.elapsed() < PATIENCE => {
@@ -363,6 +460,19 @@ impl Desk {
                     self.news,
                     self.sessions.values().map(|s| &s.items).collect::<Vec<_>>()
                 ),
+            }
+        }
+    }
+
+    /// What the copy of the debugger wants from the server.
+    fn run_errands(&mut self) {
+        while let Ok(errand) = self.errands.try_recv() {
+            self.waiting.push((self.client.ask(errand.ask.clone()), errand));
+        }
+        for (mut answer, errand) in std::mem::take(&mut self.waiting) {
+            match answer.try_recv() {
+                Ok(answer) => (errand.done)(answer),
+                Err(_) => self.waiting.push((answer, errand)),
             }
         }
     }
@@ -429,6 +539,12 @@ impl Desk {
         said.collect()
     }
 
+    /// What the terminal app of a session shows.
+    fn screen(&self, id: &str) -> String {
+        let screen = self.apps.screen(id);
+        screen.map_or(String::new(), |screen| tui::screen::text(&*screen.lock()).trim_end().to_owned())
+    }
+
     fn messages(&self) -> Vec<String> {
         let texts = self.news.iter().filter_map(|n| match n {
             News::Message(_, text) => Some(text.clone()),
@@ -443,6 +559,7 @@ impl Desk {
         self.runtime.shutdown();
         drop((self.client, self.told, self.runtime));
         let (client, told, runtime) = open(&self.root, self.way);
+        let copy = debug::Hub::copy();
         let mut desk = Desk {
             client,
             told,
@@ -451,6 +568,13 @@ impl Desk {
             order: vec![],
             news: vec![],
             tallies: HashMap::new(),
+            tests: testing::Hub::new(),
+            apps: Screens::new(tui::HISTORY),
+            shells: Screens::new(tui::SHELL_HISTORY),
+            debug: copy.0,
+            errands: copy.1,
+            waiting: vec![],
+            wants_key: vec![],
             answers: HashMap::new(),
             ..self
         };
@@ -594,6 +718,99 @@ fn a_question_is_answered_by_the_copy(mut desk: Desk) {
         if text == "1 file was put back." && undo.len() == 1);
     desk.until("the way back", |d| d.news.iter().any(put));
     assert!(!desk.real.join("made").exists());
+}
+
+const SEE: &str = r#"computer {"action":"screenshot"}"#;
+const CLICK: &str = r#"computer {"action":"click","x":1,"y":1}"#;
+
+fn answer(desk: &mut Desk, id: &str, answer: Answer, remember: Remember) {
+    desk.until("the question", |d| !d.sessions[id].requests.is_empty());
+    let request = desk.sessions[id].requests[0].id.clone();
+    desk.to(id, Do::Answer { request, answer, remember });
+    desk.until("the end of the question", |d| d.sessions[id].requests.is_empty());
+}
+
+fn an_agent_uses_the_computer_of_the_person(mut desk: Desk) {
+    // The setup comes before anything else, and so does what this computer offers.
+    let id = desk.create("Look at it");
+    desk.mock.say.send(SEE).unwrap();
+    desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
+    let request = desk.sessions[&id].requests[0].clone();
+    assert_eq!(request.title, computer::QUESTION);
+    assert_eq!(request.id.starts_with("here-"), desk.way == Way::Far, "{}", request.id);
+    desk.until("the news", |d| d.news.contains(&News::Attention(id.clone())));
+    let no = Answer::Deny { feedback: Some("not now".into()) };
+    answer(&mut desk, &id, no, Remember::Once);
+    desk.mock.say.send(SEE).unwrap();
+    answer(&mut desk, &id, Answer::Allow { command: None }, Remember::Session);
+    // Nobody is asked a second time.
+    desk.mock.say.send(CLICK).unwrap();
+    desk.mock.say.send("Done").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    let last = desk.mock.asked.try_iter().last().unwrap();
+    for part in ["declined this and said: not now", "did screenshot", "did click"] {
+        assert!(last.contains(part), "{part}: {last}");
+    }
+
+    // A question goes with the turn that led to it, and so does what is under way.
+    let other = desk.create("Once more");
+    desk.mock.say.send(SEE).unwrap();
+    desk.until("the question", |d| !d.sessions[&other].requests.is_empty());
+    desk.to(&other, Do::Stop);
+    desk.until("no question", |d| d.sessions[&other].requests.is_empty() && d.ended(&other) == 1);
+    let computer = desk.runtime.computer.clone().unwrap();
+    desk.submit(&id, "Type", When::Next);
+    let file = desk.root.join("typed");
+    let kind = serde_json::json!({"action": "type", "text": file});
+    desk.mock.say.send(format!("computer {kind}").leak()).unwrap();
+    desk.until("the agent at work", |_| file.exists());
+    assert_eq!(computer.user().as_ref(), Some(&id));
+    desk.to(&id, Do::Stop);
+    desk.until("the end of it", |d| d.ended(&id) == 2 && !file.exists());
+
+    // Whoever chose this here is not asked.
+    let new = NewSession { mode: Mode::Bypass, ..desk.draft() };
+    let bold = desk.ask(Ask::Create(Box::new(new), "Go".into())).unwrap();
+    desk.show(&bold);
+    computer.stop();
+    desk.mock.say.send(CLICK).unwrap();
+    desk.mock.say.send("Done").unwrap();
+    desk.until("the end", |d| d.ended(&bold) == 1);
+    assert!(desk.mock.asked.try_iter().last().unwrap().contains("did click"));
+}
+
+fn the_computer_of_the_person_may_be_gone(mut desk: Desk) {
+    let id = desk.create("Look at it");
+    desk.mock.say.send(SEE).unwrap();
+    desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
+    desk.cut();
+    // Nobody can answer it now, and nobody waits for that.
+    desk.until("no question", |d| d.sessions[&id].requests.is_empty());
+    desk.mock.say.send(SEE).unwrap();
+    desk.mock.say.send("Then without it").unwrap();
+    let told = |text: &str| while !desk.mock.asked.recv_timeout(PATIENCE).unwrap().contains(text) {};
+    told("was lost meanwhile");
+    told("not connected right now");
+    desk.back();
+    desk.until("the end", |d| !d.sessions[&id].is_running());
+    desk.submit(&id, "Again", When::Next);
+    desk.mock.say.send(SEE).unwrap();
+    answer(&mut desk, &id, Answer::Allow { command: None }, Remember::Once);
+    desk.mock.say.send("Done").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    assert!(desk.mock.asked.try_iter().last().unwrap().contains("did screenshot"));
+
+    // Another window that the person has not used is not asked.
+    let mut other = from_elsewhere(&desk);
+    let host = other.host.clone().unwrap();
+    other.client.meet(&host);
+    other.until("the session", |d| d.sessions.contains_key(&id));
+    desk.submit(&id, "And now", When::Next);
+    desk.mock.say.send(SEE).unwrap();
+    desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
+    let begun = |d: &Desk| d.sessions[&id].is_running();
+    other.until("the turn", begun);
+    assert!(other.sessions[&id].requests.is_empty());
 }
 
 fn copies_side_chats_and_the_end_of_them(mut desk: Desk) {
@@ -746,14 +963,14 @@ fn a_server_that_was_killed_starts_again(mut desk: Desk) {
     assert_eq!(desk.said(&id)[..2], ["> one", "1"]);
 }
 
-fn two_windows_see_the_same(mut desk: Desk) {
-    let id = desk.create("one");
-    // The same computer under another name, as from somewhere else.
+/// The same computer under another name, as from somewhere else.
+fn from_elsewhere(desk: &Desk) -> Desk {
     let name = format!("me@{}", desk.host.as_ref().unwrap().name());
     let host = Host::ssh(&name).unwrap();
     let root = desk.root.join("other");
     let (client, told, runtime) = open(&root, Way::Far);
-    let mut other = Desk {
+    let copy = debug::Hub::copy();
+    Desk {
         client,
         told,
         runtime,
@@ -761,6 +978,13 @@ fn two_windows_see_the_same(mut desk: Desk) {
         order: vec![],
         news: vec![],
         tallies: HashMap::new(),
+        tests: testing::Hub::new(),
+        apps: Screens::new(tui::HISTORY),
+        shells: Screens::new(tui::SHELL_HISTORY),
+        debug: copy.0,
+        errands: copy.1,
+        waiting: vec![],
+        wants_key: vec![],
         answers: HashMap::new(),
         mock: mock(),
         dir: host.join(&desk.real),
@@ -768,9 +992,39 @@ fn two_windows_see_the_same(mut desk: Desk) {
         kept: desk.kept.clone(),
         root,
         way: Way::Far,
-        host: Some(host.clone()),
+        host: Some(host),
         _folder: None,
-    };
+    }
+}
+
+/// A server can say of any session that some agent works in it.
+fn a_key_is_only_sent_where_its_agent_is_used(mut desk: Desk) {
+    let id = desk.create("one");
+    desk.mock.say.send("1").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    let mut other = from_elsewhere(&desk);
+    other.setup();
+    let host = other.host.clone().unwrap();
+    other.client.meet(&host);
+    other.until("the session", |d| d.sessions.contains_key(&id));
+    other.submit(&id, "two", When::Next);
+    other.until("the question", |d| !d.wants_key.is_empty());
+    assert_eq!(other.wants_key, [(host.clone(), "mock".to_string())]);
+    let back = News::Unsent(id.clone(), "two".into());
+    assert!(other.news.contains(&back), "{:?}", other.news);
+    assert!(!other.sessions[&id].is_running());
+    other.client.lend_key(&host, "mock");
+    other.submit(&id, "two", When::Next);
+    other.until("the turn", |d| d.sessions[&id].is_running());
+    assert_eq!(other.wants_key.len(), 1);
+    // Where a session was started from here, nobody is asked.
+    assert!(desk.wants_key.is_empty());
+}
+
+fn two_windows_see_the_same(mut desk: Desk) {
+    let id = desk.create("one");
+    let mut other = from_elsewhere(&desk);
+    let host = other.host.clone().unwrap();
     other.client.meet(&host);
     other.until("the session", |d| d.sessions.contains_key(&id));
     assert_eq!(other.sessions[&id].meta.cwd, other.dir);
@@ -792,6 +1046,234 @@ fn two_windows_see_the_same(mut desk: Desk) {
     other.until("the name", |d| d.sessions[&id].title() == "One");
     other.until("the counts", |d| d.tallies.contains_key(&id));
     assert_eq!(servers(desk.real.parent().unwrap()).len(), 1);
+}
+
+/// One that fails, one that passes, and one that waits for a file.
+fn write_tests(desk: &Desk) {
+    let text = "import os, time, unittest\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.fail('no')\n    def test_b(self):\n        print('hello from b', flush=True)\n    def test_c(self):\n        while not os.path.exists('go'): time.sleep(0.05)\n";
+    std::fs::write(desk.real.join("test_it.py"), text).unwrap();
+}
+
+const TESTS: &str = "python3 -m unittest -v test_it";
+
+fn tests_run_where_the_folder_is(mut desk: Desk) {
+    write_tests(&desk);
+    let dir = desk.dir.clone();
+    assert_eq!(testing::all(&dir), ["python -m pytest"]);
+    assert!(desk.ask(Ask::Test(dir.clone(), "ls".into())).is_err());
+    desk.ask(Ask::Test(dir.clone(), TESTS.into())).unwrap();
+    let said = |desk: &Desk| String::from_utf8_lossy(&desk.tests.news(&dir, 0).1).into_owned();
+    desk.until("the first ones", |d| d.tests.look(&dir).cases.len() >= 2);
+    desk.until("what one prints", |d| said(d).contains("hello from b"));
+    assert!(desk.tests.look(&dir).running);
+    assert!(desk.ask(Ask::Test(dir.clone(), TESTS.into())).is_err());
+    std::fs::write(desk.real.join("go"), "").unwrap();
+    desk.until("the end", |d| !d.tests.look(&dir).running);
+    let look = desk.tests.look(&dir);
+    assert_eq!((look.count(Outcome::Failed), look.count(Outcome::Passed)), (1, 2), "{look:?}");
+    let failed = look.cases.iter().find(|case| case.outcome == Outcome::Failed).unwrap();
+    assert_eq!(failed.place, Some((dir.join("test_it.py"), 5)));
+    assert_eq!(said(&desk).matches("hello from b").count(), 1);
+    std::fs::remove_file(desk.real.join("go")).unwrap();
+    desk.ask(Ask::Test(dir.clone(), TESTS.into())).unwrap();
+    desk.until("the first ones", |d| d.tests.look(&dir).cases.len() >= 2);
+    desk.client.tell(Ask::StopTests(dir.clone()));
+    desk.until("the end", |d| !d.tests.look(&dir).running);
+}
+
+fn tests_go_on_without_a_connection(mut desk: Desk) {
+    write_tests(&desk);
+    let dir = desk.dir.clone();
+    desk.ask(Ask::Test(dir.clone(), TESTS.into())).unwrap();
+    desk.until("the first ones", |d| d.tests.look(&dir).cases.len() >= 2);
+    desk.cut();
+    std::fs::write(desk.real.join("go"), "").unwrap();
+    assert!(desk.ask(Ask::Test(dir.clone(), TESTS.into())).is_err());
+    desk.back();
+    desk.until("the end", |d| !d.tests.look(&dir).running);
+    assert_eq!(desk.tests.look(&dir).count(Outcome::Passed), 2);
+    // A server that is gone has no tests that run.
+    std::fs::remove_file(desk.real.join("go")).unwrap();
+    desk.ask(Ask::Test(dir.clone(), TESTS.into())).unwrap();
+    desk.until("the first ones", |d| d.tests.look(&dir).cases.len() >= 2);
+    kill(&servers(desk.real.parent().unwrap()));
+    desk.until("the end", |d| !d.tests.look(&dir).running);
+    assert!(desk.tests.look(&dir).error.unwrap().contains("server stopped"));
+    std::fs::write(desk.real.join("go"), "").unwrap();
+}
+
+/// Shows each key, and says so when there is a file.
+fn write_app(desk: &Desk) {
+    let text = "import os, select, sys, tty\ntty.setraw(0)\ndef say(text):\n    sys.stdout.write(text)\n    sys.stdout.flush()\nsay('\\x1b[?1049h\\x1b[2J\\x1b[Hready\\r\\n')\nsaid = False\nwhile True:\n    if select.select([0], [], [], 0.05)[0]:\n        key = os.read(0, 1).decode()\n        if key == 'q': break\n        say('<' + key + '>')\n    if not said and os.path.exists('go'):\n        said = True\n        say('\\x1b[31mgone on\\x1b[0m')\n";
+    std::fs::write(desk.real.join("app.py"), text).unwrap();
+}
+
+fn start_app(desk: &mut Desk, id: &str) {
+    write_app(desk);
+    let (command, size) = ("python3 app.py".to_owned(), Size { columns: 40, rows: 10 });
+    desk.ask(Ask::To(id.into(), Do::App(App::Start { command, size, light: false }))).unwrap();
+    assert!(desk.apps.look(id).unwrap().end.is_none());
+    desk.until("the screen", |d| d.screen(id).contains("ready"));
+}
+
+fn a_terminal_app_runs_where_the_session_is(mut desk: Desk) {
+    let id = desk.create("What do I see?");
+    let nothing = App::Start { command: " ".into(), size: Size::default(), light: false };
+    assert!(desk.ask(Ask::To(id.clone(), Do::App(nothing))).is_err());
+    start_app(&mut desk, &id);
+    desk.to(&id, Do::App(App::Input(Bytes(b"ab".into()))));
+    desk.until("the keys", |d| d.screen(&id).contains("<a><b>"));
+    let size = Size { columns: 30, rows: 8 };
+    desk.to(&id, Do::App(App::Resize(size)));
+    desk.until("the size", |d| d.apps.screen(&id).unwrap().lock().columns() == 30);
+    assert_eq!(desk.apps.look(&id).unwrap().size, size);
+    assert!(desk.screen(&id).contains("<a><b>"));
+    // The agent sees the same, once the person lets it.
+    desk.mock.say.send("app {\"action\": \"read\"}").unwrap();
+    desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
+    let request = desk.sessions[&id].requests[0].id.clone();
+    let answer = Answer::Allow { command: None };
+    desk.to(&id, Do::Answer { request, answer, remember: Remember::Session });
+    while !desk.mock.asked.recv_timeout(PATIENCE).unwrap().contains("<a><b>") {}
+    desk.mock.say.send("Two keys").unwrap();
+    desk.until("the end of the turn", |d| d.ended(&id) == 1);
+    desk.to(&id, Do::App(App::Take(true)));
+    desk.until("the other hands", |d| d.apps.look(&id).unwrap().taken);
+    desk.to(&id, Do::App(App::Input(Bytes(b"q".into()))));
+    desk.until("the end", |d| d.apps.look(&id).unwrap().end.is_some());
+    assert_eq!(desk.apps.look(&id).unwrap().end.as_deref(), Some("Ended with code 0"));
+    desk.to(&id, Do::App(App::Close));
+    desk.until("nothing", |d| d.apps.look(&id).is_none());
+}
+
+fn a_terminal_app_goes_on_without_a_connection(mut desk: Desk) {
+    let id = desk.create("one");
+    desk.mock.say.send("1").unwrap();
+    desk.until("the end of the turn", |d| d.ended(&id) == 1);
+    start_app(&mut desk, &id);
+    desk.cut();
+    std::fs::write(desk.real.join("go"), "").unwrap();
+    // Nobody wants to have this typed much later.
+    desk.to(&id, Do::App(App::Input(Bytes(b"x".into()))));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!desk.screen(&id).contains("gone on"));
+    desk.back();
+    desk.until("what it has drawn", |d| d.screen(&id).contains("gone on"));
+    assert!(!desk.screen(&id).contains("<x>"));
+    // Another window has the same screen.
+    let mut other = from_elsewhere(&desk);
+    let host = other.host.clone().unwrap();
+    other.client.meet(&host);
+    other.until("the screen", |d| d.screen(&id).contains("gone on"));
+    other.to(&id, Do::App(App::Input(Bytes(b"y".into()))));
+    for desk in [&mut desk, &mut other] {
+        desk.until("the key", |d| d.screen(&id).contains("<y>"));
+        assert_eq!(desk.screen(&id), "ready\ngone on<y>");
+    }
+    other.to(&id, Do::App(App::Close));
+    desk.until("nothing", |d| d.apps.look(&id).is_none());
+    start_app(&mut desk, &id);
+    let home = desk.real.parent().unwrap().to_owned();
+    kill(&servers(&home));
+    desk.until("the end", |d| d.apps.look(&id).unwrap().end.is_some());
+    assert!(desk.apps.look(&id).unwrap().end.unwrap().contains("server"));
+    let within = |v: &str| v.strip_prefix("HOME=").is_some_and(|v| Path::new(v) == home);
+    desk.until("the end of the program", |_| processes(|line| line.contains("app.py"), within).is_empty());
+}
+
+fn a_terminal_stays_on_the_server(mut desk: Desk) {
+    let name = |desk: &Desk| desk.dir.to_string_lossy().into_owned();
+    let shell = |desk: &Desk, what| Ask::Shell(desk.dir.clone(), name(desk), what);
+    let start = || App::Start { command: String::new(), size: Size::default(), light: false };
+    let shown = |desk: &Desk| {
+        let screen = desk.shells.screen(&name(desk));
+        screen.map_or(String::new(), |screen| tui::screen::text(&*screen.lock()))
+    };
+    let first = shell(&desk, start());
+    desk.ask(first).unwrap();
+    desk.client.tell(shell(&desk, App::Input(Bytes(b"X=42; pwd; echo is $X\r".into()))));
+    let place = format!("\n{}\n", desk.real.display());
+    desk.until("the answer", |d| shown(d).contains("is 42"));
+    // A long name of a folder takes two lines.
+    assert!(shown(&desk).replace('\n', "").contains(&place.replace('\n', "")), "{}", shown(&desk));
+    // What runs there goes on, and the shell is the same one afterwards.
+    let wait = "while [ ! -e go ]; do sleep 0.05; done; echo still $X\r";
+    desk.client.tell(shell(&desk, App::Input(Bytes(wait.into()))));
+    desk.until("the command", |d| shown(d).contains("done;"));
+    desk.cut();
+    std::fs::write(desk.real.join("go"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    desk.back();
+    desk.until("the end of the command", |d| shown(d).contains("still 42"));
+    let number = desk.shells.look(&name(&desk)).unwrap().number;
+    let again = shell(&desk, start());
+    desk.ask(again).unwrap();
+    assert_eq!(desk.shells.look(&name(&desk)).unwrap().number, number);
+    // Another window calls the folder something else.
+    let mut other = from_elsewhere(&desk);
+    other.client.meet(&other.host.clone().unwrap());
+    other.until("the same shell", |d| shown(d).contains("still 42"));
+    other.client.tell(shell(&other, App::Close));
+    desk.until("the end", |d| d.shells.look(&name(d)).is_none());
+}
+
+fn lines(desk: &Desk, file: &Path) -> Vec<u32> {
+    desk.debug.points(file).iter().map(|point| point.line).collect()
+}
+
+fn breakpoints_are_kept_where_the_file_is(mut desk: Desk) {
+    let file = desk.dir.join("a.txt");
+    desk.debug.toggle(&file, 1);
+    assert_eq!(lines(&desk, &file), [1]);
+    let kept = match desk.way {
+        Way::Far => desk.kept.with_file_name("breakpoints.json"),
+        _ => desk.root.join("breakpoints.json"),
+    };
+    let name = format!("{:?}", desk.real.join("a.txt"));
+    let has = |_: &Desk| std::fs::read_to_string(&kept).is_ok_and(|text| text.contains(&name));
+    desk.until("the file", has);
+    // A command that is no program. The debugger says so, and the window hears it.
+    let dir = desk.dir.clone();
+    let hub = desk.debug.clone();
+    let runtime = desk.runtime.clone();
+    let mut begun = runtime.run(move || async move { hub.start(&dir, "./nothing", None).await });
+    let answered = std::cell::Cell::new(false);
+    desk.until("the answer", |_| {
+        answered.set(answered.get() || begun.try_recv().is_ok());
+        answered.get()
+    });
+    let dir = desk.dir.clone();
+    desk.until("the error", |d| d.debug.look(&dir).error.is_some());
+    assert_eq!(desk.debug.look(&dir).command, "./nothing");
+    desk.until("the command", |d| d.debug.command(&dir).as_deref() == Some("./nothing"));
+    // The next window has it all.
+    let desk = match desk.way {
+        Way::Far => {
+            let mut other = from_elsewhere(&desk);
+            other.client.meet(&other.host.clone().unwrap());
+            let file = other.dir.join("a.txt");
+            other.until("the breakpoints", |d| lines(d, &file) == [1]);
+            return;
+        }
+        _ => desk.restart(),
+    };
+    assert_eq!(lines(&desk, &file), [1]);
+}
+
+fn breakpoints_wait_for_the_connection(mut desk: Desk) {
+    desk.create("one");
+    let file = desk.dir.join("a.txt");
+    desk.debug.toggle(&file, 1);
+    let kept = desk.kept.with_file_name("breakpoints.json");
+    desk.until("the file", |_| kept.exists());
+    desk.cut();
+    desk.debug.toggle(&file, 2);
+    desk.debug.toggle(&file, 1);
+    assert_eq!(lines(&desk, &file), [2]);
+    desk.back();
+    let is = |text: String| text.contains("\"line\":2") && !text.contains("\"line\":1");
+    desk.until("the change", |_| std::fs::read_to_string(&kept).is_ok_and(is));
+    assert_eq!(lines(&desk, &file), [2]);
 }
 
 fn a_newer_server_takes_over(mut desk: Desk) {

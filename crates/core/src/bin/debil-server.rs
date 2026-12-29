@@ -10,6 +10,10 @@ fn main() -> anyhow::Result<()> {
     {
         eprintln!("no certificates: {error:#}");
     }
+    // The tools of an agent that has them as an MCP server.
+    if std::env::args().nth(1).as_deref() == Some("--mcp") {
+        return debil_core::bridge::pipe();
+    }
     if std::env::args().nth(1).as_deref() == Some("debug") {
         let runtime = tokio::runtime::Runtime::new()?;
         let done = runtime.block_on(debil_core::debug::serve());

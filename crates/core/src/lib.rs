@@ -20,6 +20,7 @@ pub mod form;
 pub mod git;
 pub mod host;
 pub mod import;
+pub mod lend;
 pub mod lsp;
 pub mod mcp;
 pub mod oauth;

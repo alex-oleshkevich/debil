@@ -13,17 +13,17 @@ most, so that the user can keep working.
 From your worktree:
 
 ```sh
-~/.t3/projects/debil/target/dev/turn.sh bash my-round.sh > turn.log 2>&1
+"$(git rev-parse --path-format=absolute --git-common-dir)/../target/dev/turn.sh" bash my-round.sh > turn.log 2>&1
 ```
 
 `turn.sh` waits for the place and for other builds of debil, sets the libraries this computer lacks, and shares
-`~/.t3/projects/debil/target`. Everything your script does is one turn. Run it in the background with a `timeout` of 21600000 (six hours):
+the `target` of the main checkout. Everything your script does is one turn. Run it in the background with a `timeout` of 21600000 (six hours):
 whoever is stopped while waiting starts again at the end of the queue.
 
 - **The queue is fair, and stays so.** One waiting turn per session, none in reserve. A turn ends when its build ends: no waiting for corrections,
   no next build in the same place.
 - If another build of debil runs when your turn comes, `turn.sh` gives the place away and queues again.
-- The queue is the only way to a compiler: no `rustc` beside it and no second target folder.
+- The queue is the only way to a compiler: no `rustc` beside it, no place in it taken by hand, no second target folder.
 - A turn builds the files as they are when it starts, so go on editing while you wait. Leave the tree whole: merge in another worktree and
   fast-forward.
 - Cargo looks at the times of files, and the target folder is shared with other branches. Give yours a new time at the start of your script, or it

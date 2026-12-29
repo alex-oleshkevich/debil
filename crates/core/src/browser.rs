@@ -559,6 +559,8 @@ pub fn is_local(site: &str) -> bool {
     matches!(site, "localhost" | "127.0.0.1" | "[::1]" | "about:") || site.ends_with(".localhost")
 }
 
+pub const NAME: &str = "browser";
+
 /// Actions that cannot change anything on the page.
 pub fn only_looks(action: &str) -> bool {
     matches!(
@@ -600,6 +602,14 @@ pub fn definition() -> Value {
             "tab": string("Tab id from list; the newest one you opened otherwise")
         }, "required": ["action"] }
     } })
+}
+
+/// A tab that shows nothing yet has no site.
+pub fn question(site: &str) -> String {
+    match site {
+        "" => "Use the browser?".into(),
+        site => format!("Use the browser on {site}?"),
+    }
 }
 
 /// What a call would do, for the person who has to allow it.
@@ -2405,6 +2415,8 @@ mod tests {
 
     #[test]
     fn a_call_is_told_in_words() {
+        assert_eq!(question("a.example"), "Use the browser on a.example?");
+        assert_eq!(question(""), "Use the browser?");
         let told = |args| told(&args);
         assert_eq!(
             told(json!({ "action": "run", "script": "a()" })),

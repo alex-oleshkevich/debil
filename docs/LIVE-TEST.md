@@ -16,6 +16,28 @@ Found and fixed: the question about the folder itself was "Read ?", and its menu
 
 **Not tried in the window:** Smart with a real model, rules for a folder on a server, macOS.
 
+## The tools on a server, 29 December 2026
+
+Step 4 of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model, a real Chromium, and a
+container with a real `sshd`. The connection was cut by killing `sshd` and refusing new ones.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Tests | pytest there, with the tree, the times and the output | |
+| Terminal app | runs there, and the agent reads its screen after a question; colours, wide characters, a part that scrolls, keys of the person | cut: it runs on, and the screen and the open question are back |
+| Debugger | Python: breakpoint, variables, on to the next stop | cut while it starts and while it is stopped: it is still there and goes on |
+| Terminal | a shell there | cut for 20 seconds: no line of the output is missing |
+| Browser | a page of `localhost` there and one of the internet, shown here and read by the agent | "Reject"; cut during the question: the agent is told and finishes without it |
+| Computer use | list of screens and a screenshot, each after a question here | switched off here: the agent does not get the tool |
+| After an update | a list of the server that the version before kept: its sessions are there without a connection, then connect, an agent and a terminal | before the fix the list was empty and the allowed agents were forgotten |
+| Two apps | both show the debugger and the terminal app; the browser and its question are only where the last message was written | |
+
+Found and fixed: without a shared ssh connection, pages of `localhost` never loaded, because the request stayed on this computer until the browser
+sent more. The question for a tab without a page read "Use the browser on ?". A new app did not understand an older server that was at work, since
+both used the same number for what they say. All but the questions, computer use and the emulator was tried again with the programs that GitHub built.
+
+**Not tried in the window:** the Android emulator, clicks and typing with computer use from a server, a server far away, real models.
+
 ## The new window: one column, tabs and splits, 28 and 29 December 2026
 
 What was agreed on in [mockups/zed](mockups/zed). The real window under Xvfb with a software renderer, release builds, injected mouse and keyboard, a
@@ -58,7 +80,8 @@ Until now the tab had only been seen with a stand-in for the emulator. This time
 | Agent | asks first, starts an app, reads the screen, presses by name, takes a picture | the person takes the screen over: the agent waits, and goes on after "Hand back" |
 
 Found and fixed: on a device without a hardware keyboard Back, Home and Recent did nothing, for the person and for the agent. The emulator drops keys
-for such a device without an error, so they go through adb now.
+for such a device without an error, so they go through adb now. Tried again with the program from GitHub on such a device: each button sends its
+key once and does the same as the key sent by hand, also when the agent presses Back.
 
 **Not tried:** a graphics card (all was drawn by the processor), long text that is not Latin, installing an app, a crash of an app of one's own.
 Tab leaves the screen for the buttons of debil, so it does not reach Android from the keyboard. The computer was overloaded, so nothing was learned

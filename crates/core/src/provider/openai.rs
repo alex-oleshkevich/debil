@@ -1188,6 +1188,7 @@ impl Loop {
             if self.spec.computer.is_some() {
                 tools.push(crate::computer::definition());
             }
+            tools.extend(self.spec.lent.iter().flat_map(|lent| lent.definitions()));
         }
         if self.may_hire() {
             let mut profiles = vec!["explore".to_owned(), "general".to_owned()];
@@ -1789,6 +1790,9 @@ impl Loop {
             "skill" => return self.skill(call, &text("name"), &text("arguments")).await,
             "save_memory" => return self.remember(call, text("text")).await,
             "fetch" => return self.fetch(call, &text("url")).await,
+            tool if self.spec.lent.as_ref().is_some_and(|lent| lent.has(tool)) => {
+                return self.use_lent(call, args, pictures).await;
+            }
             "browser" if self.spec.browser.is_some() => {
                 return self.browse(call, args, pictures).await;
             }
@@ -2646,7 +2650,7 @@ impl Loop {
             subject: Subject::Tool(format!("BrowserTab {site}")),
             free: browser.is_free(&session, &action, &site),
             risk: Risk::Unsure,
-            title: format!("Use the browser on {site}?"),
+            title: crate::browser::question(&site),
             reason: String::new(),
             kind: RequestKind::Other {
                 subject: format!("BrowserTab {site}"),
@@ -2661,6 +2665,40 @@ impl Loop {
         browser.allow(&session, &site);
         let work = browser.act(&session, args, &site);
         match stoppable(&mut self.io, &mut self.waiting, work).await? {
+            Ok((text, picture)) => {
+                pictures.extend(picture.map(|p| (SCREENSHOT.into(), p)));
+                card.status = ToolStatus::Done;
+                card.output = text.clone();
+                self.show(&call.id, Body::Tool(card));
+                Ok((text, false))
+            }
+            Err(error) => Ok((self.failed(call, card, error), false)),
+        }
+    }
+
+    /// Has the computer of the person do it, which asks them itself where that is needed.
+    async fn use_lent(
+        &mut self,
+        call: &Call,
+        args: &Value,
+        pictures: &mut Vec<(String, String)>,
+    ) -> Result<(String, bool), Stop> {
+        let Some(lent) = self.spec.lent.clone() else {
+            return Ok(("Error: there is no such tool.".into(), true));
+        };
+        let mut card = crate::bridge::card(&call.name, args);
+        self.show(&call.id, Body::Tool(card.clone()));
+        let action = args["action"].as_str().unwrap_or_default();
+        if self.read_only() && !crate::lend::only_looks(&call.name, action) {
+            card.status = ToolStatus::Declined;
+            self.show(&call.id, Body::Tool(card));
+            return Ok(("Not allowed: you can only read right now.".into(), false));
+        }
+        let skill = self.skills_say(&call.name, None).map(|(effect, _)| effect);
+        let hook = self.said.as_ref().map(|(effect, _)| *effect);
+        let ask = [skill, hook].contains(&Some(Effect::Ask));
+        let want = crate::lend::Want::new(&self.spec, self.spec.mode, &call.name, args, ask);
+        match stoppable(&mut self.io, &mut self.waiting, lent.act(want)).await? {
             Ok((text, picture)) => {
                 pictures.extend(picture.map(|p| (SCREENSHOT.into(), p)));
                 card.status = ToolStatus::Done;

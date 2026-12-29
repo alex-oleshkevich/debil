@@ -3,6 +3,7 @@
 
 use crate::config::{Agent, Backend};
 use crate::event::*;
+use crate::lend::Lent;
 use crate::provider::SessionSpec;
 use crate::rules::{Effect, Rule, RuleStore, Subject, decide_in};
 use crate::runtime::{Handle, Runtime};
@@ -83,10 +84,14 @@ pub struct Session {
     index: HashMap<String, usize>,
     pub plan: Vec<PlanEntry>,
     pub requests: Vec<Request>,
+    /// In a copy: those of them that only this app asks.
+    here: Vec<Request>,
     pub models: Vec<ModelInfo>,
     pub current_model: Option<String>,
     /// What the agent uses when no model is picked, once that is known.
     default_model: Option<String>,
+    /// What the agent was given of the computer of the person.
+    lent: Vec<String>,
     /// The next turn needs a new process, because this one cannot be told what to go back to.
     restart: bool,
     pub agent_modes: Vec<ModelInfo>,
@@ -136,7 +141,7 @@ pub struct Session {
 }
 
 /// What an answer allows, if it allows something.
-fn allowed(request: &Request, answer: &Answer) -> Option<Subject> {
+pub(crate) fn allowed(request: &Request, answer: &Answer) -> Option<Subject> {
     let Answer::Allow { command } = answer else {
         return None;
     };
@@ -160,6 +165,8 @@ impl Session {
             index: HashMap::new(),
             plan: vec![],
             requests: vec![],
+            here: vec![],
+            lent: vec![],
             models: vec![],
             current_model: None,
             default_model: None,
@@ -522,6 +529,11 @@ impl Session {
         self.interrupting = false;
         self.asks_plan = agent.backend == Backend::Claude;
         self.flush(store);
+        // The person may have come to a computer that has more to offer.
+        let lent = runtime.person.as_ref().map(|person| person.tools(&self.meta.id)).unwrap_or_default();
+        if self.commands.is_some() && lent.iter().any(|tool| !self.lent.contains(tool)) {
+            self.restart = true;
+        }
         if std::mem::take(&mut self.restart) {
             self.close();
         }
@@ -547,6 +559,8 @@ impl Session {
         spec.debugger = runtime.debugger.clone();
         spec.terminal_app = runtime.terminal_app.clone();
         spec.android = runtime.android.clone().filter(|hub| hub.available());
+        spec.lent = runtime.person.clone().and_then(|person| Lent::new(person, lent.clone()));
+        self.lent = lent;
         self.default_model = agent.model.clone();
         self.used = match agent.backend {
             Backend::Claude | Backend::OpenAi => self.meta.usage,
@@ -603,6 +617,7 @@ impl Session {
             terminal_app: None,
             android: None,
             computer: None,
+            lent: None,
             logins: runtime.logins.clone(),
             bridge: None,
         }

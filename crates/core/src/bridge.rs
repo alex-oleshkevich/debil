@@ -11,6 +11,7 @@ use crate::config::Backend;
 use crate::debug;
 use crate::customize::{McpConfig, McpServer, Scope};
 use crate::event::*;
+use crate::lend::{self, Lent, Want};
 use crate::provider::SessionSpec;
 use crate::rules::{Effect, Subject};
 use crate::tui;
@@ -58,9 +59,19 @@ enum Use {
 }
 
 impl Use {
+    fn name(self) -> &'static str {
+        match self {
+            Use::Browser => browser::NAME,
+            Use::Computer => computer::NAME,
+            Use::Debugger => debug::NAME,
+            Use::TerminalApp => tui::NAME,
+            Use::Android => android::NAME,
+        }
+    }
+
     fn of(name: &str) -> Option<Self> {
         match name {
-            "browser" => Some(Use::Browser),
+            browser::NAME => Some(Use::Browser),
             computer::NAME => Some(Use::Computer),
             debug::NAME => Some(Use::Debugger),
             tui::NAME => Some(Use::TerminalApp),
@@ -77,12 +88,15 @@ pub struct Call {
     site: String,
     /// The run of a terminal app it is about.
     number: u64,
+    /// The person has to be asked, whatever a rule or the mode allows.
+    ask: bool,
     reply: Reply,
 }
 
 /// The bridge of one session. Dropping it closes every connection.
 pub struct Bridge {
-    pub server: McpServer,
+    /// Nothing for calls that come another way.
+    pub server: Option<McpServer>,
     calls: UnboundedReceiver<Call>,
     /// The call that waits for the person, with its request id.
     asking: Option<(String, Call, bool)>,
@@ -97,6 +111,10 @@ pub struct Bridge {
     folder: PathBuf,
     session: String,
     counter: usize,
+    /// What the names of its questions begin with.
+    mark: String,
+    /// The call that somebody else carries out on another computer.
+    lent: Option<AbortHandle>,
     _listener: JoinSet<()>,
 }
 
@@ -107,7 +125,8 @@ impl Bridge {
             && spec.computer.is_none()
             && spec.debugger.is_none()
             && spec.terminal_app.is_none()
-            && spec.android.is_none();
+            && spec.android.is_none()
+            && spec.lent.is_none();
         if nothing || spec.agent.backend == Backend::OpenAi {
             return None;
         }
@@ -128,7 +147,8 @@ impl Bridge {
             spec.android.as_ref().map(|_| android::definition()),
             spec.computer.as_ref().map(|_| computer::definition()),
         ];
-        let tools: Vec<Value> = tools.into_iter().flatten().map(offer).collect();
+        let lent = spec.lent.iter().flat_map(|lent| lent.definitions());
+        let tools: Vec<Value> = tools.into_iter().flatten().chain(lent).map(offer).collect();
         let tools = Arc::new(Value::Array(tools));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let secret = uuid::Uuid::new_v4().simple().to_string();
@@ -156,12 +176,12 @@ impl Bridge {
             }
         });
         Ok(Self {
-            server: McpServer {
+            server: Some(McpServer {
                 name: NAME.into(),
                 config,
                 path: program.into(),
                 scope: Scope::User,
-            },
+            }),
             calls,
             asking: None,
             running: JoinSet::new(),
@@ -174,18 +194,78 @@ impl Bridge {
             folder: spec.cwd.clone(),
             session: spec.session.clone(),
             counter: 0,
+            mark: "own-".into(),
+            lent: None,
             _listener: accept,
         })
+    }
+
+    /// For an agent on another computer, whose calls are brought by [`Bridge::receive`].
+    pub(crate) fn guest(
+        session: &str,
+        mark: &str,
+        hub: Option<Arc<Hub>>,
+        android: Option<Arc<android::Hub>>,
+        computer: Option<Arc<Computer>>,
+    ) -> Self {
+        Self {
+            server: None,
+            calls: unbounded_channel().1,
+            asking: None,
+            running: JoinSet::new(),
+            hub,
+            computer,
+            debugger: None,
+            terminal_app: None,
+            key: None,
+            android,
+            folder: PathBuf::new(),
+            session: session.into(),
+            counter: 0,
+            mark: mark.into(),
+            lent: None,
+            _listener: JoinSet::new(),
+        }
+    }
+
+    pub(crate) async fn receive(
+        &mut self,
+        tool: &str,
+        args: Value,
+        ask: bool,
+        reply: Reply,
+        spec: &SessionSpec,
+        events: &UnboundedSender<Event>,
+    ) {
+        match Use::of(tool) {
+            Some(what) => {
+                let call = Call { what, args, site: String::new(), number: 0, ask, reply };
+                self.handle(call, spec, events).await;
+            }
+            None => drop(reply.send(Err("There is no such tool.".into()))),
+        }
+    }
+
+    /// Closes the question of a call that nobody waits for any more.
+    pub(crate) fn drop_forsaken(&mut self, events: &UnboundedSender<Event>) {
+        if self.asking.as_ref().is_some_and(|(_, call, _)| call.reply.is_closed()) {
+            self.end_turn(events);
+        }
     }
 
     /// The next call, once the one before is done: an agent may send "open" and "read" at
     /// once and means them in this order.
     pub async fn next(&mut self) -> Option<Call> {
+        self.idle().await;
+        self.calls.recv().await
+    }
+
+    /// Waits until the call before is done.
+    pub(crate) async fn idle(&mut self) {
         while self.running.join_next().await.is_some() {}
         if self.asking.is_some() {
             std::future::pending::<()>().await;
         }
-        self.calls.recv().await
     }
 
     /// Runs a call, refuses it, or asks the person first.
@@ -195,6 +275,12 @@ impl Bridge {
         spec: &SessionSpec,
         events: &UnboundedSender<Event>,
     ) {
+        if call.reply.is_closed() {
+            return;
+        }
+        if let Some(lent) = spec.lent.as_ref().filter(|lent| lent.has(call.what.name())) {
+            return self.pass_on(call, lent.clone(), spec);
+        }
         if let (Some(hub), Use::Browser) = (&self.hub, call.what) {
             call.args = hub.settle_on(&self.session, call.args);
             call.site = hub.site(&self.session, &call.args);
@@ -203,7 +289,7 @@ impl Bridge {
             return self.handle_app(call, spec, events);
         }
         if let (Some(hub), Use::Android) = (&self.android, call.what) {
-            call.args = hub.settle_on(&self.session, &self.folder, call.args);
+            call.args = hub.settle_on(&self.session, &spec.cwd, call.args);
         }
         let action = call.args["action"].as_str().unwrap_or_default();
         let (looks, free, subject, title, detail) = match call.what {
@@ -234,7 +320,7 @@ impl Bridge {
                     browser::only_looks(action),
                     hub.is_free(&self.session, action, site),
                     format!("BrowserTab {site}"),
-                    format!("Use the browser on {site}?"),
+                    browser::question(site),
                     browser::told(&call.args),
                 )
             }
@@ -259,6 +345,9 @@ impl Bridge {
         if gate == Gate::Closed {
             rule = Some(Effect::Deny);
         }
+        if call.ask && rule != Some(Effect::Deny) {
+            rule = Some(Effect::Ask);
+        }
         if let (Gate::Ask(title), true) = (&gate, rule != Some(Effect::Deny)) {
             return self.ask(call, title.to_string(), String::new(), detail, events);
         }
@@ -272,6 +361,26 @@ impl Bridge {
             None if free => self.run(call),
             _ => self.ask(call, title, subject, detail, events),
         }
+    }
+
+    /// Has the computer of the person decide about it and do it.
+    fn pass_on(&mut self, call: Call, lent: Lent, spec: &SessionSpec) {
+        let (mode, tool) = (mode_of(spec), call.what.name());
+        let action = call.args["action"].as_str().unwrap_or_default();
+        let looks = lend::only_looks(tool, action);
+        let Call { args, mut reply, .. } = call;
+        if matches!(mode, Mode::Ask | Mode::Plan) && !looks {
+            let _ = reply.send(Err("Not allowed: you can only read right now.".into()));
+            return;
+        }
+        let want = Want::new(spec, mode, tool, &args, false);
+        self.lent = Some(self.running.spawn(async move {
+            let result = tokio::select! {
+                result = lent.act(want) => result,
+                _ = reply.closed() => return,
+            };
+            let _ = reply.send(result.map_err(|e| format!("{e:#}")));
+        }));
     }
 
     /// The same for a terminal app, where starting one is running a command.
@@ -350,7 +459,7 @@ impl Bridge {
         events: &UnboundedSender<Event>,
     ) {
         self.counter += 1;
-        let id = format!("own-{}", self.counter);
+        let id = format!("{}{}", self.mark, self.counter);
         let again = title == computer::AGAIN;
         let _ = events.send(Event::Request(Request {
             id: id.clone(),
@@ -376,6 +485,7 @@ impl Bridge {
                 site,
                 number,
                 mut reply,
+                ..
             } = call;
             let work = async {
                 match what {
@@ -449,6 +559,9 @@ impl Bridge {
 
     /// Nobody waits for these answers any more.
     pub fn end_turn(&mut self, events: &UnboundedSender<Event>) {
+        if let Some(lent) = self.lent.take() {
+            lent.abort();
+        }
         if let Some((id, ..)) = self.asking.take() {
             let _ = events.send(Event::RequestClosed { id });
         }
@@ -509,6 +622,7 @@ async fn serve(stream: TcpStream, secret: String, tools: Arc<Value>, calls: Unbo
                     args: params["arguments"].clone(),
                     site: String::new(),
                     number: 0,
+                    ask: false,
                     reply,
                 });
                 let (answers, key) = (answers.clone(), id.to_string());
