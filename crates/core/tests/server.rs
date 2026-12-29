@@ -793,7 +793,16 @@ fn a_newer_server_takes_over(mut desk: Desk) {
     let old = home.join("older-server");
     std::fs::copy(env!("CARGO_BIN_EXE_debil-server"), &old).unwrap();
     let mut old = std::process::Command::new(old);
-    let mut old = old.arg("daemon").env("HOME", &home).spawn().unwrap();
+    old.arg("daemon").env("HOME", &home);
+    // A program that another test starts at this moment may still hold the file that was written.
+    let mut old = loop {
+        match old.spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            started => break started.unwrap(),
+        }
+    };
     let socket = desk.kept.with_file_name("socket");
     desk.until("the older one", |_| socket.exists());
     let id = desk.create("one");
