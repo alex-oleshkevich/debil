@@ -901,6 +901,7 @@ impl Model {
             memory_file: PathBuf::new(),
             browser: None,
             computer: None,
+            lent: None,
             debugger: None,
             terminal_app: None,
             android: None,
@@ -1160,7 +1161,12 @@ impl Model {
         match told {
             // Whoever asked has it already, and the way to a server is known by the client.
             Told::Answer(..) => return,
-            Told::Start(_) | Told::There(..) => {}
+            Told::Start(_) | Told::There(..) | Told::Want(..) | Told::Unwant(_) => {}
+            Told::Asks(id, requests) => {
+                if let Some(session) = self.sessions.find_mut(&id) {
+                    session.asks_here(requests);
+                }
+            }
             Told::Link(host, Link::Away(why)) => {
                 let refused = self.refused.entry(host).or_default();
                 if !refused.contains(&why) {

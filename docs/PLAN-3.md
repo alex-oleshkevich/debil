@@ -93,6 +93,8 @@ Each part has a `Hub` already, which the window and the agent share. It moves in
    person, with the same questions and rules as for a local session. With no window the agent is told so and goes on without them. Of several
    windows the one that sent the last message is asked. The browser sees `localhost` of the server through the ports that are passed on already.
 
+Whether an agent there may do that is decided and asked on the computer of the person. A server that somebody has taken over could claim any answer.
+
 The server counts as needed while tests, a debugger or a terminal app run. An open terminal alone keeps it for a day.
 
 ## Step 5 in detail

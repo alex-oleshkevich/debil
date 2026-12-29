@@ -4,6 +4,7 @@
 
 use alacritty_terminal::grid::Dimensions as _;
 use debil_core::calls::Bytes;
+use debil_core::computer::{self, Computer};
 use debil_core::config::{Agent, Backend};
 use debil_core::debug;
 use debil_core::event::{Answer, Body, Event, Item, Level, Mode, Prompt, TurnEnd};
@@ -22,6 +23,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -86,6 +88,7 @@ fn main() {
         ("tests_run_where_the_folder_is", tests_run_where_the_folder_is),
         ("a_terminal_app_runs_where_the_session_is", a_terminal_app_runs_where_the_session_is),
         ("breakpoints_are_kept_where_the_file_is", breakpoints_are_kept_where_the_file_is),
+        ("an_agent_uses_the_computer_of_the_person", an_agent_uses_the_computer_of_the_person),
     ];
     let far: &[Test] = &[
         ("agents_go_on_without_a_connection", agents_go_on_without_a_connection),
@@ -94,6 +97,7 @@ fn main() {
         ("a_terminal_app_goes_on_without_a_connection", a_terminal_app_goes_on_without_a_connection),
         ("a_terminal_stays_on_the_server", a_terminal_stays_on_the_server),
         ("breakpoints_wait_for_the_connection", breakpoints_wait_for_the_connection),
+        ("the_computer_of_the_person_may_be_gone", the_computer_of_the_person_may_be_gone),
         ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
         ("two_windows_see_the_same", two_windows_see_the_same),
         ("a_key_is_only_sent_where_its_agent_is_used", a_key_is_only_sent_where_its_agent_is_used),
@@ -195,6 +199,7 @@ fn talk(mut stream: TcpStream, says: &Mutex<Receiver<&str>>, tell: &Sender<Strin
     let call = match answer.split_once(' ') {
         Some(("$", command)) => Some(("bash", serde_json::json!({"command": command}).to_string())),
         Some(("app", args)) => Some((tui::NAME, args.to_owned())),
+        Some(("computer", args)) => Some((computer::NAME, args.to_owned())),
         _ => None,
     };
     match call {
@@ -212,6 +217,35 @@ fn talk(mut stream: TcpStream, says: &Mutex<Receiver<&str>>, tell: &Sender<Strin
         }
     }
     let _ = write!(stream, "data: [DONE]\n\n");
+}
+
+/// A screen that nobody has to look at.
+struct Pretend;
+
+impl computer::Desktop for Pretend {
+    fn act(&self, args: &serde_json::Value, stop: &AtomicBool) -> anyhow::Result<(String, Option<String>)> {
+        // It types into this file until somebody stops it.
+        if let Some(file) = args["text"].as_str() {
+            std::fs::write(file, "")?;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::fs::remove_file(file)?;
+        }
+        Ok((format!("did {}", args["action"].as_str().unwrap()), None))
+    }
+
+    fn is_taken_over(&self) -> bool {
+        false
+    }
+
+    fn typed_command(&self, _: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    fn how_to_stop(&self) -> &'static str {
+        "Press Escape."
+    }
 }
 
 type Answered = tokio::sync::oneshot::Receiver<Result<String, String>>;
@@ -260,6 +294,9 @@ fn open(root: &Path, way: Way) -> (Client, UnboundedReceiver<Told>, Arc<Runtime>
     let mut runtime = Runtime::new();
     runtime.terminal_app = Some(tui::Hub::new());
     runtime.debugger = Some(debug::Hub::new(root.join("breakpoints.json")));
+    let computer = Computer::new(Arc::new(Pretend));
+    computer.switch(true);
+    runtime.computer = Some(computer);
     let runtime = Arc::new(runtime);
     // Threads of the one before may still be at their end.
     let start = Instant::now();
@@ -388,6 +425,12 @@ impl Desk {
             Told::Shell(name, piece) => self.shells.take(&name, piece.map(|piece| *piece)),
             Told::Debug(piece) => self.debug.take(*piece),
             Told::App(id, piece) => self.apps.take(&id, piece.map(|piece| *piece)),
+            Told::Asks(id, requests) => {
+                if let Some(copy) = self.sessions.get_mut(&id) {
+                    copy.asks_here(requests);
+                }
+            }
+            Told::Want(..) | Told::Unwant(_) => panic!("the client takes care of it"),
             Told::Spaces(_) | Told::Automations(_) | Told::Link(..) => {}
             Told::There(..) => panic!("the client tells it as if it were from here"),
         }
@@ -669,6 +712,99 @@ fn a_question_is_answered_by_the_copy(mut desk: Desk) {
         if text == "1 file was put back." && undo.len() == 1);
     desk.until("the way back", |d| d.news.iter().any(put));
     assert!(!desk.real.join("made").exists());
+}
+
+const SEE: &str = r#"computer {"action":"screenshot"}"#;
+const CLICK: &str = r#"computer {"action":"click","x":1,"y":1}"#;
+
+fn answer(desk: &mut Desk, id: &str, answer: Answer, remember: Remember) {
+    desk.until("the question", |d| !d.sessions[id].requests.is_empty());
+    let request = desk.sessions[id].requests[0].id.clone();
+    desk.to(id, Do::Answer { request, answer, remember });
+    desk.until("the end of the question", |d| d.sessions[id].requests.is_empty());
+}
+
+fn an_agent_uses_the_computer_of_the_person(mut desk: Desk) {
+    // The setup comes before anything else, and so does what this computer offers.
+    let id = desk.create("Look at it");
+    desk.mock.say.send(SEE).unwrap();
+    desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
+    let request = desk.sessions[&id].requests[0].clone();
+    assert_eq!(request.title, computer::QUESTION);
+    assert_eq!(request.id.starts_with("here-"), desk.way == Way::Far, "{}", request.id);
+    desk.until("the news", |d| d.news.contains(&News::Attention(id.clone())));
+    let no = Answer::Deny { feedback: Some("not now".into()) };
+    answer(&mut desk, &id, no, Remember::Once);
+    desk.mock.say.send(SEE).unwrap();
+    answer(&mut desk, &id, Answer::Allow { command: None }, Remember::Session);
+    // Nobody is asked a second time.
+    desk.mock.say.send(CLICK).unwrap();
+    desk.mock.say.send("Done").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    let last = desk.mock.asked.try_iter().last().unwrap();
+    for part in ["declined this and said: not now", "did screenshot", "did click"] {
+        assert!(last.contains(part), "{part}: {last}");
+    }
+
+    // A question goes with the turn that led to it, and so does what is under way.
+    let other = desk.create("Once more");
+    desk.mock.say.send(SEE).unwrap();
+    desk.until("the question", |d| !d.sessions[&other].requests.is_empty());
+    desk.to(&other, Do::Stop);
+    desk.until("no question", |d| d.sessions[&other].requests.is_empty() && d.ended(&other) == 1);
+    let computer = desk.runtime.computer.clone().unwrap();
+    desk.submit(&id, "Type", When::Next);
+    let file = desk.root.join("typed");
+    let kind = serde_json::json!({"action": "type", "text": file});
+    desk.mock.say.send(format!("computer {kind}").leak()).unwrap();
+    desk.until("the agent at work", |_| file.exists());
+    assert_eq!(computer.user().as_ref(), Some(&id));
+    desk.to(&id, Do::Stop);
+    desk.until("the end of it", |d| d.ended(&id) == 2 && !file.exists());
+
+    // Whoever chose this here is not asked.
+    let new = NewSession { mode: Mode::Bypass, ..desk.draft() };
+    let bold = desk.ask(Ask::Create(Box::new(new), "Go".into())).unwrap();
+    desk.show(&bold);
+    computer.stop();
+    desk.mock.say.send(CLICK).unwrap();
+    desk.mock.say.send("Done").unwrap();
+    desk.until("the end", |d| d.ended(&bold) == 1);
+    assert!(desk.mock.asked.try_iter().last().unwrap().contains("did click"));
+}
+
+fn the_computer_of_the_person_may_be_gone(mut desk: Desk) {
+    let id = desk.create("Look at it");
+    desk.mock.say.send(SEE).unwrap();
+    desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
+    desk.cut();
+    // Nobody can answer it now, and nobody waits for that.
+    desk.until("no question", |d| d.sessions[&id].requests.is_empty());
+    desk.mock.say.send(SEE).unwrap();
+    desk.mock.say.send("Then without it").unwrap();
+    let told = |text: &str| while !desk.mock.asked.recv_timeout(PATIENCE).unwrap().contains(text) {};
+    told("was lost meanwhile");
+    told("not connected right now");
+    desk.back();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    desk.submit(&id, "Again", When::Next);
+    desk.mock.say.send(SEE).unwrap();
+    answer(&mut desk, &id, Answer::Allow { command: None }, Remember::Once);
+    desk.mock.say.send("Done").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 2);
+    assert!(desk.mock.asked.try_iter().last().unwrap().contains("did screenshot"));
+
+    // Another window that the person has not used is not asked.
+    let mut other = from_elsewhere(&desk);
+    let host = other.host.clone().unwrap();
+    other.client.meet(&host);
+    other.until("the session", |d| d.sessions.contains_key(&id));
+    desk.submit(&id, "And now", When::Next);
+    desk.mock.say.send(SEE).unwrap();
+    desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
+    let begun = |d: &Desk| d.sessions[&id].is_running();
+    other.until("the turn", begun);
+    assert!(other.sessions[&id].requests.is_empty());
 }
 
 fn copies_side_chats_and_the_end_of_them(mut desk: Desk) {

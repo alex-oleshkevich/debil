@@ -24,6 +24,7 @@ pub fn spec(mut spec: SessionSpec, model: Option<String>) -> SessionSpec {
     spec.browser = None;
     spec.android = None;
     spec.computer = None;
+    spec.lent = None;
     spec.bridge = None;
     spec.short = true;
     let id = uuid::Uuid::new_v4();

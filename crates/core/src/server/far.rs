@@ -164,6 +164,7 @@ impl Far for Told {
             Told::Tests(piece) => Told::Tests(piece.at(host)),
             Told::Shell(name, piece) => Told::Shell(named(name, host), piece),
             Told::Debug(piece) => Told::Debug(Box::new(piece.at(host))),
+            Told::Want(number, want) => Told::Want(number, Box::new(want.at(host))),
             other => other,
         }
     }

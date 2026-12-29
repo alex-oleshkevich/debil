@@ -21,7 +21,8 @@ pub use turns::{plans, wants_long_plan};
 use crate::automation::Automation;
 use crate::config::Agent;
 use crate::doings::{Doing, Doings};
-use crate::event::{Answer, Level, Mode, ModelInfo, Prompt};
+use crate::event::{Answer, Level, Mode, ModelInfo, Prompt, Request};
+use crate::lend::{Gave, Want};
 use crate::rules::RuleStore;
 use crate::runtime::Runtime;
 use crate::session::{Remember, Session, Update, When, workspace_name};
@@ -283,6 +284,10 @@ pub enum Ask {
     /// The terminal of a person with this name, which belongs to a session or a folder. To start
     /// one that runs already is to look at it.
     Shell(PathBuf, String, App),
+    /// The tools for agents that work on the computer of this window now.
+    Offer(Vec<String>),
+    /// What came of what an agent wanted there.
+    Gave(u64, Gave),
     /// Something about the debugger of a folder, or the breakpoints of a file.
     Debug(PathBuf, Box<debug::Wish>),
 }
@@ -357,6 +362,12 @@ pub enum Told {
     App(String, Option<Box<tui::Piece>>),
     Shell(String, Option<Box<tui::Piece>>),
     Debug(Box<debug::Piece>),
+    /// An agent wants something done on the computer of the person.
+    Want(u64, Box<Want>),
+    /// It does not any more.
+    Unwant(u64),
+    /// What this app asks the person about a session of another computer.
+    Asks(String, Vec<Request>),
     /// Whatever ran on this computer before has ended, and what is told next runs there now.
     Anew(Host),
     /// What came of the request with this number.
@@ -517,7 +528,12 @@ pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
         match next {
             None | Some(Heard::End) => break,
             Some(Heard::Came(window, open, out)) => server.welcome(window, open, out),
-            Some(Heard::Left(window)) => drop(server.windows.remove(&window)),
+            Some(Heard::Left(window)) => {
+                server.windows.remove(&window);
+                if let Some(person) = &server.runtime.person {
+                    person.left(window);
+                }
+            }
             Some(Heard::Connected(true)) => server.connections += 1,
             Some(Heard::Connected(false)) => server.connections -= 1,
             Some(Heard::Needed(answer)) => drop(answer.send(server.is_busy() || server.has_shells())),
@@ -683,6 +699,9 @@ impl Server {
         for (_, told) in self.kept.extract_if(.., mine) {
             let _ = out.send(told);
         }
+        if let Some(person) = &self.runtime.person {
+            person.came(window, out.clone());
+        }
         self.windows.insert(
             window,
             Window {
@@ -811,7 +830,27 @@ impl Server {
     }
 
     fn hear(&mut self, window: u64, ask: Ask, reply: Reply) {
+        if let Some(person) = &self.runtime.person {
+            use Do::{Answer, Implement, SendNow, Submit};
+            match &ask {
+                Ask::To(id, Submit { .. } | SendNow(_) | Answer { .. } | Implement) => {
+                    person.spoke(window, Some(id));
+                }
+                Ask::Create(..) => person.spoke(window, None),
+                _ => {}
+            }
+        }
         match ask {
+            Ask::Offer(tools) => {
+                if let Some(person) = &self.runtime.person {
+                    person.offer(window, tools);
+                }
+            }
+            Ask::Gave(number, gave) => {
+                if let Some(person) = &self.runtime.person {
+                    person.gave(window, number, gave);
+                }
+            }
             Ask::Setup(mut setup) => {
                 // Another computer only sends the keys that it needs here. An empty one is gone.
                 if self.windows.get(&window).is_some_and(|w| w.open.is_some()) {
@@ -837,7 +876,12 @@ impl Server {
             }
             Ask::To(id, what) => self.act(&id, what, reply),
             Ask::Create(new, prompt) => {
-                self.create(*new, prompt, |this, created| reply.give(this, created))
+                self.create(*new, prompt, move |this, created| {
+                    if let (Some(person), Ok(id)) = (&this.runtime.person, &created) {
+                        person.spoke(window, Some(id));
+                    }
+                    reply.give(this, created)
+                })
             }
             Ask::Renew(agent) => self.renew(&agent),
             Ask::CloseIdle => {

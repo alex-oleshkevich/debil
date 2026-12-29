@@ -559,6 +559,8 @@ pub fn is_local(site: &str) -> bool {
     matches!(site, "localhost" | "127.0.0.1" | "[::1]" | "about:") || site.ends_with(".localhost")
 }
 
+pub const NAME: &str = "browser";
+
 /// Actions that cannot change anything on the page.
 pub fn only_looks(action: &str) -> bool {
     matches!(

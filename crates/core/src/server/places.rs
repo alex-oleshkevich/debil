@@ -392,6 +392,9 @@ impl Server {
         if let Some(hub) = &self.runtime.android {
             hub.leave(id);
         }
+        if let Some(person) = &self.runtime.person {
+            person.forget(id);
+        }
         if let Some(hub) = self.runtime.browser.clone() {
             let id = id.to_owned();
             drop(self.runtime.run(move || async move { hub.close_session(&id).await }));

@@ -213,6 +213,7 @@ impl Start {
             terminal_app: None,
             android: None,
             computer: None,
+            lent: None,
             logins,
             bridge: None,
         }

@@ -1,6 +1,7 @@
 //! The side of the window: the ways to the server in this process and to those on other
 //! computers. Whoever asks need not know where a session is.
 
+mod guests;
 mod there;
 
 use super::*;
@@ -12,6 +13,7 @@ use serde::de::DeserializeOwned;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::mpsc;
+use guests::{Guests, Hands};
 use there::{Lender, There, To};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -51,6 +53,9 @@ pub struct Client {
     spaces: RefCell<Vec<Space>>,
     automations: RefCell<Vec<Automation>>,
     far: RefCell<BTreeMap<Host, Known>>,
+    guests: Guests,
+    /// The sessions of this computer.
+    own: RefCell<HashSet<String>>,
     /// Sessions that are kept here though they work on another computer.
     old: RefCell<HashMap<String, Old>>,
     moving: RefCell<HashMap<String, Moving>>,
@@ -96,11 +101,14 @@ impl Client {
         let (here, heard) = unbounded_channel();
         let (say, told) = unbounded_channel();
         let (done, saved) = mpsc::channel();
+        let hands = Hands::of(&parts.runtime);
         let lender = Arc::new(Lender {
             store: parts.store.clone(),
             rules: parts.rules.clone(),
             logins: parts.runtime.logins.clone(),
+            hands: hands.clone(),
         });
+        let guests = Guests::new(hands, parts.rules.clone(), &parts.runtime, say.clone());
         let (own, asks) = (say.clone(), here.clone());
         start(parts, heard, move || {
             let out = if lines { as_json(own) } else { own };
@@ -120,6 +128,8 @@ impl Client {
             spaces: RefCell::default(),
             automations: RefCell::default(),
             far: RefCell::default(),
+            guests,
+            own: RefCell::default(),
             old: RefCell::default(),
             moving: RefCell::default(),
             stay: RefCell::default(),
@@ -175,6 +185,7 @@ impl Client {
         if let Some(known) = self.far.borrow_mut().remove(host) {
             let _ = known.to.send(To::Forget);
             for id in known.sessions {
+                self.guests.leave(&id);
                 let _ = self.say.send(Told::Gone(id));
             }
         }
@@ -228,6 +239,7 @@ impl Client {
             // These are only sent to the one they are for.
             Ask::Pack(_) | Ask::Adopt(_) | Ask::Moved(_) => Way::Here,
             Ask::BringSpace(_) | Ask::LeaveSpaces(_) => Way::Here,
+            Ask::Offer(_) | Ask::Gave(..) => Way::Here,
             Ask::Wrote(path) => server_of(path).map_or(Way::Here, Way::Both),
         }
     }
@@ -258,6 +270,14 @@ impl Client {
             return moving.held.push((number, wants, ask));
         }
         let way = self.way(&ask);
+        if let (Way::There(_), Ask::To(id, what)) = (&way, &ask)
+            && self.is_for_guests(id, what)
+        {
+            if wants {
+                let _ = self.say.send(Told::Answer(number, Ok(String::new())));
+            }
+            return;
+        }
         if let Way::There(host) | Way::Both(host) = &way {
             self.meet(host);
         }
@@ -283,6 +303,21 @@ impl Client {
                 let _ = self.here.send(Heard::Ask(OWN, number, ask));
             }
         }
+    }
+
+    /// What the person does with a session of another computer may be about what its agent does
+    /// here. True if it is about nothing else.
+    fn is_for_guests(&self, id: &str, what: &Do) -> bool {
+        match what {
+            Do::Answer { request, answer, remember } => {
+                self.guests.spoke(id, false);
+                return self.guests.answer(id, request, answer, *remember);
+            }
+            Do::Submit { .. } => self.guests.spoke(id, true),
+            Do::Done(true) | Do::Delete => self.guests.leave(id),
+            _ => {}
+        }
+        false
     }
 
     /// An automation runs where its folder is, which may be another one than before.
@@ -352,7 +387,10 @@ impl Client {
                         self.bring_automations(&host);
                         self.bring_sessions(&host);
                     }
-                    Link::Away(_) => self.give_up(&host),
+                    Link::Away(_) => {
+                        self.guests.lost(&host);
+                        self.give_up(&host);
+                    }
                     Link::Connecting => {}
                 }
                 vec![Told::Link(host, link)]
@@ -365,7 +403,10 @@ impl Client {
                         return vec![];
                     }
                     Told::Session { update, .. } => self.note(update),
-                    Told::Gone(id) => drop(self.old.borrow_mut().remove(id)),
+                    Told::Gone(id) => {
+                        self.own.borrow_mut().remove(id);
+                        self.old.borrow_mut().remove(id);
+                    }
                     Told::News(News::Ended(id)) => self.move_after(id),
                     _ => {}
                 }
@@ -385,7 +426,10 @@ impl Client {
                 let agent = agent.into();
                 old.insert(update.session.clone(), Old { agent, dir, loaded })
             }
-            None => old.remove(&update.session),
+            None => {
+                self.own.borrow_mut().insert(update.session.clone());
+                old.remove(&update.session)
+            }
         };
     }
 
@@ -529,7 +573,24 @@ impl Client {
         };
         match told {
             // These are only said on this computer.
-            Told::There(..) | Told::Link(..) | Told::Anew(_) | Told::WantsKey(..) => return vec![],
+            Told::There(..) | Told::Link(..) | Told::Anew(_) => return vec![],
+            Told::WantsKey(..) | Told::Asks(..) => return vec![],
+            Told::Want(number, want) => {
+                // No server gets what the agent of another session may do.
+                let id = &want.session;
+                let mine = known.sessions.contains(id) && !self.own.borrow().contains(id);
+                let back = known.to.clone();
+                let others = far.iter().any(|(other, known)| other != host && known.sessions.contains(id));
+                match mine && !others {
+                    true => self.guests.want(host, number, want, back),
+                    false => drop(back.send(To::Gave(number, Err("There is no such session.".into())))),
+                }
+                return vec![];
+            }
+            Told::Unwant(number) => {
+                self.guests.unwant(host, number);
+                return vec![];
+            }
             Told::Start(start) => {
                 let now = start.sessions.iter().map(|s| s.session.clone()).collect();
                 let old = std::mem::replace(&mut known.sessions, now);
@@ -580,6 +641,7 @@ impl Client {
             }
             Told::Gone(ref id) => {
                 known.sessions.remove(id);
+                self.guests.leave(id);
             }
             _ => {}
         }

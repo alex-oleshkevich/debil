@@ -65,6 +65,8 @@ pub struct Runtime {
     pub android: Option<Arc<crate::android::Hub>>,
     /// Given to sessions while the person lets agents use this computer.
     pub computer: Option<Arc<Computer>>,
+    /// The windows that are connected, on a server.
+    pub person: Option<Arc<crate::lend::Person>>,
     pub logins: Arc<Logins>,
     /// Sign-ins that were renewed or are of no use any more, for whoever stores them.
     pub renewed: Option<UnboundedReceiver<Change>>,
@@ -119,6 +121,7 @@ impl Runtime {
             shells: None,
             android: None,
             computer: None,
+            person: None,
             logins,
             renewed: Some(renewed),
             jobs: Mutex::new(Some(jobs)),
@@ -218,7 +221,7 @@ async fn supervise(
     let (inner_tx, inner_rx) = unbounded_channel();
     let (event_tx, mut event_rx) = unbounded_channel();
     let mut bridge = Bridge::open(&spec).await;
-    spec.bridge = bridge.as_ref().map(|b| b.server.clone());
+    spec.bridge = bridge.as_ref().and_then(|b| b.server.clone());
     let agent = {
         let spec = spec.clone();
         let io = Io {

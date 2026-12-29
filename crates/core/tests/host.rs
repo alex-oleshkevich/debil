@@ -188,6 +188,7 @@ fn works_in_a_folder_on_another_computer() {
         terminal_app: None,
         android: None,
         computer: None,
+        lent: None,
         logins: Logins::new().0,
         bridge: None,
     };

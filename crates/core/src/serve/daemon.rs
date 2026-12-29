@@ -97,6 +97,7 @@ pub fn daemon() -> Result<()> {
     runtime.terminal_app = Some(crate::tui::Hub::new());
     runtime.shells = Some(crate::tui::Hub::with(crate::tui::SHELL_HISTORY));
     runtime.debugger = Some(crate::debug::Hub::new(home.join("breakpoints.json")));
+    runtime.person = Some(Arc::default());
     let runtime = Arc::new(runtime);
     let rules = Arc::new(RuleStore::load(home.join("rules.json")));
     std::thread::spawn(|| forget_pictures(&data_dir().join("pictures")));

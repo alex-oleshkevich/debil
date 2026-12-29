@@ -29,6 +29,8 @@ pub(super) enum To {
     Connect,
     /// The person lets this agent work there with its key.
     Allow(String),
+    /// What came of what an agent there wanted here.
+    Gave(u64, crate::lend::Gave),
     Forget,
     Quit(mpsc::Sender<()>),
 }
@@ -38,6 +40,7 @@ pub(super) struct Lender {
     pub store: Arc<Store>,
     pub rules: Arc<RuleStore>,
     pub logins: Arc<Logins>,
+    pub hands: Hands,
 }
 
 /// What is kept here of another computer, for the list of sessions.
@@ -48,6 +51,9 @@ struct Page {
     /// Agents the person told to work there. Only their keys are sent, whatever the server says.
     #[serde(default)]
     agents: BTreeSet<String>,
+    /// Sessions that the person told here not to ask. The server could say so of any.
+    #[serde(default)]
+    bypass: BTreeSet<String>,
 }
 
 impl Lender {
@@ -167,6 +173,10 @@ pub(super) struct There {
     spaces: Vec<Space>,
     automations: Vec<Automation>,
     agents: BTreeSet<String>,
+    bypass: BTreeSet<String>,
+    /// Requests for new sessions that need not ask.
+    bold: HashSet<u64>,
+    offered: Option<Vec<String>>,
     /// Those of them that were told to work since it is connected.
     keys: HashSet<String>,
     lent: Option<Lent>,
@@ -209,6 +219,9 @@ impl There {
                 spaces: vec![],
                 automations: vec![],
                 agents: BTreeSet::new(),
+                bypass: BTreeSet::new(),
+                bold: HashSet::new(),
+                offered: None,
                 keys: HashSet::new(),
                 lent: None,
                 logins: HashMap::new(),
@@ -250,6 +263,11 @@ impl There {
                     }
                 }
                 Ok(To::Allow(agent)) => self.allow(agent),
+                Ok(To::Gave(number, gave)) => {
+                    if self.joined {
+                        self.send(0, false, Ask::Gave(number, gave));
+                    }
+                }
                 Ok(To::Forget) => {
                     let _ = std::fs::remove_file(self.lender.file(&self.host));
                     return;
@@ -288,6 +306,7 @@ impl There {
             return;
         };
         self.agents = page.agents;
+        self.bypass = page.bypass;
         self.note_start(&page.start);
         self.changed = false;
         self.told(Told::Start(page.start));
@@ -338,8 +357,8 @@ impl There {
             return;
         }
         let host = self.host.clone();
-        let agents = self.agents.clone();
-        if let Err(error) = write_json(&file, &Page { host, start, agents }) {
+        let (agents, bypass) = (self.agents.clone(), self.bypass.clone());
+        if let Err(error) = write_json(&file, &Page { host, start, agents, bypass }) {
             log::error!("{}: {error:#}", file.display());
         }
     }
@@ -358,6 +377,7 @@ impl There {
                 self.joined = false;
                 self.keys.clear();
                 self.lent = None;
+                self.offered = None;
                 self.logins.clear();
                 let (number, me) = (self.links, self.me.clone());
                 link.listen(move |up| drop(me.send(To::Up(number, up))));
@@ -455,7 +475,13 @@ impl There {
                 self.waiting.retain(|w| w.number != number);
             }
             Up::Told { told } => {
-                let told = told.at(&self.host);
+                let mut told = told.at(&self.host);
+                if let Told::Want(_, want) = &mut told
+                    && want.mode == Mode::Bypass
+                    && !self.bypass.contains(&want.session)
+                {
+                    want.mode = Mode::Code;
+                }
                 match &told {
                     Told::Start(start) => self.note_start(start),
                     Told::Session { update, .. } => self.note(update),
@@ -463,6 +489,7 @@ impl There {
                         self.sessions.remove(id);
                         self.order.retain(|known| known != id);
                         self.open.remove(id);
+                        self.bypass.remove(id);
                         self.changed = true;
                     }
                     Told::Spaces(spaces) => {
@@ -473,8 +500,12 @@ impl There {
                         self.automations = jobs.clone();
                         self.changed = true;
                     }
-                    Told::Answer(number, _) => {
+                    Told::Answer(number, answer) => {
                         self.expected.remove(number);
+                        if let (true, Ok(id)) = (self.bold.remove(number), answer) {
+                            self.bypass.insert(id.clone());
+                            self.changed = true;
+                        }
                     }
                     _ => {}
                 }
@@ -503,6 +534,16 @@ impl There {
                 return;
             }
             Ask::To(id, Do::Open) => drop(self.open.insert(id.clone())),
+            Ask::To(id, Do::Mode(mode)) => {
+                match mode {
+                    Mode::Bypass => self.bypass.insert(id.clone()),
+                    _ => self.bypass.remove(id),
+                };
+                self.changed = true;
+            }
+            Ask::Create(new, _) if wants && new.mode == Mode::Bypass => {
+                self.bold.insert(number);
+            }
             _ => {}
         }
         let waiting = Waiting {
@@ -676,6 +717,11 @@ impl There {
 
     /// Sends rules and trusted folders if they are not what the server has.
     fn lend(&mut self) {
+        let offered = Some(self.lender.hands.tools());
+        if self.joined && self.offered != offered {
+            self.offered = offered.clone();
+            self.send(0, false, Ask::Offer(offered.unwrap_or_default()));
+        }
         let Some(link) = self.link.as_ref().filter(|_| self.joined) else {
             return;
         };
