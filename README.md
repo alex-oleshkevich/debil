@@ -126,6 +126,20 @@ cargo test                                  # unit tests and all four protocols 
 cargo clippy --all-targets -- -D warnings
 ```
 
+GitHub does both for every change, on Linux (x86_64) and macOS (Apple silicon).
+
+## Releases
+
+A tag such as `v0.1.0`, the same as the version in `Cargo.toml`, builds [a release](https://github.com/alex-oleshkevich/debil/releases) for both
+systems, with `debil-server-x86_64` for remote servers. The Linux program needs glibc 2.39 or newer.
+GitHub signs where the files came from, and `gh` 2.49 or newer checks it:
+
+```sh
+gh attestation verify debil-*.tar.gz --repo alex-oleshkevich/debil
+```
+
+The macOS program is not signed by Apple. After a download with a browser, `xattr -d com.apple.quarantine debil` lets it start.
+
 ## Keys
 
 They follow Zed. All of them can be changed under Settings, Keyboard shortcuts. Use Cmd instead of Ctrl on macOS.
@@ -231,7 +245,8 @@ What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs
 **Not proven**
 
 - Codex with a real model. It ran against a mock model server.
-- macOS and Windows. Nothing was compiled for them.
+- macOS. GitHub builds it and runs the tests there, but nobody has used the window. See
+  [what is known](docs/issues/macos-windows.md). Nothing was compiled for Windows.
 - Remote servers far away or on a slow line, a laptop that sleeps, and arm64. A container on the same computer was used.
 - On Wayland: a click on a notification, dropping files, input methods.
 - Dictation with a real microphone and with the larger model.

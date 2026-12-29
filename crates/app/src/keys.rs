@@ -292,6 +292,15 @@ pub fn label(name: &str) -> &str {
     found.map_or(name, |(label, _)| label)
 }
 
+/// The keys of a test, with Cmd on macOS as in `cmd!`.
+#[cfg(test)]
+pub fn pressed(keys: &str) -> String {
+    match cfg!(target_os = "macos") {
+        true => keys.replace("ctrl-", "cmd-"),
+        false => keys.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -282,6 +282,7 @@ fn main() {
 
 struct Run {
     handle: Handle,
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     runtime: Runtime,
     rules: Arc<RuleStore>,
     dir: tempfile::TempDir,
@@ -1345,7 +1346,7 @@ fn openai_terminal_app_in_smart_mode() {
             spec.terminal_app = Some(debil_core::tui::Hub::new());
         });
         run.prompt("go");
-        if level != sandbox::Level::Off {
+        if level != sandbox::Level::Off && sandbox::blocks_all() {
             let request = run.request();
             assert_eq!(request.title, "Run this command?");
             run.allow(&request.id);
@@ -1660,7 +1661,12 @@ fn openai_commands_in_a_sandbox() {
     agent.sandbox = sandbox::Level::Offline;
     let mut run = start(agent, |_| {});
     run.prompt("write");
-    // The first one did not ask.
+    if !sandbox::blocks_all() {
+        let request = run.request();
+        assert_eq!(request.title, "Run this command?", "something can still be sent away");
+        run.allow(&request.id);
+    }
+    // Where the kernel blocks everything, the first one did not ask.
     let request = run.request();
     assert_eq!(request.title, "Run this command outside the sandbox?");
     let place = run.dir.path().to_owned();

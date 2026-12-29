@@ -12,9 +12,57 @@ also plays the reviewer of Smart, and a small agent over ACP. The folder had a p
 | A page at `[::1]` | "Always allow" is saved, and the next page there is not asked about | the app started again: the rules can be read. Another address still asks |
 | The whole folder | "Always allow" is saved as `Read(**)`, and a file in it is not asked about | `/etc/passwd` still asks |
 
-Found and fixed, but not seen in the window yet: the question about the folder itself was "Read ?", and its menu spoke of "this file".
+Found and fixed: the question about the folder itself was "Read ?", and its menu spoke of "this file".
 
 **Not tried in the window:** Smart with a real model, rules for a folder on a server, macOS.
+
+## The new window: one column, tabs and splits, 28 and 29 December 2026
+
+What was agreed on in [mockups/zed](mockups/zed). The real window under Xvfb with a software renderer, release builds, injected mouse and keyboard, a
+scripted model.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Panels | a tab dragged to a side, Ctrl+\ to split, the terminal, the tests and the debugger below | the app started again: the same arrangement is back |
+| Files | a tab for each, beside the conversation or another file; the list on the left shows the one in front | closed with unsaved text: it asks first, and saves |
+| Left column | sessions, files and search, one at a time or none | |
+| Debugger | debugpy downloaded after a yes, a breakpoint, a step, an expression, the output | an error that nobody catches, in a file whose tab was closed: it opens at the line |
+| Tests | unittest: the tree and the output | |
+| Terminal apps | 13 scenarios of an agent, Claude and Codex, 63 combinations of keys | the program crashes while the agent types |
+| Android | the tab with a stand-in for the emulator, and the note about a crash in a panel 320 pixels wide | |
+| A folder on a server | connect, an agent that works there, its changes, a terminal, a file in a tab of its own at the first click | the connection cut while a command waits to be allowed, "Connect", then allowed; a click on a file without a connection: it says why; the app started without the server |
+| Narrow conversation | rows without room wrap | the narrowest there is |
+| Themes | light and dark | |
+
+Speed, processor time of the main thread for 120 keys, before the files got tabs of their own and after: 2.1 and 2.1 seconds in the message box, 2.5
+and 2.2 in a file.
+
+Found and fixed: "Worked for…", the buttons above the message box and the line about a lost connection were cut in a narrow conversation. The first
+click on a file that an agent named did nothing when the file is on a server.
+
+**Not tried in the window:** a graphics card, a debugger or tests on a server. In panels narrower than about 190 pixels "Mark as seen" below a file is
+still cut.
+
+## The emulator tab with a real Android, 29 December 2026
+
+Until now the tab had only been seen with a stand-in for the emulator. This time debil itself started the emulator of the Android SDK (37.3, Android
+16) in a container with `/dev/kvm`. The real window under Xvfb, injected mouse and keyboard, a scripted model. What Android got was read from Android:
+`getevent`, `dumpsys`, `uiautomator`.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Start and stop | from the list, with the live screen while Android starts | an emulator that hangs at the start: Stop ends it in half a minute |
+| Mouse | press, drag, the same on a device that lies on its side | |
+| Keyboard | letters, Backspace, Enter, Delete, arrows, Home, End, Page Up and Down, Escape, a letter that is not on a US keyboard | |
+| Log and crashes | the log of all apps, real crashes and apps that do not respond | |
+| Agent | asks first, starts an app, reads the screen, presses by name, takes a picture | the person takes the screen over: the agent waits, and goes on after "Hand back" |
+
+Found and fixed: on a device without a hardware keyboard Back, Home and Recent did nothing, for the person and for the agent. The emulator drops keys
+for such a device without an error, so they go through adb now.
+
+**Not tried:** a graphics card (all was drawn by the processor), long text that is not Latin, installing an app, a crash of an app of one's own.
+Tab leaves the screen for the buttons of debil, so it does not reach Android from the keyboard. The computer was overloaded, so nothing was learned
+about speed.
 
 ## The server on another computer keeps running, 28 December 2026
 

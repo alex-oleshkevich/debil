@@ -66,8 +66,12 @@ fn main() {
         std::env::set_var("DEBIL_SERVER_REST", "60");
     }
     the_list_knows_who_is_where();
-    // The program is copied once, and then all computers have it.
-    host::canonicalize(&Host::ssh("first").unwrap().join("/~")).unwrap();
+    // The part for other computers is only built for Linux.
+    let has_far = cfg!(target_os = "linux");
+    if has_far {
+        // The program is copied once, and then all computers have it.
+        host::canonicalize(&Host::ssh("first").unwrap().join("/~")).unwrap();
+    }
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
     let filter = filter.unwrap_or_default();
     type Test = (&'static str, fn(Desk));
@@ -91,7 +95,7 @@ fn main() {
     let ways = [Way::Inside, Way::Lines, Way::Far];
     let runs = tests.iter().flat_map(|test| ways.map(|way| (test, way)));
     let runs = runs.chain(far.iter().map(|test| (test, Way::Far)));
-    let runs = runs.filter(|((name, _), _)| name.contains(&filter));
+    let runs = runs.filter(|((name, _), way)| name.contains(&filter) && (has_far || *way != Way::Far));
     let runs = runs.map(|((name, test), way)| {
         let test = *test;
         (name, way, std::thread::spawn(move || test(desk(way, name))))
@@ -107,7 +111,9 @@ fn main() {
         failed.then_some(())
     });
     let failed = failed.count();
-    kill(&servers(home.path()));
+    if has_far {
+        kill(&servers(home.path()));
+    }
     assert_eq!(failed, 0, "tests that failed");
 }
 
