@@ -13,6 +13,7 @@ container with a real `sshd`. The connection was cut by killing `sshd` and refus
 | Terminal | a shell there | cut for 20 seconds: no line of the output is missing |
 | Browser | a page of `localhost` there and one of the internet, shown here and read by the agent | "Reject"; cut during the question: the agent is told and finishes without it |
 | Computer use | list of screens and a screenshot, each after a question here | switched off here: the agent does not get the tool |
+| After an update | a list of the server that the version before kept: its sessions are there without a connection, then connect, an agent and a terminal | before the fix the list was empty and the allowed agents were forgotten |
 | Two apps | both show the debugger and the terminal app; the browser and its question are only where the last message was written | |
 
 Found and fixed: without a shared ssh connection, pages of `localhost` never loaded, because the request stayed on this computer until the browser
