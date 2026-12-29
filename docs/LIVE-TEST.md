@@ -1,5 +1,26 @@
 # Live test
 
+## The emulator tab with a real Android, 29 December 2026
+
+Until now the tab had only been seen with a stand-in for the emulator. This time debil itself started the emulator of the Android SDK (37.3, Android
+16) in a container with `/dev/kvm`. The real window under Xvfb, injected mouse and keyboard, a scripted model. What Android got was read from Android:
+`getevent`, `dumpsys`, `uiautomator`.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Start and stop | from the list, with the live screen while Android starts | an emulator that hangs at the start: Stop ends it in half a minute |
+| Mouse | press, drag, the same on a device that lies on its side | |
+| Keyboard | letters, Backspace, Enter, Delete, arrows, Home, End, Page Up and Down, Escape, a letter that is not on a US keyboard | |
+| Log and crashes | the log of all apps, real crashes and apps that do not respond | |
+| Agent | asks first, starts an app, reads the screen, presses by name, takes a picture | the person takes the screen over: the agent waits, and goes on after "Hand back" |
+
+Found and fixed: on a device without a hardware keyboard Back, Home and Recent did nothing, for the person and for the agent. The emulator drops keys
+for such a device without an error, so they go through adb now.
+
+**Not tried:** a graphics card (all was drawn by the processor), long text that is not Latin, installing an app, a crash of an app of one's own.
+Tab leaves the screen for the buttons of debil, so it does not reach Android from the keyboard. The computer was overloaded, so nothing was learned
+about speed.
+
 ## The server on another computer keeps running, 28 December 2026
 
 Steps 3 and 5 of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model, and a container
