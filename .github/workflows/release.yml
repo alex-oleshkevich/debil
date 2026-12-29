@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Builds and attests everything without publishing it.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The programs run on other processors than the one that built them.
+  GGML_NATIVE: "OFF"
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    if: github.ref_type == 'tag'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The tag is the version in Cargo.toml
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "debil").version')
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::The tag is $GITHUB_REF_NAME, Cargo.toml says $version"; exit 1; }
+
+  server:
+    needs: version
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+          rustup default stable
+      - run: cargo build --locked --release --target x86_64-unknown-linux-musl -p debil-core --bin debil-server
+        env:
+          CC_x86_64_unknown_linux_musl: gcc
+      - run: mv target/x86_64-unknown-linux-musl/release/debil-server debil-server-x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: server
+          path: debil-server-x86_64
+          if-no-files-found: error
+
+  app:
+    needs: server
+    if: ${{ !failure() && !cancelled() }}
+    name: app ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: cargo build --locked --release -p debil
+      - uses: actions/download-artifact@v8
+        with:
+          name: server
+      - name: Pack
+        run: |
+          name="debil-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
+          mkdir "$name"
+          cp target/release/debil debil-server-x86_64 README.md "$name"
+          chmod +x "$name"/debil*
+          tar czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/attest@v4
+        with:
+          subject-path: |
+            debil-*.tar.gz
+            target/release/debil
+            debil-server-x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: debil-*.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: app
+    if: ${{ !failure() && !cancelled() && github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "*-*-*"
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes debil-*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

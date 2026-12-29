@@ -1,0 +1,17 @@
+name: Set up
+description: Rust and the system libraries that debil is built with
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config clang libclang-dev libssl-dev \
+          libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-res0-dev \
+          libfontconfig-dev libasound2-dev libpipewire-0.3-dev libspa-0.2-dev libvulkan1 mesa-vulkan-drivers
+    - shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal --component clippy
+        rustup default stable
+        rustc --version
