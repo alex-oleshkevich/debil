@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
@@ -916,34 +917,51 @@ impl Hub {
         if let Some(run) = self.state().runs.get_mut(folder) {
             run.group = Some(child.id());
         }
+        let (tell, pieces) = std::sync::mpsc::sync_channel(16);
+        std::thread::spawn(move || {
+            let mut piece = [0; 16 * 1024];
+            while let Ok(count @ 1..) = output.read(&mut piece) {
+                if tell.send(piece[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
         let mut text = Vec::new();
-        let mut piece = [0; 16 * 1024];
         let mut read = Instant::now();
+        // Something was printed after that.
+        let mut unread = false;
         let mut half = Vec::new();
         loop {
-            let count = output.read(&mut piece)?;
-            if count == 0 {
-                break;
-            }
-            let fresh = &piece[..count];
-            text.extend_from_slice(fresh);
+            // Reading all of it again takes longer the more there is.
+            let pace = Duration::from_millis(300 + text.len() as u64 / 4000);
+            // One test may take long, and those before it are shown meanwhile.
+            let wait = match unread {
+                true => pace.saturating_sub(read.elapsed()),
+                false => Duration::from_secs(3600),
+            };
+            let fresh = match pieces.recv_timeout(wait) {
+                Ok(fresh) => fresh,
+                Err(RecvTimeoutError::Timeout) if unread => vec![],
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            unread |= kit.is_read_live() && !fresh.is_empty();
+            text.extend_from_slice(&fresh);
             if text.len() > 8 * MOST_OUTPUT {
                 text.drain(..4 * MOST_OUTPUT);
             }
-            // Reading all of it again takes longer the more there is.
-            let pace = Duration::from_millis(300 + text.len() as u64 / 4000);
-            let known = (kit.is_read_live() && read.elapsed() > pace).then(|| {
-                read = Instant::now();
+            let known = (unread && read.elapsed() >= pace).then(|| {
+                (read, unread) = (Instant::now(), false);
                 kit.printed(&String::from_utf8_lossy(&text), folder)
             });
             let shown = match kit {
                 Kit::Go => {
-                    half.extend_from_slice(fresh);
+                    half.extend_from_slice(&fresh);
                     let whole = half.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
                     let lines: Vec<u8> = half.drain(..whole).collect();
                     go_words(&String::from_utf8_lossy(&lines)).into_bytes()
                 }
-                _ => fresh.to_vec(),
+                _ => fresh,
             };
             if let Some(run) = self.state().runs.get_mut(folder).filter(|r| r.look.number == number) {
                 run.total += shown.len() as u64;

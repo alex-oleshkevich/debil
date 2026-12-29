@@ -12,9 +12,11 @@ impl Server {
         spawn_local(async move {
             while changes.changed().await.is_ok() {
                 let Some(server) = me.upgrade() else { return };
-                let mut server = server.borrow_mut();
-                server.tell_tests();
-                server.tell();
+                {
+                    let mut server = server.borrow_mut();
+                    server.tell_tests();
+                    server.tell();
+                }
                 drop(server);
                 tokio::time::sleep(PACE).await;
             }
