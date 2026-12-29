@@ -29,6 +29,14 @@ whoever is stopped while waiting starts again at the end of the queue.
 - Cargo looks at the times of files, and the target folder is shared with other branches. Give yours a new time at the start of your script, or it
   may take what another branch has built: `find crates -name '*.rs' -exec touch {} +`.
 
+## Several branches wait
+
+Merge them into one throwaway train branch and build it once, in one turn (the global `build-train` skill, if you have it). The train branch stays on
+this computer, in a worktree of its own, and builds with `turn.sh` like any other. It has no build folder of its own: `target` is shared, so never
+delete it. Remove only the train branch, its worktree and your copies. Each branch then goes into `master` through its own pull request.
+
+A pull request is also a build: CI checks it on Linux and macOS, and keeps the Linux programs for three days (`gh run download <run> -n programs`).
+
 ## Make a turn count
 
 One turn does all of this, so nobody waits twice:
