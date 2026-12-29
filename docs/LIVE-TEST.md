@@ -8,15 +8,16 @@ container with a real `sshd`. The connection was cut by killing `sshd` and refus
 | Part | Tried and working | Ways to fail that were tried |
 |---|---|---|
 | Tests | pytest there, with the tree, the times and the output | |
-| Terminal app | runs there, and the agent reads its screen after a question | cut: it runs on, and the screen and the open question are back |
-| Debugger | Python: breakpoint, variables, on to the next stop | cut while it is stopped: it is still there and goes on |
+| Terminal app | runs there, and the agent reads its screen after a question; colours, wide characters, a part that scrolls, keys of the person | cut: it runs on, and the screen and the open question are back |
+| Debugger | Python: breakpoint, variables, on to the next stop | cut while it starts and while it is stopped: it is still there and goes on |
 | Terminal | a shell there | cut for 20 seconds: no line of the output is missing |
 | Browser | a page of `localhost` there and one of the internet, shown here and read by the agent | "Reject"; cut during the question: the agent is told and finishes without it |
 | Computer use | list of screens and a screenshot, each after a question here | switched off here: the agent does not get the tool |
 | Two apps | both show the debugger and the terminal app; the browser and its question are only where the last message was written | |
 
 Found and fixed: without a shared ssh connection, pages of `localhost` never loaded, because the request stayed on this computer until the browser
-sent more. The question for a tab without a page read "Use the browser on ?".
+sent more. The question for a tab without a page read "Use the browser on ?". A new app did not understand an older server that was at work, since
+both used the same number for what they say. All but the questions, computer use and the emulator was tried again with the programs that GitHub built.
 
 **Not tried in the window:** the Android emulator, clicks and typing with computer use from a server, a server far away, real models.
 

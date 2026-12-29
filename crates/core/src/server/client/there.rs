@@ -68,8 +68,10 @@ impl Lender {
     }
 
     pub fn hosts(&self) -> Vec<Host> {
-        let files = std::fs::read_dir(self.dir()).into_iter().flatten().flatten();
-        let pages = files.filter_map(|file| read_json::<Page>(&file.path()));
+        let files = std::fs::read_dir(self.dir()).into_iter().flatten().flatten().map(|file| file.path());
+        // A crash can leave one that is only half written beside them.
+        let files = files.filter(|file| file.extension().is_some_and(|end| end == "json"));
+        let pages = files.filter_map(|file| read_json::<Page>(&file));
         pages.map(|page| page.host).collect()
     }
 

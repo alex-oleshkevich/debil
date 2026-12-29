@@ -241,7 +241,7 @@ impl Down {
 
 /// The number of what is said here. A server that is at work and has the same one goes on with
 /// a newer app.
-const PROTOCOL: u32 = 3;
+const PROTOCOL: u32 = 4;
 
 static AWAY: AtomicBool = AtomicBool::new(false);
 
