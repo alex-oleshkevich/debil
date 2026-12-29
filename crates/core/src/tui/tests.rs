@@ -9,7 +9,7 @@ fn prompts_are_known_from_programs() {
     for line in [
         "bash", "-zsh", "/bin/sh -i", "bash --rcfile x", "bash --norc", "python3", "python3.13 -q", "python -i a.py",
         "node", "ssh host", "tmux: client", "su -", "bash -i -c x", "deno repl", "docker exec -it x sh", "busybox sh", "perl -de 1", "psql",
-        "python3 -qi a.py", "python3 -ic x", "node -ie x", "node -e x -i", "python3 -m code", "python3 -mpdb a.py", "bash -li",
+        "python3 -qi a.py", "python3 -ic x", "node -ie x", "node -e x -i", "python3 -m code", "/opt/Python.app/Contents/MacOS/Python -q", "python3 -mpdb a.py", "bash -li",
     ] {
         assert!(runs_what_is_typed(&words(line)), "{line}");
     }
@@ -175,7 +175,11 @@ async fn nobody_types_into_a_shell_or_over_the_person() {
     assert!(!dir.path().join("x").exists());
 
     // The leader of the group is our own shell, and the prompt is another member of it.
-    for (line, sign) in [("cd .; python3 -q", ">>>"), ("true; env PS1=in: script -qc 'bash --norc' /dev/null", "in:")] {
+    let inner = match cfg!(target_os = "macos") {
+        true => "true; env PS1=in: script -q /dev/null bash --norc",
+        false => "true; env PS1=in: script -qc 'bash --norc' /dev/null",
+    };
+    for (line, sign) in [("cd .; python3 -q", ">>>"), (inner, "in:")] {
         let number = begin(&hub, dir.path(), line, true).await.unwrap();
         let seen = hub.act("s", number, &json!({ "action": "wait", "text": sign })).await.unwrap();
         assert!(seen.contains(sign), "{seen}");
