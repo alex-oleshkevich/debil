@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const MAX_OUTPUT: usize = 30_000;
+pub(crate) const MAX_OUTPUT: usize = 30_000;
 const MAX_LINES: usize = 2000;
-const MAX_FILE: u64 = 10 * 1024 * 1024;
+pub(crate) const MAX_FILE: u64 = 10 * 1024 * 1024;
 
 /// How a call touches the machine, which decides whether it needs approval.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,7 +108,7 @@ fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 /// For arguments that mean nothing when blank, such as a path or a command.
-fn filled<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+pub(crate) fn filled<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     let value = required(args, key)?;
     ensure!(!value.trim().is_empty(), "argument `{key}` is empty");
     Ok(value)
@@ -321,111 +321,6 @@ pub fn list_dir(args: &Value, cwd: &Path) -> Result<String> {
     })
 }
 
-/// True for files that `.gitignore` or `.devinignore` keep to the person, such as secrets.
-/// Their content is not sent to a model unless an agent reads them by itself.
-pub fn kept_back(root: &Path, file: &Path) -> bool {
-    if let Some(host) = crate::host::of(root) {
-        return host.call("tools.kept_back", (root, file)).unwrap_or(true);
-    }
-    let Ok(below) = file.strip_prefix(root) else {
-        return true;
-    };
-    let mut folders: Vec<&Path> = below.ancestors().skip(1).collect();
-    // A rule nearer to the file wins, so the last one that says anything counts.
-    folders.reverse();
-    let mut result = false;
-    let mut look = |rules: ignore::gitignore::Gitignore| match rules
-        .matched_path_or_any_parents(file, file.is_dir())
-    {
-        ignore::Match::Ignore(_) => result = true,
-        ignore::Match::Whitelist(_) => result = false,
-        ignore::Match::None => {}
-    };
-    // What the person ignores everywhere, and in this repository only for themselves.
-    look(
-        ignore::gitignore::GitignoreBuilder::new(root)
-            .build_global()
-            .0,
-    );
-    if let Some(list) = own_excludes(root) {
-        let mut rules = ignore::gitignore::GitignoreBuilder::new(root);
-        let _ = rules.add(list);
-        rules.build().into_iter().for_each(&mut look);
-    }
-    for folder in folders {
-        let folder = root.join(folder);
-        for name in [
-            ".gitignore",
-            ".codeiumignore",
-            ".windsurfignore",
-            ".devinignore",
-        ] {
-            let list = folder.join(name);
-            if !list.is_file() {
-                continue;
-            }
-            let mut rules = ignore::gitignore::GitignoreBuilder::new(&folder);
-            // A line that cannot be read does not make the others invalid.
-            let _ = rules.add(list);
-            rules.build().into_iter().for_each(&mut look);
-        }
-    }
-    result
-}
-
-/// `.git/info/exclude` of the repository that starts in this folder.
-fn own_excludes(root: &Path) -> Option<PathBuf> {
-    let git = root.join(".git");
-    // A worktree has a file there that names the real place.
-    let store = match git.is_file() {
-        true => crate::git::store(root)?,
-        false => git,
-    };
-    Some(store.join("info/exclude")).filter(|list| list.is_file())
-}
-
-/// Goes through a folder without what the ignore files leave out, also where there is no git.
-fn walker(root: &Path) -> ignore::WalkBuilder {
-    let mut walk = ignore::WalkBuilder::new(root);
-    walk.hidden(false)
-        .require_git(false)
-        .filter_entry(|e| e.file_name() != ".git" && e.file_name() != ".jj");
-    for name in [".codeiumignore", ".windsurfignore", ".devinignore"] {
-        walk.add_custom_ignore_filename(name);
-    }
-    walk
-}
-
-/// Files below a folder that git would not ignore, relative to it and sorted with folders
-/// first. The second value is true if there were more than `max`.
-pub fn files(root: &Path, max: usize) -> (Vec<PathBuf>, bool) {
-    if let Some(host) = crate::host::of(root) {
-        return host.call("tools.files", (root, max)).unwrap_or_default();
-    }
-    let walk = walker(root).build();
-    let mut found = walk
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-        .filter_map(|e| e.path().strip_prefix(root).ok().map(Path::to_path_buf));
-    let mut files: Vec<PathBuf> = found.by_ref().take(max).collect();
-    files.sort();
-    (files, found.next().is_some())
-}
-
-/// Files of several folders: those of the first relative to it, the others with their full path.
-pub fn files_in(folders: &[PathBuf], max: usize) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for (index, folder) in folders.iter().enumerate() {
-        let list = files(folder, max.saturating_sub(found.len())).0.into_iter();
-        if index == 0 {
-            found.extend(list);
-        } else {
-            found.extend(list.map(|file| folder.join(file)));
-        }
-    }
-    found
-}
-
 /// A web page as text. A redirect to another host is reported, since only `host` was approved.
 pub async fn fetch(url: &str, host: &str) -> Result<String> {
     let host = host.to_owned();
@@ -522,10 +417,6 @@ fn page_text(html: &str) -> String {
         .join("\n")
 }
 
-pub fn grep(args: &Value, cwd: &Path) -> Result<String> {
-    grep_but(args, cwd, |_| false)
-}
-
 /// Where a text stands in another one, in capitals or not.
 pub fn find_text(text: &str, what: &str) -> Vec<std::ops::Range<usize>> {
     let what = regex::RegexBuilder::new(&regex::escape(what))
@@ -540,68 +431,6 @@ pub fn find_text(text: &str, what: &str) -> Vec<std::ops::Range<usize>> {
         // Too long to be looked for.
         Err(_) => Vec::new(),
     }
-}
-
-/// The same, without the files `skip` says to leave out. The answer says how many those are.
-pub fn grep_but(args: &Value, cwd: &Path, skip: impl Fn(&Path) -> bool) -> Result<String> {
-    if let Some(host) = crate::host::of(cwd) {
-        return host.call("tools.grep", (cwd, args));
-    }
-    let pattern = regex::Regex::new(filled(args, "pattern")?)?;
-    let root = resolve(cwd, Path::new(args["path"].as_str().unwrap_or(".")));
-    let mut walk = walker(&root);
-    if let Some(glob) = args["glob"].as_str().filter(|g| !g.is_empty()) {
-        walk.overrides(
-            ignore::overrides::OverrideBuilder::new(&root)
-                .add(glob)?
-                .build()?,
-        );
-    }
-    let base = resolve(cwd, cwd);
-    let mut out = String::new();
-    let mut hits = 0;
-    let mut skipped = 0;
-    for entry in walk.build().flatten() {
-        if !entry.file_type().is_some_and(|t| t.is_file())
-            || entry.metadata().is_ok_and(|m| m.len() > MAX_FILE)
-        {
-            continue;
-        }
-        if skip(entry.path()) {
-            skipped += 1;
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        for (n, line) in text
-            .lines()
-            .enumerate()
-            .filter(|(_, l)| pattern.is_match(l))
-        {
-            hits += 1;
-            if hits > 200 || out.len() > MAX_OUTPUT {
-                out.push_str("[more matches not shown]\n");
-                return Ok(out);
-            }
-            let line: String = line.chars().take(300).collect();
-            out.push_str(&format!(
-                "{}:{}: {line}\n",
-                display_path(&entry.path().display().to_string(), &base),
-                n + 1
-            ));
-        }
-    }
-    if out.is_empty() {
-        out.push_str("[no matches]");
-    }
-    if skipped > 0 {
-        out.push_str(&format!(
-            "\n[{skipped} files were not searched, because the user wants to be asked about them or \
-             forbids it. Give the path of one to ask]"
-        ));
-    }
-    Ok(out)
 }
 
 pub async fn bash(
@@ -642,36 +471,6 @@ mod tests {
         assert_eq!(find_text("Größe, GRÖSSE, größe", "größe"), [0..7, 18..25]);
         assert_eq!(find_text("a.b axb A.B", "a.b"), [0..3, 8..11]);
         assert!(find_text("abc", "").is_empty());
-    }
-
-    #[test]
-    fn ignored_files_are_kept_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join("app/vendor")).unwrap();
-        std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
-        std::fs::write(root.join(".devinignore"), "*.pem\nvendor/\n").unwrap();
-        std::fs::write(root.join(".windsurfignore"), "*.key\n").unwrap();
-        std::fs::write(root.join("app/.gitignore"), "!keep.log\n").unwrap();
-        let kept = |path: &str| kept_back(root, &root.join(path));
-        assert!(kept("a.log") && kept("a.key") && kept("app/key.pem") && kept("app/vendor/x.rs"));
-        assert!(!kept("app/main.rs") && !kept("app/keep.log"));
-        assert!(kept_back(&root.join("app"), &root.join("a.rs")), "outside");
-    }
-
-    #[test]
-    fn what_only_this_person_ignores_is_kept_back() {
-        let dir = crate::git::tests::repo();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join(".git/info")).unwrap();
-        std::fs::write(root.join(".git/info/exclude"), "/notes.txt\n").unwrap();
-        assert!(kept_back(root, &root.join("notes.txt")));
-        assert!(!kept_back(root, &root.join("app/notes.txt")));
-        std::fs::write(root.join("a.txt"), "").unwrap();
-        crate::git::commit_all(root, "first").unwrap();
-        let trees = tempfile::tempdir().unwrap();
-        let tree = crate::git::create_worktree(root, trees.path(), "a").unwrap();
-        assert!(kept_back(&tree.path, &tree.path.join("notes.txt")));
     }
 
     #[test]
@@ -728,40 +527,5 @@ mod tests {
         );
         assert!(begin.elapsed() < Duration::from_secs(10));
         assert_eq!(run("echo a | cat").await, "a\n");
-    }
-
-    #[test]
-    fn ignore_files_count_without_git_and_for_searching() {
-        let dir = tempfile::tempdir().unwrap();
-        for (name, text) in [
-            (".gitignore", "a.log"),
-            (".devinignore", "b.pem"),
-            ("a.log", "word"),
-            ("b.pem", "word"),
-            ("c.rs", "word"),
-        ] {
-            std::fs::write(dir.path().join(name), text).unwrap();
-        }
-        let found = files(dir.path(), 100).0;
-        let wanted = [".devinignore", ".gitignore", "c.rs"].map(PathBuf::from);
-        assert_eq!(found, wanted);
-        let hits = grep(&json!({ "pattern": "word" }), dir.path()).unwrap();
-        assert_eq!(hits, "c.rs:1: word\n");
-    }
-
-    #[test]
-    fn files_leave_out_what_git_ignores() {
-        let dir = crate::git::tests::repo();
-        std::fs::write(dir.path().join(".gitignore"), "target\n").unwrap();
-        std::fs::create_dir(dir.path().join("target")).unwrap();
-        std::fs::write(dir.path().join("target/x"), "").unwrap();
-        let (files, more) = files(dir.path(), 100);
-        assert!(files.contains(&PathBuf::from(".gitignore")) && !more);
-        assert!(
-            !files
-                .iter()
-                .any(|f| f.starts_with("target") || f.starts_with(".git/"))
-        );
-        assert!(super::files(dir.path(), 0).1);
     }
 }

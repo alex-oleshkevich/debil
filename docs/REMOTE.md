@@ -10,17 +10,17 @@ A container that is built again keeps its name, so its sessions go on.
 
 ## Scope
 
-ssh is enough for a first version, so that is what was built. The larger plan, with a server that keeps running, is under "Later".
+ssh came first. Since then the server keeps running, and the sessions live there. [PLAN-3.md](PLAN-3.md) says how and what is next.
 
-| | First version, built | Later |
+| | Built | Later |
 |---|---|---|
 | Connection | the system `ssh`; the app asks for passwords, passphrases and unknown host keys | |
 | Server | Linux, x86_64. arm64 is prepared but was never built | macOS |
 | Files, search, editor, git, changes, worktrees, pull requests, terminal | on the server | |
 | Agents: Claude, Codex, ACP, API | run on the server, with the login that is there | |
 | Skills, rules, MCP servers, hooks | those of the server | a button to copy yours |
-| List of sessions and transcripts | on the laptop | also on the server |
-| Laptop goes offline | the turn ends; the next message connects again and goes on with the same conversation | the agent keeps working |
+| List of sessions and transcripts | on the server, the laptop keeps the last known list; those of a container on the laptop | older sessions, which are still on the laptop, move there |
+| Laptop goes offline | the agent keeps working, also through the queue; a question waits for you; the app connects again by itself | |
 | Browser, notifications | on the laptop, for people | agents on the server use it too |
 | Ports of the server | `LocalForward` in the ssh settings | opened when needed |
 
@@ -42,28 +42,35 @@ Sources: [Zed docs](https://zed.dev/docs/remote-development), [Zed on its design
 ```
 laptop                                   server
 debil (GPUI)
-  core::host ── ssh ── stdin/stdout ──── debil-server
-     calls: files, git, search, pull        core::serve runs the same functions of debil-core
-     sessions: commands ->                  Runtime, the same one that runs local sessions
-               <- events
+  core::host ── ssh ── stdin/stdout ──── debil-server ── socket ── debil-server daemon
+     calls: files, git, search, pull        only carries lines        core::serve runs the same functions of debil-core
+     sessions: requests ->                                            core::server, the same one that is inside the app
+               <- what has changed
   terminal ──── ssh -tt, same connection ─ login shell in the folder
 ```
 
 - **A path tells its computer.** `/ssh:me@server/home/me/app` is an ordinary path to everything that only keeps it: sessions,
-  workspaces, rules, trust. The functions that touch a disk look at the start and ask the server instead.
+  workspaces, rules, trust. `core::calls` looks at the start and asks the server, or calls the function here. Nothing else has to know.
 - **`debil-server`** is a program without a window, built from `debil-core`. The app copies it to `~/.cache/debil/server-<hash>`
   the first time, over the same connection (`docker exec` for a container). The hash is that of the file, so app and server always fit together. It needs
   no port, no root and no internet.
-- **Lines of JSON** over stdin and stdout. A call has an id and gets one answer. A session is started once and then gets
-  commands and sends events, the same ones as inside the app.
-- **Permission rules stay on the laptop** and are sent when a session starts and when they change. The server decides with them, since it knows where links lead.
-- **An API key** is sent for the session and only held in memory. Agents such as Claude and Codex use the login they have on the server.
+- **The daemon** is started by the first connection and stays when that ends. There is one for each person. Its data is in `~/.local/share/debil/server`,
+  which only its user can open: sessions, pictures, a log and the socket. It ends after half an hour without a window, work, queued messages and automations.
+- **Sessions in a container** are not kept by its daemon but by the app, since a container that is built again starts empty.
+- **After an update of the app** an idle daemon is replaced by the new one. One that is at work goes on if both speak the same protocol.
+- **Lines of JSON** go over stdin, stdout and the socket. A call has an id and gets one answer. Requests about sessions have numbers, so that
+  nothing is done twice after a lost connection.
+- **Permission rules stay on the laptop** and are sent with each connection and when they change. The server decides with them, since it knows
+  where links lead. While nobody is connected, it uses the last ones.
+- **An API key** is sent when a session of that agent is told to work, and only held in memory. After a restart of the server such a session waits
+  for the app. Agents such as Claude and Codex use the login they have on the server.
 - **The window never waits long.** Its own thread gives up after 0.4 seconds and never connects. Everything else runs in the background.
 - **ssh asks through the app.** The app starts itself as `SSH_ASKPASS`, and what is typed goes over a local socket to ssh. It is not kept.
 - **A dev container gets what its settings say:** the user, `remoteEnv`, and the start commands again after it was stopped. Only
   `initializeCommand`, which runs on the laptop, waits for the dialog in which you agree to it.
 - **What ssh and a build said** is in `connections.log` beside the sessions. The palette opens it.
-- **ssh notices a dead connection** after about 45 seconds. The session says so, and the next message connects again.
+- **ssh notices a dead connection** after about 45 seconds. The session says so, and the app tries again after 3 seconds, then less and less often, up
+  to every 5 minutes. "Connect" beside the message box tries at once. A message that cannot be sent comes back to the message box.
 
 ## Building the server
 
@@ -83,18 +90,15 @@ CC_x86_64_unknown_linux_musl=gcc cargo build --release --target x86_64-unknown-l
 - Agents on a server have no browser tool. Pictures in their answers are not shown.
 - Plugins are installed on the laptop only.
 - A computer without certificates of its own gets Mozilla's list beside the server, in `certificates.pem`. It is as old as the app.
+- systemd may end the daemon when you log out. `loginctl enable-linger` on the server prevents that. Otherwise the next connection starts it
+  again, and an interrupted turn says so.
 - A server that is taken over can use the agent logins and keys that are there. It can also answer calls with anything, but it cannot ask the laptop to do something.
 
 ## Tested
 
 With a container that runs `sshd`: first copy, session, approval, sandbox, editing a file, changes, terminal, killed server during a turn, next message after that.
 With a stand-in for `ssh` that runs the server on this machine: Claude with a real model in a new worktree.
+With `sshd` in a container again, for the server that keeps running: see [LIVE-TEST.md](LIVE-TEST.md).
 With Docker: a running container, and a dev container that was built from its `devcontainer.json`, with a session, editing, changes and the terminal in it.
 A stopped one starts again, and a failed build says why.
 `crates/core/tests/host.rs` covers calls, a session, passwords and a repaired copy without a window, with a stand-in for `ssh`. Not tried: a server far away, a laptop that sleeps, arm64.
-
-## Later: a server that keeps running
-
-A daemon on the server would own the sessions, so that they go on without the laptop. The proxy that ssh starts only connects to it. This needs:
-transcripts and the queue on the server, a number on every event so the app can catch up, an id on every command so that nothing is done twice,
-and a way to deal with systemd ending the daemon at logout. Approvals would wait, never be given because nobody answered.

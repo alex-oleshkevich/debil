@@ -81,17 +81,6 @@ struct Saved {
     watched: BTreeMap<PathBuf, Vec<String>>,
 }
 
-/// What can be run in a folder, on whatever computer it is.
-pub fn targets(folder: &Path, file: Option<(&Path, u32)>) -> Result<Vec<plan::Target>> {
-    match host::split(folder) {
-        Some((there, folder)) => {
-            let file = file.and_then(|(path, line)| Some((host::split(path)?.1, line)));
-            there.call("debug.targets", (folder, file))
-        }
-        None => Ok(plan::targets(folder, file)),
-    }
-}
-
 /// An agent's points do not stop programs of other projects.
 fn for_run(folder: &Path, file: &Path, points: &[Point]) -> Vec<Point> {
     let inside = file.starts_with(folder);
@@ -104,16 +93,6 @@ fn is_inside(folder: &Path, file: &str) -> bool {
     let file = Path::new(file);
     let up = file.components().any(|part| part == std::path::Component::ParentDir);
     !up && folder.join(file).starts_with(&folder)
-}
-
-/// The command for the test at each line of a file, if there is one.
-pub fn tests(folder: &Path, path: &Path, lines: &[u32]) -> Result<Vec<Option<String>>> {
-    match (host::split(folder), host::split(path)) {
-        (Some((there, folder)), Some((_, path))) => {
-            there.call("debug.tests", (folder, path, lines))
-        }
-        _ => Ok(plan::tests(folder, path, lines)),
-    }
 }
 
 impl Hub {
@@ -611,8 +590,7 @@ impl Hub {
                 let place = file().ok().filter(|_| inside).zip(line().ok().or(Some(1)));
                 let folder = folder.to_owned();
                 let found = tokio::task::spawn_blocking(move || {
-                    let place = place.as_ref().map(|(file, line)| (file.as_path(), *line));
-                    targets(&folder, place)
+                    targets(&folder, place.as_ref())
                 });
                 let found = found.await??;
                 let lines = found.iter().map(|t| format!("{}: {}", t.name, t.command));

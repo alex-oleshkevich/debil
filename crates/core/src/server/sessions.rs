@@ -37,7 +37,11 @@ impl Sessions {
     pub fn follow(&mut self, update: Update) {
         let id = update.session.clone();
         let Some(copy) = self.find_mut(&id) else {
-            return self.0.insert(0, Session::copy(update));
+            // Those of another computer come later and are not always the newest.
+            let new = Session::copy(update);
+            let older = |s: &Session| s.meta.updated <= new.meta.updated;
+            let at = self.0.iter().position(older).unwrap_or(self.0.len());
+            return self.0.insert(at, new);
         };
         if !copy.follow(update) {
             log::error!("the copy of {id} has missed something");

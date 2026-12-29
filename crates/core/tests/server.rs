@@ -1,23 +1,45 @@
 //! A window without a window: what it asks the server, and what its copy looks like then.
-//! Everything runs twice, inside the process and over lines of JSON, as to another computer.
+//! Everything runs three times: inside the process, over lines of JSON, and with the server on
+//! another computer, where a stand-in for `ssh` runs it in another home folder right here.
 
 use debil_core::config::{Agent, Backend};
-use debil_core::event::{Answer, Body, Level, Mode, TurnEnd};
+use debil_core::event::{Answer, Body, Event, Item, Level, Mode, Prompt, TurnEnd};
+use debil_core::host::{self, Host};
 use debil_core::rules::RuleStore;
 use debil_core::runtime::Runtime;
 use debil_core::server::{
-    Ask, Back, Client, Do, NewSession, News, Parts, Place, Queued, Sessions, Setup, Tally, Told,
+    Ask, Back, Client, Do, Link, NewSession, News, Parts, Place, Queued, Sessions, Setup, Tally, Told,
 };
-use debil_core::session::{Remember, Session, When};
-use debil_core::store::Store;
+use debil_core::session::{Found, Remember, Session, When};
+use debil_core::store::{SessionMeta, Space, Store, write_json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
+
+/// The computers are folders beside each other. One with a file `offline` cannot be reached.
+const SSH: &str = "#!/bin/sh
+while [ \"$1\" != -- ]; do shift; done
+export BOX=\"$2\" XDG_CACHE_HOME=\"$HOME/cache\"
+export HOME=\"$HOME/${2##*@}\"
+mkdir -p \"$HOME\"
+[ -e \"$HOME/offline\" ] && echo 'ssh: connect to host: No route to host' >&2 && exit 255
+shift 2
+exec sh -c \"$*\"
+";
+
+/// How a test reaches the server.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Inside,
+    Lines,
+    Far,
+}
 
 fn main() {
     // The servers and hooks of whoever runs this must not take part.
@@ -28,8 +50,24 @@ fn main() {
         for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
             std::env::remove_var(name);
         }
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("ssh"), SSH).unwrap();
+        std::fs::set_permissions(bin.join("ssh"), PermissionsExt::from_mode(0o755)).unwrap();
+        for machine in ["x86_64", "aarch64"] {
+            let place = bin.join(format!("debil-server-{machine}"));
+            symlink(env!("CARGO_BIN_EXE_debil-server"), place).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap();
+        std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+        std::env::set_var("DEBIL_SERVER_DIR", &bin);
+        std::env::set_var("SHELL", "/bin/sh");
+        // Should this be killed, they do not stay for long.
+        std::env::set_var("DEBIL_SERVER_REST", "60");
     }
     the_list_knows_who_is_where();
+    // The program is copied once, and then all computers have it.
+    host::canonicalize(&Host::ssh("first").unwrap().join("/~")).unwrap();
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
     let filter = filter.unwrap_or_default();
     type Test = (&'static str, fn(Desk));
@@ -41,19 +79,58 @@ fn main() {
         ("a_worktree_comes_and_goes", a_worktree_comes_and_goes),
         ("what_cannot_be_sent_comes_back", what_cannot_be_sent_comes_back),
     ];
-    let runs = tests.iter().flat_map(|test| [(test, false), (test, true)]);
+    let far: &[Test] = &[
+        ("agents_go_on_without_a_connection", agents_go_on_without_a_connection),
+        ("nothing_is_done_twice", nothing_is_done_twice),
+        ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
+        ("two_windows_see_the_same", two_windows_see_the_same),
+        ("a_newer_server_takes_over", a_newer_server_takes_over),
+        ("older_sessions_move_to_their_server", older_sessions_move_to_their_server),
+        ("its_sessions_can_leave_the_list", its_sessions_can_leave_the_list),
+    ];
+    let ways = [Way::Inside, Way::Lines, Way::Far];
+    let runs = tests.iter().flat_map(|test| ways.map(|way| (test, way)));
+    let runs = runs.chain(far.iter().map(|test| (test, Way::Far)));
     let runs = runs.filter(|((name, _), _)| name.contains(&filter));
-    let runs = runs.map(|((name, test), lines)| {
+    let runs = runs.map(|((name, test), way)| {
         let test = *test;
-        (name, lines, std::thread::spawn(move || test(desk(lines))))
+        (name, way, std::thread::spawn(move || test(desk(way, name))))
     });
-    let failed = runs.collect::<Vec<_>>().into_iter().filter_map(|(name, lines, run)| {
-        let (way, failed) = (if lines { "over lines" } else { "inside" }, run.join().is_err());
+    let failed = runs.collect::<Vec<_>>().into_iter().filter_map(|(name, way, run)| {
+        let failed = run.join().is_err();
+        let way = match way {
+            Way::Inside => "inside",
+            Way::Lines => "over lines",
+            Way::Far => "on a server",
+        };
         println!("test {name} {way} ... {}", if failed { "FAILED" } else { "ok" });
         failed.then_some(())
     });
     let failed = failed.count();
+    kill(&servers(home.path()));
     assert_eq!(failed, 0, "tests that failed");
+}
+
+/// The processes with such a command and such a variable.
+fn processes(command: impl Fn(&str) -> bool, variable: impl Fn(&str) -> bool) -> Vec<String> {
+    let all = std::fs::read_dir("/proc").unwrap().flatten();
+    let all = all.filter(|process| {
+        let read = |name| std::fs::read(process.path().join(name)).unwrap_or_default();
+        let (line, all) = (read("cmdline"), read("environ"));
+        command(&String::from_utf8_lossy(&line))
+            && String::from_utf8_lossy(&all).split('\0').any(&variable)
+    });
+    all.map(|process| process.file_name().into_string().unwrap()).collect()
+}
+
+/// The servers whose home is this folder or in it.
+fn servers(home: &Path) -> Vec<String> {
+    let within = |v: &str| v.strip_prefix("HOME=").is_some_and(|v| Path::new(v).starts_with(home));
+    processes(|line| line.ends_with("\0daemon\0"), within)
+}
+
+fn kill(processes: &[String]) {
+    let _ = std::process::Command::new("kill").arg("-9").args(processes).status();
 }
 
 /// A model that says what it is told to, when it is told to.
@@ -130,14 +207,20 @@ struct Desk {
     tallies: HashMap<String, Tally>,
     answers: HashMap<u64, Result<String, String>>,
     mock: Mock,
+    /// The folder of the project, and what it is called where it is.
     dir: PathBuf,
+    real: PathBuf,
+    /// Where the sessions are.
+    kept: PathBuf,
     root: PathBuf,
     runtime: Arc<Runtime>,
-    lines: bool,
+    way: Way,
+    host: Option<Host>,
     _folder: Option<tempfile::TempDir>,
 }
 
-const PATIENCE: Duration = Duration::from_secs(10);
+/// Many servers are copied and started at once, on a computer that may be busy with other things.
+const PATIENCE: Duration = Duration::from_secs(40);
 
 fn git(dir: &Path, args: &[&str]) {
     let run = std::process::Command::new("git").args(args).current_dir(dir).output();
@@ -145,29 +228,44 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
 
-fn open(root: &Path, lines: bool) -> (Client, UnboundedReceiver<Told>, Arc<Runtime>) {
+fn open(root: &Path, way: Way) -> (Client, UnboundedReceiver<Told>, Arc<Runtime>) {
     let runtime = Arc::new(Runtime::new());
+    // Threads of the one before may still be at their end.
+    let start = Instant::now();
+    let store = loop {
+        match Store::open(root.join("data")) {
+            Ok(store) => break store,
+            Err(error) => assert!(start.elapsed() < PATIENCE, "{error:#}"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let parts = Parts {
-        store: Arc::new(Store::open(root.join("data")).unwrap()),
+        store: Arc::new(store),
         rules: Arc::new(RuleStore::load(root.join("rules.json"))),
         runtime: runtime.clone(),
+        rest: None,
     };
-    let (client, told) = Client::here(parts, lines);
+    let (client, told) = Client::here(parts, way == Way::Lines);
     (client, told, runtime)
 }
 
-fn desk(lines: bool) -> Desk {
+fn desk(way: Way, name: &str) -> Desk {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
-    let dir = root.join("work");
-    std::fs::create_dir(&dir).unwrap();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap()).join(name);
+    let (dir, kept) = match way {
+        Way::Far => (home.join("work"), home.join(".local/share/debil/server/sessions")),
+        _ => (root.join("work"), root.join("data/sessions")),
+    };
+    std::fs::create_dir_all(&dir).unwrap();
     git(&dir, &["init", "-q", "-b", "main"]);
     git(&dir, &["config", "user.name", "a"]);
     git(&dir, &["config", "user.email", "a@b"]);
     std::fs::write(dir.join("a.txt"), "one\n").unwrap();
     git(&dir, &["add", "."]);
     git(&dir, &["commit", "-qm", "first"]);
-    let (client, told, runtime) = open(&root, lines);
+    let (client, told, runtime) = open(&root, way);
+    let host = (way == Way::Far).then(|| Host::ssh(name).unwrap());
     let mut desk = Desk {
         client,
         told,
@@ -177,10 +275,13 @@ fn desk(lines: bool) -> Desk {
         tallies: HashMap::new(),
         answers: HashMap::new(),
         mock: mock(),
-        dir,
+        dir: host.as_ref().map_or(dir.clone(), |host| host.join(&dir)),
+        real: dir,
+        kept,
         root,
         runtime,
-        lines,
+        way,
+        host,
         _folder: Some(folder),
     };
     desk.setup();
@@ -207,6 +308,12 @@ impl Desk {
     }
 
     fn hear(&mut self, told: Told) {
+        for told in self.client.hear(told) {
+            self.take(told);
+        }
+    }
+
+    fn take(&mut self, told: Told) {
         match told {
             Told::Start(start) => {
                 for update in start.sessions {
@@ -227,11 +334,9 @@ impl Desk {
             }
             Told::Tally { session, tally, .. } => drop(self.tallies.insert(session, tally)),
             Told::News(news) => self.news.push(news),
-            Told::Answer(number, answer) => {
-                self.client.settle(number, answer.clone());
-                self.answers.insert(number, answer);
-            }
-            Told::Spaces(_) | Told::Automations(_) => {}
+            Told::Answer(number, answer) => drop(self.answers.insert(number, answer)),
+            Told::Spaces(_) | Told::Automations(_) | Told::Link(..) => {}
+            Told::There(..) => panic!("the client tells it as if it were from here"),
         }
     }
 
@@ -246,8 +351,9 @@ impl Desk {
                     std::thread::sleep(Duration::from_millis(2))
                 }
                 Err(_) => panic!(
-                    "{what} did not happen (lines: {}): {:?} {:?}",
-                    self.lines,
+                    "{what} did not happen (far: {}, {:?}): {:?} {:?}",
+                    self.way == Way::Far,
+                    self.host.as_ref().map(|host| self.client.link(host)),
                     self.news,
                     self.sessions.values().map(|s| &s.items).collect::<Vec<_>>()
                 ),
@@ -293,7 +399,13 @@ impl Desk {
         let new = Box::new(self.draft());
         let id = self.ask(Ask::Create(new, text.into())).unwrap();
         assert!(self.sessions.contains_key(&id), "the copy is there before the answer");
+        self.show(&id);
         id
+    }
+
+    /// As a page with its conversation does.
+    fn show(&mut self, id: &str) {
+        self.ask(Ask::To(id.into(), Do::Open)).unwrap();
     }
 
     fn ended(&self, id: &str) -> usize {
@@ -324,7 +436,7 @@ impl Desk {
         self.client.quit();
         self.runtime.shutdown();
         drop((self.client, self.told, self.runtime));
-        let (client, told, runtime) = open(&self.root, self.lines);
+        let (client, told, runtime) = open(&self.root, self.way);
         let mut desk = Desk {
             client,
             told,
@@ -340,7 +452,41 @@ impl Desk {
         let first = desk.told.blocking_recv().expect("it begins with everything");
         assert!(matches!(first, Told::Start(_)));
         desk.hear(first);
+        if desk.way == Way::Far {
+            // What was known of it is there at once.
+            desk.client.reach();
+            desk.until("the list", |d| !d.order.is_empty());
+        }
         desk
+    }
+
+    fn is_connected(&self) -> bool {
+        self.client.link(self.host.as_ref().unwrap()) == Some(Link::Connected)
+    }
+
+    /// Ends the connection, and there is no other one until `back`.
+    fn cut(&mut self) {
+        let home = self.real.parent().unwrap();
+        std::fs::write(home.join("offline"), "").unwrap();
+        self.drop_connection();
+        self.until("the end of the connection", |d| !d.is_connected());
+    }
+
+    fn drop_connection(&self) {
+        let own = format!("BOX={}", self.host.as_ref().unwrap().name());
+        let carries = |line: &str| line.contains("/server-") && !line.ends_with("\0daemon\0");
+        kill(&processes(carries, |v| v == own));
+    }
+
+    fn back(&mut self) {
+        std::fs::remove_file(self.real.with_file_name("offline")).unwrap();
+        self.client.connect(self.host.as_ref().unwrap());
+        self.until("the connection", |d| d.is_connected());
+    }
+
+    /// Everything that is kept of a session.
+    fn file(&self, id: &str) -> String {
+        std::fs::read_to_string(self.kept.join(id).join("events.jsonl")).unwrap_or_default()
     }
 }
 
@@ -350,7 +496,7 @@ fn a_conversation_and_what_is_left_of_it(mut desk: Desk) {
     desk.until("the news", |d| d.news.contains(&News::Began(id.clone())));
     let asked = desk.mock.asked.recv_timeout(PATIENCE).unwrap();
     assert!(asked.contains("Say hello"));
-    std::fs::write(desk.dir.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(desk.real.join("a.txt"), "one\ntwo\n").unwrap();
     desk.mock.say.send("Hello to all of you").unwrap();
     desk.until("the end", |d| d.ended(&id) == 1);
     assert_eq!(desk.said(&id), ["> Say hello", "Hello to all of you"]);
@@ -423,7 +569,7 @@ fn a_question_is_answered_by_the_copy(mut desk: Desk) {
     desk.mock.say.send("$ touch made").unwrap();
     desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
     desk.until("the news", |d| d.news.contains(&News::Attention(id.clone())));
-    assert!(!desk.dir.join("made").exists());
+    assert!(!desk.real.join("made").exists());
     let request = desk.sessions[&id].requests[0].id.clone();
     desk.to(&id, Do::Answer {
         request,
@@ -433,7 +579,7 @@ fn a_question_is_answered_by_the_copy(mut desk: Desk) {
     desk.until("the answer", |d| d.sessions[&id].requests.is_empty());
     desk.mock.say.send("Done").unwrap();
     desk.until("the end", |d| d.ended(&id) == 1);
-    assert!(desk.dir.join("made").exists());
+    assert!(desk.real.join("made").exists());
     // What the person takes back is as it was before the message.
     let snapshots = desk.sessions[&id].meta.snapshots.clone();
     let tree = snapshots.values().next().unwrap().clone();
@@ -441,7 +587,7 @@ fn a_question_is_answered_by_the_copy(mut desk: Desk) {
     let put = |n: &News| matches!(n, News::PutBack(_, Level::Info, text, undo, false)
         if text == "1 file was put back." && undo.len() == 1);
     desk.until("the way back", |d| d.news.iter().any(put));
-    assert!(!desk.dir.join("made").exists());
+    assert!(!desk.real.join("made").exists());
 }
 
 fn copies_side_chats_and_the_end_of_them(mut desk: Desk) {
@@ -451,6 +597,7 @@ fn copies_side_chats_and_the_end_of_them(mut desk: Desk) {
     let copy = desk.ask(Ask::To(id.clone(), Do::Duplicate)).unwrap();
     let side = desk.ask(Ask::To(id.clone(), Do::SideChat)).unwrap();
     assert_eq!(desk.order, [side.clone(), copy.clone(), id.clone()]);
+    desk.show(&copy);
     assert_eq!(desk.said(&copy), desk.said(&id));
     assert_eq!(desk.sessions[&copy].title(), "Say hello (copy)");
     let meta = &desk.sessions[&side].meta;
@@ -458,28 +605,29 @@ fn copies_side_chats_and_the_end_of_them(mut desk: Desk) {
     // The side chat goes with it, the copy does not.
     desk.to(&id, Do::Delete);
     desk.until("the end of both", |d| d.order == [copy.clone()]);
-    let gone = desk.root.join("data/sessions").join(&id);
+    let gone = desk.kept.join(&id);
     desk.until("the files", |_| !gone.exists());
     assert!(desk.ask(Ask::To("nobody".into(), Do::Duplicate)).is_err());
 }
 
 fn a_worktree_comes_and_goes(mut desk: Desk) {
-    std::fs::write(desk.dir.join("b.txt"), "new\n").unwrap();
+    std::fs::write(desk.real.join("b.txt"), "new\n").unwrap();
     let new = NewSession { place: Place::NewWorktree, ..desk.draft() };
     let id = desk.ask(Ask::Create(Box::new(new), "Fix it".into())).unwrap();
+    desk.show(&id);
     desk.mock.say.send("Fixed").unwrap();
     desk.until("the end", |d| d.ended(&id) == 1);
     let meta = desk.sessions[&id].meta.clone();
     let tree = meta.worktree.unwrap();
-    assert!(tree.path.exists() && meta.cwd == tree.path && tree.origin == desk.dir);
+    assert!(host::exists(&tree.path) && meta.cwd == tree.path && tree.origin == desk.dir);
     let notice = |i: &debil_core::event::Item| matches!(&i.body, Body::Notice { text, .. }
         if text.contains("without 1 uncommitted change"));
     assert!(desk.sessions[&id].items.iter().any(notice));
     desk.client.tell(Ask::TakeWorktree(tree.clone(), None, true));
     desk.until("the way back", |d| d.sessions[&id].meta.cwd == d.dir);
-    assert!(!tree.path.exists() && desk.sessions[&id].meta.worktree.is_none());
+    assert!(!host::exists(&tree.path) && desk.sessions[&id].meta.worktree.is_none());
     desk.until("the visit", |d| d.news.contains(&News::Visit(d.dir.clone())));
-    desk.until("the message", |d| d.messages().iter().any(|t| t.starts_with("Worktree removed.")));
+    desk.until("the message", |d| d.messages().iter().any(|t| t.contains("Worktree removed.")));
 }
 
 fn what_cannot_be_sent_comes_back(mut desk: Desk) {
@@ -497,6 +645,262 @@ fn what_cannot_be_sent_comes_back(mut desk: Desk) {
     let error = desk.ask(Ask::Create(Box::new(new), "x".into())).unwrap_err();
     assert!(error.contains("missing"), "{error}");
     assert_eq!(desk.order.len(), 1);
+}
+
+fn agents_go_on_without_a_connection(mut desk: Desk) {
+    let id = desk.create("Run it");
+    desk.mock.asked.recv_timeout(PATIENCE).unwrap();
+    desk.cut();
+    // It gets on until it needs an answer.
+    desk.mock.say.send("$ touch made").unwrap();
+    // What is sent meanwhile comes back, and is not lost.
+    desk.submit(&id, "And then?", When::Next);
+    let back = News::Unsent(id.clone(), "And then?".into());
+    desk.until("the message", |d| d.news.contains(&back));
+    desk.back();
+    desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
+    let request = desk.sessions[&id].requests[0].id.clone();
+    desk.to(&id, Do::Answer {
+        request,
+        answer: Answer::Allow { command: None },
+        remember: Remember::Once,
+    });
+    desk.mock.asked.recv_timeout(PATIENCE).unwrap();
+    assert!(desk.real.join("made").exists());
+    desk.cut();
+    desk.mock.say.send("It is done").unwrap();
+    desk.until("the end", |d| d.file(&id).contains("It is done"));
+    assert_eq!(desk.said(&id), ["> Run it"]);
+    // An app that is started now shows what it knew.
+    let mut desk = desk.restart();
+    assert_eq!(desk.sessions[&id].title(), "Run it");
+    assert!(desk.sessions[&id].is_running());
+    assert_eq!(desk.sessions[&id].items.len(), 0);
+    desk.to(&id, Do::Open);
+    desk.back();
+    desk.until("the transcript", |d| d.said(&id) == ["> Run it", "It is done"]);
+    assert!(!desk.sessions[&id].is_running());
+    // The key was only lent.
+    let home = desk.real.parent().unwrap();
+    let find = std::process::Command::new("grep").args(["-rl", "secret"]).arg(home).output();
+    let found = String::from_utf8(find.unwrap().stdout).unwrap();
+    assert_eq!(found, "", "the key is kept there");
+}
+
+fn nothing_is_done_twice(mut desk: Desk) {
+    let id = desk.create("one");
+    let texts: Vec<String> = (0..12).map(|n| format!("m{n}")).collect();
+    for (n, text) in texts.iter().enumerate() {
+        desk.submit(&id, text, When::Next);
+        if n % 3 == 1 {
+            desk.drop_connection();
+            desk.until("the end of the connection", |d| !d.is_connected());
+            desk.client.connect(desk.host.as_ref().unwrap());
+        }
+        if n % 3 == 2 {
+            desk.until("the connection", |d| d.is_connected());
+        }
+    }
+    let queue = |d: &Desk| -> Vec<String> {
+        d.sessions[&id].meta.queue.iter().map(|p| p.text.clone()).collect()
+    };
+    // What was not sent for sure came back to the person.
+    let back = |d: &Desk| d.news.iter().filter(|n| matches!(n, News::Unsent(..))).count();
+    desk.until("the queue", |d| queue(d).len() + back(d) == texts.len());
+    let mut all = queue(&desk);
+    all.extend(desk.news.iter().filter_map(|n| match n {
+        News::Unsent(_, prompt) => Some(prompt.text.clone()),
+        _ => None,
+    }));
+    all.sort_by_key(|text| text[1..].parse::<u32>().unwrap());
+    assert_eq!(all, texts);
+}
+
+fn a_server_that_was_killed_starts_again(mut desk: Desk) {
+    let id = desk.create("one");
+    desk.mock.say.send("1").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    desk.submit(&id, "two", When::Next);
+    while !desk.mock.asked.recv_timeout(PATIENCE).unwrap().contains("two") {}
+    let home = desk.real.parent().unwrap().to_owned();
+    let old = servers(&home);
+    assert_eq!(old.len(), 1);
+    kill(&old);
+    desk.until("the end of the connection", |d| !d.is_connected());
+    // Nobody has to do anything for that.
+    desk.until("the connection", |d| d.is_connected());
+    desk.until("the end of the turn", |d| !d.sessions[&id].is_running());
+    let new = servers(&home);
+    assert!(new.len() == 1 && new != old);
+    // The answer to the old one goes nowhere.
+    desk.mock.say.send("late").unwrap();
+    desk.submit(&id, "three", When::Next);
+    desk.mock.say.send("3").unwrap();
+    desk.until("the answer", |d| d.said(&id).last().is_some_and(|t| t == "3"));
+    assert_eq!(desk.said(&id)[..2], ["> one", "1"]);
+}
+
+fn two_windows_see_the_same(mut desk: Desk) {
+    let id = desk.create("one");
+    // The same computer under another name, as from somewhere else.
+    let name = format!("me@{}", desk.host.as_ref().unwrap().name());
+    let host = Host::ssh(&name).unwrap();
+    let root = desk.root.join("other");
+    let (client, told, runtime) = open(&root, Way::Far);
+    let mut other = Desk {
+        client,
+        told,
+        runtime,
+        sessions: HashMap::new(),
+        order: vec![],
+        news: vec![],
+        tallies: HashMap::new(),
+        answers: HashMap::new(),
+        mock: mock(),
+        dir: host.join(&desk.real),
+        real: desk.real.clone(),
+        kept: desk.kept.clone(),
+        root,
+        way: Way::Far,
+        host: Some(host.clone()),
+        _folder: None,
+    };
+    other.client.meet(&host);
+    other.until("the session", |d| d.sessions.contains_key(&id));
+    assert_eq!(other.sessions[&id].meta.cwd, other.dir);
+    other.to(&id, Do::Open);
+    other.until("the transcript", |d| d.said(&id) == ["> one"]);
+    desk.mock.say.send("1").unwrap();
+    for desk in [&mut desk, &mut other] {
+        desk.until("the answer", |d| d.said(&id) == ["> one", "1"]);
+    }
+    other.to(&id, Do::Rename("Both".into()));
+    desk.until("the name", |d| d.sessions[&id].title() == "Both");
+    // One goes, the other one stays.
+    other.drop_connection();
+    desk.to(&id, Do::Rename("One".into()));
+    desk.until("the name", |d| d.sessions[&id].title() == "One");
+    // Whoever comes back is told what was told to it before.
+    other.tallies.clear();
+    other.client.connect(&host);
+    other.until("the name", |d| d.sessions[&id].title() == "One");
+    other.until("the counts", |d| d.tallies.contains_key(&id));
+    assert_eq!(servers(desk.real.parent().unwrap()).len(), 1);
+}
+
+fn a_newer_server_takes_over(mut desk: Desk) {
+    let home = desk.real.parent().unwrap().to_owned();
+    let old = home.join("older-server");
+    std::fs::copy(env!("CARGO_BIN_EXE_debil-server"), &old).unwrap();
+    let mut old = std::process::Command::new(old);
+    old.arg("daemon").env("HOME", &home);
+    // A program that another test starts at this moment may still hold the file that was written.
+    let mut old = loop {
+        match old.spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            started => break started.unwrap(),
+        }
+    };
+    let socket = desk.kept.with_file_name("socket");
+    desk.until("the older one", |_| socket.exists());
+    let id = desk.create("one");
+    assert!(old.wait().unwrap().success());
+    assert_eq!(servers(&home).len(), 1);
+    desk.mock.say.send("1").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+}
+
+fn older_sessions_move_to_their_server(mut desk: Desk) {
+    let new = desk.create("Say hello");
+    desk.mock.say.send("Hello").unwrap();
+    desk.until("the end", |d| d.ended(&new) == 1);
+    desk.client.quit();
+    desk.runtime.shutdown();
+    // As an app from before left it: the conversation here, what the agent knows there.
+    let there = desk.kept.parent().unwrap().with_file_name("sessions");
+    let space = Space {
+        id: "space".into(),
+        name: "My work".into(),
+        dir: desk.dir.clone(),
+        agent: None,
+        collapsed: false,
+    };
+    let picture = desk.root.join("data/attachments/one.png");
+    std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+    std::fs::write(&picture, "a picture").unwrap();
+    let old = |title: &str, archived: bool| SessionMeta {
+        title: title.into(),
+        agent: "mock".into(),
+        cwd: desk.dir.clone(),
+        space: Some(space.id.clone()),
+        archived,
+        ..SessionMeta::default()
+    };
+    let (one, two) = (old("Older", false), old("Done", true));
+    let asked = Prompt { images: vec![picture.clone()], ..Prompt::from("Look at this") };
+    write_json(&desk.root.join("data/spaces.json"), &[&space]).unwrap();
+    for meta in [&one, &two] {
+        let dir = desk.root.join("data/sessions").join(&meta.id);
+        write_json(&dir.join("meta.json"), meta).unwrap();
+        let said = [Body::User(asked.clone()), Body::Assistant { text: "I see".into() }];
+        let said = said.into_iter().enumerate();
+        let said = said.map(|(n, body)| {
+            let item = Event::Item(Item::new(n.to_string(), None, body));
+            serde_json::to_string(&item).unwrap() + "\n"
+        });
+        std::fs::write(dir.join("events.jsonl"), said.collect::<String>()).unwrap();
+        std::fs::create_dir_all(there.join(&meta.id)).unwrap();
+        let context = desk.kept.join(&new).join("context.json");
+        std::fs::copy(context, there.join(&meta.id).join("context.json")).unwrap();
+    }
+
+    let mut desk = desk.restart();
+    desk.to(&one.id, Do::Open);
+    let gone = |d: &Desk, id: &str| !d.root.join("data/sessions").join(id).join("meta.json").exists();
+    desk.until("the move", |d| gone(d, &one.id) && gone(d, &two.id));
+    let image = |d: &Desk| match d.sessions[&one.id].items.first().map(|i| &i.body) {
+        Some(Body::User(prompt)) => prompt.images.first().cloned(),
+        _ => None,
+    };
+    // Until then it is the one from here.
+    desk.until("the transcript", |d| image(d).is_some_and(|path| host::of(&path).is_some()));
+    assert_eq!(desk.said(&one.id), ["> Look at this", "I see"]);
+    assert_eq!(desk.sessions.len(), 3);
+    assert!(desk.sessions[&two.id].meta.archived && desk.sessions[&one.id].title() == "Older");
+    assert_eq!(desk.sessions[&one.id].meta.cwd, desk.dir);
+    assert_eq!(host::read(&image(&desk).unwrap()).unwrap(), b"a picture");
+    // It goes on with what the agent knew.
+    while desk.mock.asked.try_recv().is_ok() {}
+    desk.submit(&one.id, "Again", When::Next);
+    let asked = desk.mock.asked.recv_timeout(PATIENCE).unwrap();
+    assert!(asked.contains("Say hello") && asked.contains("Again"), "{asked}");
+    desk.mock.say.send("Hello again").unwrap();
+    desk.until("the end", |d| d.said(&one.id).last().is_some_and(|t| t == "Hello again"));
+    let spaces = std::fs::read_to_string(desk.kept.with_file_name("spaces.json")).unwrap();
+    assert!(spaces.contains("My work"), "{spaces}");
+    let here = desk.root.join("data/spaces.json");
+    let empty = |_: &Desk| !std::fs::read_to_string(&here).unwrap().contains("My work");
+    desk.until("the end of the workspace here", empty);
+}
+
+fn its_sessions_can_leave_the_list(mut desk: Desk) {
+    let id = desk.create("one");
+    desk.mock.say.send("1").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    let host = desk.host.clone().unwrap();
+    let found = |d: &Desk| {
+        let asked = (vec![id.clone()], "ONE".to_string());
+        d.host.as_ref().unwrap().call::<Vec<Found>>("find in sessions", asked).unwrap()
+    };
+    assert_eq!(found(&desk)[0].line, "one");
+    desk.client.forget(&host);
+    desk.until("the empty list", |d| d.order.is_empty());
+    assert!(desk.client.hosts().is_empty());
+    // It is all there once the computer is used again.
+    desk.client.meet(&host);
+    desk.until("the session", |d| d.sessions.contains_key(&id));
 }
 
 fn the_list_knows_who_is_where() {

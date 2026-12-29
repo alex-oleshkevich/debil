@@ -6,11 +6,14 @@
 //! On the other side runs `debil-server` (see `serve`), which this starts over `ssh` or
 //! `docker exec` and talks to in lines of JSON. It is copied there the first time.
 
+mod files;
+
+use crate::calls::Bytes;
 use crate::event::{Command, Event};
 use crate::provider::SessionSpec;
 use crate::serve::{Down, Start, Up};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -40,7 +43,7 @@ pub fn mark_window_thread() {
 }
 
 /// A computer that can be reached.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Host(String);
 
 impl Host {
@@ -189,18 +192,23 @@ fn names(file: &Path, dir: &Path, depth: usize, found: &mut Vec<String>) {
 
 type Reply = Result<serde_json::Value, String>;
 
-struct Link {
+/// Hears what the server says, and `None` when the connection has ended.
+type Listener = Box<dyn Fn(Option<Up>) + Send>;
+
+pub(crate) struct Link {
     lines: mpsc::Sender<String>,
     next: AtomicU64,
     waiting: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
     sessions: Mutex<HashMap<u64, UnboundedSender<Event>>>,
+    listener: Mutex<Option<Listener>>,
     alive: AtomicBool,
 }
 
 #[derive(Default)]
 struct Slot {
     link: Option<Arc<Link>>,
-    failed: Option<(Instant, String)>,
+    /// The last one says that nobody was asked for a password.
+    failed: Option<(Instant, String, bool)>,
 }
 
 /// One per computer. The lock is held while connecting, so nobody connects twice.
@@ -217,10 +225,29 @@ impl Link {
         let _ = self.lines.send(line);
     }
 
+    /// The same with the paths of that computer as they are called there.
+    pub fn say(&self, host: &Host, message: &Down) {
+        let mut value = serde_json::to_value(message).expect("messages are plain data");
+        there(&mut value, &host.prefix());
+        let _ = self.lines.send(value.to_string());
+    }
+
+    pub fn listen(&self, listener: impl Fn(Option<Up>) + Send + 'static) {
+        let mut place = self.listener.lock().expect("not poisoned");
+        // It may have ended before anybody listened.
+        if !self.alive.load(Ordering::SeqCst) {
+            return listener(None);
+        }
+        *place = Some(Box::new(listener));
+    }
+
     /// Whoever still waits learns that there will be no answer.
     fn end(&self, host: &Host) {
         self.alive.store(false, Ordering::SeqCst);
         self.waiting.lock().expect("not poisoned").clear();
+        if let Some(listener) = self.listener.lock().expect("not poisoned").take() {
+            listener(None);
+        }
         let sessions = std::mem::take(&mut *self.sessions.lock().expect("not poisoned"));
         for events in sessions.into_values() {
             let _ = events.send(Event::Stopped {
@@ -244,6 +271,11 @@ impl Link {
                 }
                 if last {
                     sessions.remove(&session);
+                }
+            }
+            Ok(up) => {
+                if let Some(listener) = &*self.listener.lock().expect("not poisoned") {
+                    listener(Some(up));
                 }
             }
             Err(error) => log::warn!("the server said something unknown: {error}"),
@@ -346,7 +378,7 @@ enum Use {
 }
 
 /// `ssh` with what every connection needs, up to the name of the server.
-fn ssh(host: &Host, purpose: Use) -> std::process::Command {
+fn ssh(host: &Host, purpose: Use, quiet: bool) -> std::process::Command {
     let mut command = std::process::Command::new("ssh");
     let name = host.name();
     let (name, port) = match name.rsplit_once(':') {
@@ -384,7 +416,8 @@ fn ssh(host: &Host, purpose: Use) -> std::process::Command {
     } else {
         command.arg("-T");
         // Only the first connection has to sign in.
-        if purpose != Use::Server || !crate::askpass::prepare(&mut command, host.name()) {
+        let may_ask = purpose == Use::Server && !quiet;
+        if !may_ask || !crate::askpass::prepare(&mut command, host.name()) {
             // Nobody could answer a question.
             command.arg("-oBatchMode=yes");
         }
@@ -398,8 +431,13 @@ fn ssh(host: &Host, purpose: Use) -> std::process::Command {
 
 /// Runs a script on another computer.
 fn reach(host: &Host, purpose: Use, script: &str) -> std::process::Command {
+    asking(host, purpose, script, false)
+}
+
+/// Nobody is asked for a password if it is `quiet`.
+fn asking(host: &Host, purpose: Use, script: &str, quiet: bool) -> std::process::Command {
     if !host.is_container() {
-        let mut command = ssh(host, purpose);
+        let mut command = ssh(host, purpose, quiet);
         // Whatever the shell of that person is.
         command.arg(format!("exec sh -c {}", quoted(script)));
         return command;
@@ -528,12 +566,13 @@ fn script(programs: &[Program]) -> String {
     )
 }
 
-fn connect(host: &Host) -> Result<Arc<Link>> {
+fn connect(host: &Host, quiet: bool) -> Result<Arc<Link>> {
     let programs = programs()?;
-    if host.is_container() {
+    // One that somebody has stopped is only started for a person.
+    if host.is_container() && !quiet {
         crate::container::wake(host.name())?;
     }
-    let mut command = reach(host, Use::Server, &script(&programs));
+    let mut command = asking(host, Use::Server, &script(&programs), quiet);
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -661,6 +700,7 @@ fn open(
         next: AtomicU64::new(1),
         waiting: Mutex::default(),
         sessions: Mutex::default(),
+        listener: Mutex::default(),
         alive: AtomicBool::new(true),
     });
     std::thread::spawn(move || {
@@ -746,6 +786,11 @@ pub fn connect_port(port: u16) -> Result<()> {
 impl Host {
     /// Connects if that has not happened yet. The thread of the window gets an error instead.
     fn link(&self) -> Result<Arc<Link>> {
+        self.reach(false)
+    }
+
+    /// The same, or without asking the person for anything if it is `quiet`.
+    pub(crate) fn reach(&self, quiet: bool) -> Result<Arc<Link>> {
         let slot = slot(self);
         let mut slot = match IN_WINDOW.get() {
             true => (slot.try_lock()).map_err(|_| anyhow!("{} is busy", self.name()))?,
@@ -756,13 +801,14 @@ impl Host {
         {
             return Ok(link.clone());
         }
-        if let Some((when, error)) = &slot.failed
+        if let Some((when, error, quietly)) = &slot.failed
             && when.elapsed() < FAILED
+            && (quiet || !quietly)
         {
             bail!("{error}");
         }
         ensure!(!IN_WINDOW.get(), "{} is not connected yet", self.name());
-        match connect(self) {
+        match connect(self, quiet) {
             Ok(link) => {
                 slot.link = Some(link.clone());
                 slot.failed = None;
@@ -770,16 +816,24 @@ impl Host {
             }
             Err(error) => {
                 slot.link = None;
-                slot.failed = Some((Instant::now(), format!("{error:#}")));
+                slot.failed = Some((Instant::now(), format!("{error:#}"), quiet));
                 Err(error)
             }
+        }
+    }
+
+    /// The next connection is a new try, also right after one that failed.
+    pub(crate) fn try_again(&self) {
+        let slot = slot(self);
+        if let Ok(mut slot) = slot.try_lock() {
+            slot.failed = None;
         }
     }
 
     /// Leads a port of this computer to one over there. The computer has to be connected.
     pub fn forward(&self, here: u16, port: u16) -> Result<()> {
         if !self.is_container() && control_dir().is_some() {
-            let done = ssh(self, Use::Forward(here, port)).output()?;
+            let done = ssh(self, Use::Forward(here, port), false).output()?;
             if done.status.success() {
                 return Ok(());
             }
@@ -931,11 +985,7 @@ pub(crate) async fn relay(
         .lock()
         .expect("not poisoned")
         .insert(id, event_tx);
-    let send = |message: Down| {
-        let mut value = serde_json::to_value(message).expect("messages are plain data");
-        there(&mut value, &host.prefix());
-        let _ = link.lines.send(value.to_string());
-    };
+    let send = |message: Down| link.say(&host, &message);
     send(Down::Start {
         session: id,
         start: Box::new(Start::new(&spec, rules.clone(), logins)),
@@ -985,46 +1035,123 @@ pub(crate) async fn relay(
 
 /// An event with the paths that we use as such, as we write them.
 fn here(event: Event, host: &Host) -> Event {
-    use crate::event::RequestKind;
-    let ours = |path: &mut String| {
-        if path.starts_with('/') {
-            *path = host.join(&*path).to_string_lossy().into_owned();
-        }
-    };
     match event {
         Event::Snapshot { dir, tree } => Event::Snapshot {
             dir: host.join(dir),
             tree,
         },
-        Event::Request(mut request) => {
-            match &mut request.kind {
-                RequestKind::Edit { paths, .. } => paths.iter_mut().for_each(ours),
-                RequestKind::Read { path } => ours(path),
-                _ => {}
-            }
-            Event::Request(request)
-        }
+        Event::Request(request) => Event::Request(crate::calls::Far::at(request, host)),
         event => event,
     }
 }
 
 // ---- Files ----
 
-pub fn is_dir(path: &Path) -> bool {
-    folder(path).unwrap_or(false)
+crate::calls::calls! { files:
+    /// Whether it is a folder. An error means that the other computer could not be asked.
+    fn folder(path: &Path) -> Result<bool>;
+
+    fn is_file(path: &Path) -> bool;
+
+    /// The same for several, which are all on one computer.
+    fn are_files(paths: &[PathBuf]) -> Vec<bool>;
+
+    fn exists(path: &Path) -> bool;
+
+    /// The real path. On another computer, `~` at the start is the home folder there.
+    fn canonicalize(path: &Path) -> Result<PathBuf>;
+
+    fn content(path: &Path) -> Result<Bytes>;
+
+    fn put(path: &Path, content: &Bytes) -> Result<()>;
+
+    /// Makes an empty file, and the folders it is in.
+    fn create(path: &Path) -> Result<()>;
+
+    fn create_dir(path: &Path) -> Result<()>;
+
+    /// Moves a file or a folder. What is already at the new place stays, and this fails.
+    fn rename(from: &Path, to: &Path) -> Result<()>;
+
+    /// Deletes a file, or a folder with all that is in it. Of a link only the link itself.
+    fn remove(path: &Path) -> Result<()>;
+
+    fn size(path: &Path) -> Result<u64>;
+
+    /// Changes when somebody writes to the file.
+    fn stamp(path: &Path) -> Result<(u64, u64)>;
+
+    /// Names of the folders in a folder, those that start with a dot last.
+    fn folders(path: &Path) -> Result<Vec<String>>;
 }
 
-/// Whether it is a folder. An error means that the other computer could not be asked.
-pub fn folder(path: &Path) -> Result<bool> {
-    match of(path) {
-        Some(host) => host.call("is_dir", (path,)),
-        None => Ok(path.is_dir()),
-    }
+pub fn is_dir(path: &Path) -> bool {
+    folder(path).unwrap_or(false)
 }
 
 /// For a folder that was fine before. One on another computer may not be reachable yet.
 pub fn may_be_dir(path: &Path) -> bool {
     of(path).is_some() || path.is_dir()
+}
+
+pub fn read(path: &Path) -> Result<Vec<u8>> {
+    Ok(content(path)?.0)
+}
+
+pub fn read_to_string(path: &Path) -> Result<String> {
+    Ok(String::from_utf8(read(path)?)?)
+}
+
+/// Where a picture from another computer is kept on this one.
+fn picture_place(path: &Path) -> PathBuf {
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    let name: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let kind = path.extension().map_or("png".into(), |kind| kind.to_string_lossy());
+    let dir = crate::config::data_dir().join("server-pictures");
+    dir.join(format!("{name}.{kind}"))
+}
+
+/// A picture as a file on this computer, if it is here by now.
+pub fn picture_by_now(path: &Path) -> Option<PathBuf> {
+    match of(path) {
+        None => Some(path.into()),
+        Some(_) => Some(picture_place(path)).filter(|file| file.is_file()),
+    }
+}
+
+/// The same, but one from another computer is copied the first time.
+pub fn picture(path: &Path) -> Result<PathBuf> {
+    static OLD: std::sync::Once = std::sync::Once::new();
+    if let Some(file) = picture_by_now(path) {
+        return Ok(file);
+    }
+    let file = picture_place(path);
+    if let Some(dir) = file.parent() {
+        OLD.call_once(|| crate::serve::forget_pictures(dir));
+    }
+    let bytes = read(path)?;
+    // Nobody may see half of it.
+    let part = file.with_extension(uuid::Uuid::new_v4().to_string());
+    write(&part, bytes)?;
+    std::fs::rename(&part, &file)?;
+    Ok(file)
+}
+
+/// Creates the folder of the file if needed.
+pub fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    put(path, &Bytes(bytes.as_ref().to_vec()))
+}
+
+/// Copies a file. What is already at the new place stays, and this fails.
+pub fn copy(from: &Path, to: &Path) -> Result<()> {
+    if of(from).is_some() {
+        let bytes = read(from)?;
+        create(to)?;
+        return write(to, bytes);
+    }
+    create(to)?;
+    std::fs::copy(from, to)?;
+    Ok(())
 }
 
 /// What is known about files that a conversation mentions, and what is still being asked.
@@ -1069,15 +1196,13 @@ fn ask_for_files() {
             // Only cleared once all of it is known, so that one thread asks at a time.
             break;
         }
-        let mut by_host: BTreeMap<Host, Vec<PathBuf>> = BTreeMap::new();
+        let mut by_host: BTreeMap<Option<Host>, Vec<PathBuf>> = BTreeMap::new();
         done += paths.len();
         for path in paths {
-            if let Some(host) = of(&path) {
-                by_host.entry(host).or_default().push(path);
-            }
+            by_host.entry(of(&path)).or_default().push(path);
         }
-        for (host, paths) in by_host {
-            let answers: Vec<bool> = host.call("are_files", (&paths,)).unwrap_or_default();
+        for paths in by_host.into_values() {
+            let answers = are_files(&paths);
             let answers = answers.into_iter().chain(std::iter::repeat(false));
             let mut mentioned = MENTIONED.lock().expect("not poisoned");
             for (path, is) in paths.into_iter().zip(answers) {
@@ -1086,147 +1211,6 @@ fn ask_for_files() {
         }
     }
     MENTIONED.lock().expect("not poisoned").asked.clear();
-}
-
-pub fn is_file(path: &Path) -> bool {
-    match of(path) {
-        Some(host) => host.call("is_file", (path,)).unwrap_or(false),
-        None => path.is_file(),
-    }
-}
-
-pub fn exists(path: &Path) -> bool {
-    match of(path) {
-        Some(host) => host.call("exists", (path,)).unwrap_or(false),
-        None => path.exists(),
-    }
-}
-
-/// The real path. On another computer, `~` at the start is the home folder there.
-pub fn canonicalize(path: &Path) -> Result<PathBuf> {
-    match of(path) {
-        Some(host) => (host.call::<PathBuf>("canonicalize", (path,))).map(|p| host.join(p)),
-        None => Ok(path.canonicalize()?),
-    }
-}
-
-pub fn read(path: &Path) -> Result<Vec<u8>> {
-    use base64::Engine as _;
-    let Some(host) = of(path) else {
-        return Ok(std::fs::read(path)?);
-    };
-    let text: String = host.call("read", (path,))?;
-    Ok(base64::engine::general_purpose::STANDARD.decode(text)?)
-}
-
-pub fn read_to_string(path: &Path) -> Result<String> {
-    Ok(String::from_utf8(read(path)?)?)
-}
-
-/// Creates the folder of the file if needed.
-pub fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
-    use base64::Engine as _;
-    if let Some(host) = of(path) {
-        let text = base64::engine::general_purpose::STANDARD.encode(bytes);
-        return host.call("write", (path, text));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    Ok(std::fs::write(path, bytes)?)
-}
-
-/// Makes an empty file, and the folders it is in.
-pub fn create(path: &Path) -> Result<()> {
-    if let Some(host) = of(path) {
-        return host.call("create", (path,));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::File::create_new(path)?;
-    Ok(())
-}
-
-pub fn create_dir(path: &Path) -> Result<()> {
-    if let Some(host) = of(path) {
-        return host.call("create_dir", (path,));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    Ok(std::fs::create_dir(path)?)
-}
-
-/// Copies a file. What is already at the new place stays, and this fails.
-pub fn copy(from: &Path, to: &Path) -> Result<()> {
-    if of(from).is_some() {
-        let bytes = read(from)?;
-        create(to)?;
-        return write(to, bytes);
-    }
-    create(to)?;
-    std::fs::copy(from, to)?;
-    Ok(())
-}
-
-/// Moves a file or a folder. What is already at the new place stays, and this fails.
-pub fn rename(from: &Path, to: &Path) -> Result<()> {
-    if let Some(host) = of(from) {
-        return host.call("rename", (from, to));
-    }
-    if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // On disks that take `A` and `a` for the same name, the other one is this file.
-    let same = || Ok::<_, std::io::Error>(from.canonicalize()? == to.canonicalize()?);
-    if to.symlink_metadata().is_ok() && !same().unwrap_or(false) {
-        bail!("{} already exists", to.display());
-    }
-    Ok(std::fs::rename(from, to)?)
-}
-
-/// Deletes a file, or a folder with all that is in it. Of a link only the link itself.
-pub fn remove(path: &Path) -> Result<()> {
-    if let Some(host) = of(path) {
-        return host.call("remove", (path,));
-    }
-    match path.symlink_metadata()?.is_dir() {
-        true => std::fs::remove_dir_all(path)?,
-        false => std::fs::remove_file(path)?,
-    }
-    Ok(())
-}
-
-pub fn size(path: &Path) -> Result<u64> {
-    match of(path) {
-        Some(host) => host.call("size", (path,)),
-        None => Ok(path.metadata()?.len()),
-    }
-}
-
-/// Changes when somebody writes to the file.
-pub fn stamp(path: &Path) -> Result<(u64, u64)> {
-    if let Some(host) = of(path) {
-        return host.call("stamp", (path,));
-    }
-    let about = path.metadata()?;
-    let since = about.modified()?.duration_since(std::time::UNIX_EPOCH);
-    Ok((since.unwrap_or_default().as_nanos() as u64, about.len()))
-}
-
-/// Names of the folders in a folder, those that start with a dot last.
-pub fn folders(path: &Path) -> Result<Vec<String>> {
-    if let Some(host) = of(path) {
-        return host.call("folders", (path,));
-    }
-    let entries = std::fs::read_dir(path)?.flatten();
-    let mut names: Vec<String> = entries
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort_by_key(|n| (n.starts_with('.'), n.to_lowercase()));
-    Ok(names)
 }
 
 #[cfg(test)]
