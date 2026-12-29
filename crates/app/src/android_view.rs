@@ -591,9 +591,14 @@ impl AndroidView {
             let text = "Android is starting. The first start can take a few minutes.".to_owned();
             notes.push(self.note(p.orange, text, cx).into_any_element());
         }
+        let narrow = self.room.get().width < NARROW;
         let crash = self.crashes.iter().rev().find(|crash| crash.mine);
         if let Some(crash) = crash.filter(|crash| crash.number > self.dismissed) {
-            let text = format!("{} crashed: {}", visible(&crash.app), visible(&crash.title));
+            let text = format!(
+                "Crash in {}: {}",
+                visible(&crash.app),
+                visible(&crash.title)
+            );
             let sent = crash.clone();
             let note = self
                 .note(p.red, text, cx)
@@ -611,7 +616,12 @@ impl AndroidView {
                 .child(
                     quiet("crash-chat", cx)
                         .xsmall()
-                        .label("Add to message")
+                        .map(|this| match narrow {
+                            true => this
+                                .icon(IconName::MessageSquarePlus)
+                                .tooltip("Add to message"),
+                            false => this.label("Add to message"),
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.dismiss();
                             this.send_crash(&sent, window, cx);
