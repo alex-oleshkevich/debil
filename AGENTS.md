@@ -15,7 +15,7 @@ look. It talks to OpenAI-compatible APIs, Claude Code, Codex and any agent over 
 ## Tracker
 
 Denrei, project `DEB`: issues, epics, plans, research, mockups and releases. It replaces beads; `.beads` and `docs/issues` are only history.
-A branch, a commit and a pull request name their issue (`DEB-12`).
+A branch name has the issue key, and a pull request title starts with it (`DEB-12 ...`).
 
 ## Skills
 

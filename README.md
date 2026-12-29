@@ -239,7 +239,7 @@ A new kind of agent is one file in `crates/core/src/provider`, which turns its p
 
 ## Known gaps
 
-What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs/LIVE-TEST.md). Open work is in [docs/issues](docs/issues), and finished plans in
+What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs/LIVE-TEST.md). Open work is tracked in Denrei, [docs/issues](docs/issues) keeps older notes, and finished plans are in
 [docs/history](docs/history).
 
 **Not proven**

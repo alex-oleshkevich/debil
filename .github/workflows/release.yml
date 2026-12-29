@@ -110,7 +110,10 @@ jobs:
           fi
           version=${GITHUB_REF_NAME#v}
           url="https://denrei.dev/api/workspaces/$DENREI_WORKSPACE/projects/$DENREI_PROJECT_ID/releases"
-          auth="Authorization: Bearer $DENREI_API_KEY"
-          id=$(curl --fail-with-body -sS -H "$auth" -G --data-urlencode "version=$version" "$url" |
-            jq -er 'if length == 1 then .[0].release_id else error("Expected one release with this version") end')
-          curl --fail-with-body -sS -H "$auth" -H 'Content-Type: application/json' --data '{}' "$url/$id/ship"
+          # The key stays out of the command line of curl.
+          auth() { printf 'Authorization: Bearer %s' "$DENREI_API_KEY"; }
+          releases=$(curl --fail-with-body -sS -H @<(auth) -G --data-urlencode "version=$version" "$url")
+          id=$(jq -er --arg version "$version" \
+            'if length == 1 and (.[0].version | ascii_downcase) == ($version | ascii_downcase)
+             then .[0].release_id else error("Expected one release with this version") end' <<<"$releases")
+          curl --fail-with-body -sS -H @<(auth) -H 'Content-Type: application/json' --data '{}' "$url/$id/ship"
