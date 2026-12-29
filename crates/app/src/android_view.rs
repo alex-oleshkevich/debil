@@ -9,6 +9,7 @@ use debil_core::android::{
 };
 use debil_core::event::Level;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
@@ -33,6 +34,13 @@ const MARKED: Duration = Duration::from_millis(2500);
 const WHEEL: Duration = Duration::from_millis(140);
 /// The log is beside the screen from this width on, and below it otherwise.
 const WIDE: Pixels = px(720.);
+/// In a panel that is not even this high it is beside the screen from less width on.
+const LOW: Pixels = px(440.);
+const WIDE_IF_LOW: Pixels = px(440.);
+/// With less width the header has no room for words about the agent.
+const NARROW: Pixels = px(520.);
+/// The same for the words and the filter above the log.
+const NARROW_LOG: Pixels = px(370.);
 const LEVELS: [(char, &str); 5] = [
     ('V', "Everything"),
     ('D', "Debug and above"),
@@ -45,6 +53,7 @@ static VIEWERS: AtomicU64 = AtomicU64::new(0);
 
 pub struct AndroidView {
     session: String,
+    model: Entity<Model>,
     hub: Arc<Hub>,
     to_chat: ToChat,
     viewer: u64,
@@ -59,7 +68,8 @@ pub struct AndroidView {
     /// Room for the picture, and where it is.
     area: Rc<Cell<Size<Pixels>>>,
     bounds: Bounds<Pixels>,
-    width: Rc<Cell<Pixels>>,
+    /// Of the whole tab.
+    room: Rc<Cell<Size<Pixels>>>,
     pressed: bool,
     wheel: Option<(Point<f32>, Task<()>)>,
     unmark: Task<()>,
@@ -137,6 +147,7 @@ impl AndroidView {
                     this.sync(cx);
                 }
             }),
+            cx.observe(&model, |this, _, cx| this.forget_idle(cx)),
             cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.refilter(cx);
@@ -146,6 +157,7 @@ impl AndroidView {
         hub.look();
         let mut this = Self {
             session,
+            model,
             to_chat,
             viewer: VIEWERS.fetch_add(1, Ordering::Relaxed),
             screen: None,
@@ -157,7 +169,7 @@ impl AndroidView {
             unseen: 0,
             area: Rc::default(),
             bounds: Bounds::default(),
-            width: Rc::default(),
+            room: Rc::default(),
             pressed: false,
             wheel: None,
             unmark: Task::ready(()),
@@ -187,7 +199,26 @@ impl AndroidView {
         }
     }
 
+    fn forget_idle(&self, cx: &App) {
+        let model = self.model.read(cx);
+        self.hub.forget_idle(&self.session, |who| {
+            model
+                .session(who)
+                .is_some_and(|session| session.is_working())
+        });
+    }
+
+    /// The part of the width that the log gets beside the screen. `None` if it is below.
+    fn beside(&self) -> Option<f32> {
+        let room = self.room.get();
+        match room.height < LOW {
+            true => (room.width > WIDE_IF_LOW).then_some(0.6),
+            false => (room.width > WIDE).then_some(0.5),
+        }
+    }
+
     fn sync(&mut self, cx: &mut Context<Self>) {
+        self.forget_idle(cx);
         self.overview = self.hub.overview();
         let new = self.hub.screen(&self.session);
         let device = |screen: &Option<Screen>| screen.as_ref().map(|s| (s.avd.id.clone(), s.since));
@@ -381,6 +412,11 @@ impl AndroidView {
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let view = cx.weak_entity();
+        let narrow = self.room.get().width < NARROW;
+        let name = |avd: &Avd| match narrow {
+            true => visible(&avd.name),
+            false => title(avd),
+        };
         let devices = self
             .overview
             .as_ref()
@@ -418,27 +454,31 @@ impl AndroidView {
             .border_color(p.line)
             .child(dot(color).ml_1())
             .child(
-                quiet("android-device", cx)
-                    .label(current.as_ref().map_or("Choose a device".into(), title))
-                    .dropdown_caret(true)
-                    .disabled(devices.is_empty())
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for device in &devices {
-                            let (view, avd) = (view.clone(), device.avd.clone());
-                            let state = if device.on { "" } else { " (off)" };
-                            menu = menu.item(
-                                PopupMenuItem::new(format!("{}{state}", title(&avd)))
-                                    .checked(chosen.as_ref() == Some(&avd.id))
-                                    .on_click(move |_, _, cx| {
-                                        let avd = avd.clone();
-                                        let _ = view.update(cx, |this, cx| this.open(avd, cx));
-                                    }),
-                            );
-                        }
-                        menu
-                    }),
+                // A long name is cut off before a button is.
+                div().min_w_0().overflow_hidden().child(
+                    quiet("android-device", cx)
+                        .label(current.as_ref().map_or("Choose a device".into(), name))
+                        .dropdown_caret(true)
+                        .disabled(devices.is_empty())
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for device in &devices {
+                                let (view, avd) = (view.clone(), device.avd.clone());
+                                let state = if device.on { "" } else { " (off)" };
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("{}{state}", title(&avd)))
+                                        .checked(chosen.as_ref() == Some(&avd.id))
+                                        .on_click(move |_, _, cx| {
+                                            let avd = avd.clone();
+                                            let _ = view.update(cx, |this, cx| this.open(avd, cx));
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                ),
             )
             .child(div().flex_1())
+            .children(self.agent(cx))
             .child(
                 quiet("android-rotate", cx)
                     .icon(IconName::RotateCwSquare)
@@ -475,7 +515,53 @@ impl AndroidView {
             .into_any_element()
     }
 
-    /// A line above the picture.
+    /// Who has the device, while an agent has something to do with it.
+    fn agent(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = palette(cx);
+        let screen = self.screen.as_ref()?;
+        if !matches!(screen.phase, Phase::Ready | Phase::Booting) {
+            return None;
+        }
+        let waits = screen.taken || screen.waiting;
+        if !waits && !screen.used {
+            return None;
+        }
+        let (text, color) = match (screen.waiting, screen.taken) {
+            (true, _) => ("The agent waits for you", p.orange),
+            (_, true) => ("The agent only watches", p.soft),
+            _ => ("Agent is using it", p.blue),
+        };
+        let narrow = self.room.get().width < NARROW;
+        let sign = h_flex()
+            .id("android-agent")
+            .flex_none()
+            .gap_1()
+            .text_color(color)
+            .child(Icon::new(IconName::Bot).small())
+            .when(!narrow, |this| this.child(text))
+            .when(narrow, |this| this.tooltip(tip(text)));
+        let button = match waits {
+            true => Button::new("android-back")
+                .small()
+                .outline()
+                .label("Hand back")
+                .tooltip("The agent goes on")
+                .on_click(cx.listener(|this, _, _, _| this.hub.hand_back(&this.session))),
+            false => Button::new("android-take")
+                .small()
+                .outline()
+                .label("Take over")
+                .tooltip("The agent waits until you hand it back")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.hub.take_over(&this.session);
+                    this.focus.focus(window, cx);
+                })),
+        };
+        let both = h_flex().flex_none().gap_2().pr_1().child(sign);
+        Some(both.child(button).into_any_element())
+    }
+
+    /// A line below the picture.
     fn note(&self, color: Hsla, text: String, cx: &App) -> Div {
         let p = palette(cx);
         h_flex()
@@ -484,7 +570,7 @@ impl AndroidView {
             .min_h(px(32.))
             .px_3()
             .gap_2()
-            .border_b_1()
+            .border_t_1()
             .border_color(p.line)
             .bg(p.chosen)
             .child(dot(color))
@@ -501,21 +587,18 @@ impl AndroidView {
         let Some(screen) = &self.screen else {
             return notes;
         };
-        if screen.waiting {
-            let back = quiet("android-back", cx)
-                .xsmall()
-                .label("Give it back")
-                .on_click(cx.listener(|this, _, _, _| this.hub.give_back(&this.session)));
-            let text = "You have the device. The agent waits.".to_owned();
-            notes.push(self.note(p.blue, text, cx).child(back).into_any_element());
-        }
         if screen.phase == Phase::Booting && self.image.is_some() {
             let text = "Android is starting. The first start can take a few minutes.".to_owned();
             notes.push(self.note(p.orange, text, cx).into_any_element());
         }
+        let narrow = self.room.get().width < NARROW;
         let crash = self.crashes.iter().rev().find(|crash| crash.mine);
         if let Some(crash) = crash.filter(|crash| crash.number > self.dismissed) {
-            let text = format!("{} crashed: {}", visible(&crash.app), visible(&crash.title));
+            let text = format!(
+                "Crash in {}: {}",
+                visible(&crash.app),
+                visible(&crash.title)
+            );
             let sent = crash.clone();
             let note = self
                 .note(p.red, text, cx)
@@ -533,7 +616,12 @@ impl AndroidView {
                 .child(
                     quiet("crash-chat", cx)
                         .xsmall()
-                        .label("Add to message")
+                        .map(|this| match narrow {
+                            true => this
+                                .icon(IconName::MessageSquarePlus)
+                                .tooltip("Add to message"),
+                            false => this.label("Add to message"),
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.dismiss();
                             this.send_crash(&sent, window, cx);
@@ -655,7 +743,7 @@ impl AndroidView {
                 canvas(
                     {
                         let view = view.clone();
-                        // A note above must not move the picture away under a finger.
+                        // A note must not move the picture away under a finger.
                         move |bounds, _, cx| {
                             view.update(cx, |this, _| {
                                 if !this.pressed {
@@ -705,12 +793,13 @@ impl AndroidView {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.key(event, cx)));
         let button = |id: &'static str, icon, label: &'static str, key: &'static str| {
-            quiet(id, cx).icon(icon).label(label).on_click(cx.listener(
-                move |this, _, window, cx| {
+            quiet(id, cx)
+                .icon(icon)
+                .tooltip(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.hub.input(&this.session, Touch::Key(key));
                     this.focus.focus(window, cx);
-                },
-            ))
+                }))
         };
         let asks = cx.entity();
         let shown = self.image.is_some() && !self.is_stopping();
@@ -749,12 +838,10 @@ impl AndroidView {
                 h_flex()
                     .flex_none()
                     .w_full()
-                    .h(px(30.))
+                    .h(px(32.))
+                    .pb_2()
                     .justify_center()
-                    .gap_3()
-                    .border_t_1()
-                    .border_color(p.line)
-                    .bg(p.bar)
+                    .gap_4()
                     .child(button(
                         "android-key-back",
                         IconName::ChevronLeft,
@@ -1005,6 +1092,15 @@ impl AndroidView {
             this.child(div().text_color(p.red).child(count.to_string()))
         });
         let lines = !self.only_crashes;
+        let narrow = self.room.get().width * self.beside().unwrap_or(1.) < NARROW_LOG;
+        let what = quiet("log-what", cx).xsmall();
+        let what = match narrow {
+            true => what.icon(IconName::ListFilter).tooltip("What is shown"),
+            false => what
+                .label(if all { "All apps" } else { "Your apps" })
+                .dropdown_caret(true),
+        };
+        let filters = lines && (!narrow || !self.filter.read(cx).value().is_empty());
         let header = h_flex()
             .flex_none()
             .w_full()
@@ -1020,7 +1116,7 @@ impl AndroidView {
                     .accessibility_label(format!("Crashes: {count}"))
                     .child(crashes),
             )
-            .child(div().flex_1().min_w(px(60.)).when(lines, |this| {
+            .child(div().flex_1().when(filters, |this| {
                 this.child(
                     Input::new(&self.filter)
                         .xsmall()
@@ -1028,44 +1124,33 @@ impl AndroidView {
                 )
             }))
             .when(lines, |this| {
-                this.child(
-                    quiet("log-what", cx)
-                        .xsmall()
-                        .label(if all { "All apps" } else { "Your apps" })
-                        .dropdown_caret(true)
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for (every, label) in
-                                [(false, "Your apps"), (true, "All apps and Android")]
-                            {
-                                let view = view.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(label).checked(all == every).on_click(
-                                        move |_, _, cx| {
-                                            let _ = view.update(cx, |this, cx| {
-                                                this.all_apps = every;
-                                                this.refilter(cx);
-                                            });
-                                        },
-                                    ),
-                                );
-                            }
-                            menu = menu.separator();
-                            for (least, label) in LEVELS {
-                                let view = view.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(label).checked(level == least).on_click(
-                                        move |_, _, cx| {
-                                            let _ = view.update(cx, |this, cx| {
-                                                this.level = least;
-                                                this.refilter(cx);
-                                            });
-                                        },
-                                    ),
-                                );
-                            }
-                            menu
-                        }),
-                )
+                this.child(what.dropdown_menu(move |mut menu, _, _| {
+                    for (every, label) in [(false, "Your apps"), (true, "All apps and Android")] {
+                        let view = view.clone();
+                        menu = menu.item(PopupMenuItem::new(label).checked(all == every).on_click(
+                            move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.all_apps = every;
+                                    this.refilter(cx);
+                                });
+                            },
+                        ));
+                    }
+                    menu = menu.separator();
+                    for (least, label) in LEVELS {
+                        let view = view.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(label).checked(level == least).on_click(
+                                move |_, _, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.level = least;
+                                        this.refilter(cx);
+                                    });
+                                },
+                            ));
+                    }
+                    menu
+                }))
                 .child(
                     quiet("log-pause", cx)
                         .xsmall()
@@ -1143,7 +1228,7 @@ impl AndroidView {
                 (false, _) => "No line fits.",
                 (_, true) => "The log is empty.",
                 _ => {
-                    "The apps you installed have logged nothing. The log of Android itself is under “Your apps”."
+                    "The apps you installed have logged nothing. The menu above also shows the log of Android itself."
                 }
             };
             return div()
@@ -1358,11 +1443,11 @@ impl Render for AndroidView {
             Some(_) => self.device(cx),
         };
         let log = self.log && matches!(phase, Some(Phase::Ready | Phase::Booting));
-        let wide = self.width.get() > WIDE;
-        let width = self.width.clone();
+        let beside = self.beside();
+        let room = self.room.clone();
         let content = div()
             .flex()
-            .when(!wide, |this| this.flex_col())
+            .when(beside.is_none(), |this| this.flex_col())
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1372,9 +1457,9 @@ impl Render for AndroidView {
                     div()
                         .flex_none()
                         .border_color(p.line)
-                        .map(|this| match wide {
-                            true => this.w(relative(0.5)).h_full().border_l_1(),
-                            false => this.w_full().h(relative(0.32)).border_t_1(),
+                        .map(|this| match beside {
+                            Some(part) => this.w(relative(part)).h_full().border_l_1(),
+                            None => this.w_full().h(relative(0.32)).border_t_1(),
                         })
                         .child(self.log_panel(cx)),
                 )
@@ -1386,7 +1471,7 @@ impl Render for AndroidView {
             .child(
                 canvas(
                     move |bounds, window, _| {
-                        if (width.replace(bounds.size.width) > WIDE) != (bounds.size.width > WIDE) {
+                        if room.replace(bounds.size) != bounds.size {
                             window.request_animation_frame();
                         }
                     },
@@ -1396,7 +1481,7 @@ impl Render for AndroidView {
                 .size_full(),
             )
             .child(self.header(cx))
-            .children(self.notes(cx))
             .child(content)
+            .children(self.notes(cx))
     }
 }

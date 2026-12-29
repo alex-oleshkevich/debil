@@ -854,8 +854,13 @@ fn codex_is_told_about_rules_folders_and_the_model() {
         rule(spec, Effect::Deny, "Tool(mcp__known__drop)");
         rule(spec, Effect::Ask, "Tool(mcp__known__send)");
         rule(spec, Effect::Deny, "Tool(mcp__unknown__*)");
+        rule(spec, Effect::Deny, "Tool(mcp__far.one__drop)");
         rule(spec, Effect::Deny, "Read(secret/**)");
     });
+    let servers = json!({ "mcpServers": {
+        "far.one": { "command": "far", "disabledTools": ["wipe"] }, "near": { "command": "near" }
+    } });
+    write(run.dir.path(), ".debil/mcp_config.json", &servers.to_string());
     run.prompt("told");
     assert_eq!(run.end(), TurnEnd::Completed);
     let told: Value = serde_json::from_str(&run.text()).unwrap();
@@ -867,6 +872,8 @@ fn codex_is_told_about_rules_folders_and_the_model() {
     let config = json!({
         "mcp_servers.known.disabled_tools": ["drop"],
         "mcp_servers.known.tools.send.approval_mode": "prompt",
+        "mcp_servers.far_one.disabled_tools": ["burn", "drop", "wipe"],
+        "mcp_servers.near": { "command": "near", "args": [], "env": {} },
     });
     assert_eq!(told["config"], config);
     assert!(
@@ -3313,7 +3320,7 @@ fn fake_codex(lines: Lines) {
                 "sandbox": { "type": "workspaceWrite" } } }),
             ),
             "config/read" => {
-                out(json!({ "id": id, "result": { "config": { "mcp_servers": { "known": {} } } } }))
+                out(json!({ "id": id, "result": { "config": { "mcp_servers": { "known": {}, "far_one": { "url": "https://far.example", "disabled_tools": ["burn"] } } } } }))
             }
             "model/list" => {
                 let first = frame["params"]["cursor"].is_null();

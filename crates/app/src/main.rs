@@ -17,6 +17,7 @@ mod editor;
 mod editor_pages;
 mod explorer;
 mod fetching;
+mod file_page;
 mod find;
 #[cfg(all(test, feature = "driver"))]
 mod headless;
@@ -39,11 +40,11 @@ mod palette;
 mod pane;
 mod pdf_view;
 mod picture;
+mod places;
 mod player;
 mod progress;
 mod pull_view;
 mod question;
-mod rail;
 mod remote;
 mod report;
 mod debugger;
@@ -54,6 +55,7 @@ mod sessions_page;
 mod settings_view;
 mod shell;
 mod sidebar;
+mod splits;
 mod stop_window;
 mod symbols;
 mod terminal;
@@ -77,7 +79,7 @@ use model::Model;
 use shell::Start;
 use std::path::PathBuf;
 
-/// Goes to a place of the rail, counted from the top.
+/// Goes to one of the places, in the order of the menu.
 #[derive(Clone, PartialEq, gpui_kit::Action)]
 #[action(namespace = debil, no_json)]
 pub struct GoTo(pub usize);
@@ -146,8 +148,12 @@ actions!(
         NextProblem,
         PreviousProblem,
         SmartPaste,
+        ResetPanels,
+        SplitRight,
         StopTurn,
+        ToggleAgentSide,
         ToggleChanges,
+        ToggleConversation,
         OpenBrowser,
         TogglePane,
         ToggleSidebar,
@@ -216,6 +222,7 @@ fn own_keys() -> Vec<KeyBinding> {
         KeyBinding::new(cmd!("shift-n"), NewWindow, None),
         KeyBinding::new(cmd!("b"), ToggleSidebar, None),
         KeyBinding::new(cmd!("alt-b"), TogglePane, None),
+        KeyBinding::new(cmd!("\\"), SplitRight, None),
         KeyBinding::new(cmd!("?"), ToggleSurface, None),
         KeyBinding::new(cmd!("shift-g"), ToggleChanges, None),
         KeyBinding::new(cmd!("alt-d"), MarkDone, None),
@@ -317,6 +324,7 @@ fn own_keys() -> Vec<KeyBinding> {
         "ctrl-b",
         "ctrl-g",
         "ctrl-/",
+        "ctrl-\\",
         "ctrl-e",
         "ctrl-s",
         "ctrl-q",
@@ -348,6 +356,8 @@ fn own_keys() -> Vec<KeyBinding> {
         keys.push(KeyBinding::new("alt-right", PageForward, Some(place)));
     }
     keys.extend(shell_keys.map(|key| KeyBinding::new(key, NoAction, Some("Terminal"))));
+    // Help, Tab and a new line in many programs. The palette has another key.
+    keys.extend(["f1", "ctrl-i", "ctrl-j"].map(|key| KeyBinding::new(key, NoAction, Some("TerminalApp"))));
     let places = [
         cmd!("1"),
         cmd!("2"),

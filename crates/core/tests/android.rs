@@ -605,7 +605,7 @@ async fn an_agent_and_a_person_share_a_device(dir: &Path) {
                 down: false,
             },
         );
-        hub.give_back("s");
+        hub.hand_back("s");
         Instant::now()
     };
     let (pressed, given) = tokio::join!(press, person);
@@ -619,6 +619,37 @@ async fn an_agent_and_a_person_share_a_device(dir: &Path) {
         let (x, y) = (0.5, 0.5);
         hub.input("s", Input::Touch { x, y, down });
     };
+
+    // Taken over, it stays with the person however long they do not touch it. Looking is free.
+    assert!(hub.screen("s").unwrap().used);
+    hub.forget_idle("s", |who| who == "s");
+    assert!(hub.screen("s").unwrap().used);
+    hub.forget_idle("s", |_| false);
+    assert!(!hub.screen("s").unwrap().used);
+    touch(true);
+    touch(false);
+    hub.take_over("s");
+    act(json!({ "action": "look" })).await.unwrap();
+    let press = act(json!({ "action": "press", "name": "Save" }));
+    let person = async {
+        until("the agent waits", || hub.screen("s")?.waiting.then_some(())).await;
+        let before = calls().matches("24 1 32").count();
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        let screen = hub.screen("s").unwrap();
+        assert!(screen.taken && screen.waiting);
+        assert_eq!(calls().matches("24 1 32").count(), before);
+        hub.hand_back("s");
+    };
+    let (pressed, ()) = tokio::join!(press, person);
+    pressed.unwrap();
+    assert!(!hub.screen("s").unwrap().taken);
+    // Whoever closes the tab cannot hand it back any more.
+    hub.open("other", small());
+    hub.take_over("other");
+    assert!(hub.screen("s").unwrap().taken);
+    hub.leave("other");
+    assert!(!hub.screen("s").unwrap().taken);
+
     touch(true);
     hub.input("s", Input::Key("back"));
     until("the key", || calls().contains("sendKey").then_some(())).await;

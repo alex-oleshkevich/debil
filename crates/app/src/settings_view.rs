@@ -657,6 +657,13 @@ impl SettingsView {
                 let on = *on;
                 this.change(cx, |s| s.links_in_app = on);
             }));
+        let agent_left = Switch::new("agent-left")
+            .checked(settings.agent_left)
+            .accessibility_label("Agent on the left")
+            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                let on = *on;
+                this.change(cx, |s| s.agent_left = on);
+            }));
         let forward = Switch::new("forward-ssh-agent")
             .checked(settings.forward_ssh_agent)
             .accessibility_label("Use your ssh keys on servers")
@@ -872,6 +879,11 @@ impl SettingsView {
                     Entry::new("Font", "", font),
                     Entry::new("Code font", "Editor, terminal, diffs and code.", code_font),
                     Entry::new("Code size", "", code_size),
+                    Entry::new(
+                        "Agent on the left",
+                        "The conversation and the panels beside it change sides.",
+                        agent_left,
+                    ),
                 ],
             ),
             (

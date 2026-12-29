@@ -1,6 +1,6 @@
 //! What can be done with the files and folders of the Explorer.
 
-use crate::editor::EditorView;
+use crate::editor::{Around, EditorView};
 use crate::question::Question;
 use crate::shell::confirm;
 use crate::theme::palette;
@@ -101,8 +101,8 @@ pub(crate) fn tab_menu(menu: PopupMenu, view: &WeakEntity<EditorView>, path: Pat
             let _ = view.update(cx, |view, cx| run(view, path.clone(), window, cx));
         })
     };
-    let near = host::of(&path).is_none();
-    menu.item(entry("Close", |view, path, window, cx| view.close(&path, window, cx)))
+    let menu = menu
+        .item(entry("Close", |view, path, window, cx| view.close(&path, window, cx)))
         .item(entry("Close others", |view, path, window, cx| {
             view.close_saved(|at, own| at != own, &path, window, cx)
         }))
@@ -112,8 +112,21 @@ pub(crate) fn tab_menu(menu: PopupMenu, view: &WeakEntity<EditorView>, path: Pat
         .item(entry("Close all saved", |view, path, window, cx| {
             view.close_saved(|_, _| true, &path, window, cx)
         }))
-        .separator()
-        .item(entry("Add to the message", EditorView::mention))
+        .separator();
+    name_menu(menu, view, path)
+}
+
+/// What a tab offers for its file, wherever the tab is.
+pub(crate) fn name_menu(menu: PopupMenu, view: &WeakEntity<EditorView>, path: PathBuf) -> PopupMenu {
+    let entry = |label: &str,
+                 run: fn(&mut EditorView, PathBuf, &mut Window, &mut Context<EditorView>)| {
+        let (view, path) = (view.clone(), path.clone());
+        PopupMenuItem::new(label.to_owned()).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |view, cx| run(view, path.clone(), window, cx));
+        })
+    };
+    let near = host::of(&path).is_none();
+    menu.item(entry("Add to the message", EditorView::mention))
         .item(entry("Open in the terminal", |view, path, window, cx| {
             let folder = path.parent().unwrap_or(&path).to_owned();
             view.terminal_at(folder, window, cx)
@@ -261,11 +274,22 @@ impl EditorView {
                 })
             };
             let front = this.open.get(this.active).map(|f| f.path.clone());
-            let open: Vec<_> = this.open.iter().filter_map(|f| moved(&f.path)).collect();
+            let open = this.open.iter();
+            let open = open.filter_map(|f| Some((f.path.clone(), moved(&f.path)?)));
+            let open: Vec<_> = open.collect();
+            for (from, to) in &open {
+                this.tell(Around::Moved(from.clone(), to.clone()), cx);
+            }
             this.close_below(&old, window, cx);
+            let open = open.into_iter().map(|(_, to)| to);
+            if this.compact {
+                // Their tabs stay where they are.
+                open.for_each(|path| this.bring_back(&path, window, cx));
+                return;
+            }
             // The last one that is opened comes to the front.
             let front = front.map(|path| moved(&path).unwrap_or(path));
-            for path in open.into_iter().chain(front) {
+            for path in open.chain(front) {
                 this.open_file(path, None, window, cx);
             }
         };

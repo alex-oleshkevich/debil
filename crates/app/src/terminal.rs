@@ -36,6 +36,8 @@ use std::time::Instant;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const PADDING: Pixels = px(8.);
+/// Around the screen of a terminal app, whose edge is outside of its cells.
+const MARGIN: Pixels = px(14.);
 /// Lines of output that `@terminal` stands for.
 const RECENT: i32 = 200;
 /// How long a shell may take to be ready for several lines.
@@ -56,6 +58,15 @@ struct Stage {
     /// How many cells there is room for at the usual size of the text.
     room: tui::Size,
     kept: Option<Kept>,
+    hint: Hint,
+}
+
+/// How to select text in a program that takes the mouse. Told once, at the first try.
+#[derive(Clone, Copy, PartialEq)]
+enum Hint {
+    Waits,
+    Shown,
+    Told,
 }
 
 /// A shell that runs on a server.
@@ -71,29 +82,46 @@ struct Kept {
     shot: screen::Shot,
     pieces: Vec<Piece>,
     ground: Hsla,
+    light: bool,
 }
 
 /// The largest cell with which the whole grid is seen, and its part of the usual one.
 fn shrunk(room: Size<Pixels>, cell: Size<Pixels>, grid: tui::Size) -> (Size<Pixels>, f32) {
-    let across = (room.width - PADDING * 2.) / (cell.width * grid.columns as f32);
-    let down = (room.height - PADDING * 2.) / (cell.height * grid.rows as f32);
-    let scale = across.min(down).clamp(0.2, 1.);
+    let across = (room.width - MARGIN * 2.) / (cell.width * grid.columns as f32);
+    let down = (room.height - MARGIN * 2.) / (cell.height * grid.rows as f32);
+    let scale = across.min(down).clamp(0.05, 1.);
     let height = (cell.height * scale).floor().max(px(1.));
     (size(cell.width * scale, height), scale)
 }
 
-/// The edge of a terminal app and the cells that are different from another screen.
+/// Where the grid begins: in the middle, and at the top.
+fn start_of(room: Bounds<Pixels>, cell: Size<Pixels>, grid: tui::Size) -> Point<Pixels> {
+    let free = room.size.width - cell.width * grid.columns as f32;
+    room.origin + point((free / 2.).floor().max(MARGIN), MARGIN)
+}
+
+/// The ground of a terminal app, with an edge around it.
 fn paint_stage(
     origin: Point<Pixels>,
     cell: Size<Pixels>,
     grid: tui::Size,
-    marks: &[(usize, Range<usize>)],
-    (edge, mark): (Hsla, Hsla),
+    (ground, edge): (Hsla, Hsla),
     window: &mut Window,
 ) {
     let area = size(cell.width * grid.columns as f32, cell.height * grid.rows as f32);
-    let around = Bounds::new(origin, area).dilate(px(2.));
-    window.paint_quad(outline(around, edge, BorderStyle::Solid));
+    let around = Bounds::new(origin, area).dilate(px(6.));
+    window.paint_quad(quad(around, px(4.), ground, px(1.), edge, BorderStyle::Solid));
+}
+
+/// The cells that are different from another screen.
+fn paint_marks(
+    origin: Point<Pixels>,
+    cell: Size<Pixels>,
+    grid: tui::Size,
+    marks: &[(usize, Range<usize>)],
+    mark: Hsla,
+    window: &mut Window,
+) {
     // The other screen may be larger.
     let seen = marks.iter().filter(|(line, _)| *line < grid.rows);
     for (line, columns) in seen.map(|(line, all)| (line, all.start.min(grid.columns)..all.end.min(grid.columns))) {
@@ -325,6 +353,9 @@ impl Stage {
         if !colours.is_empty() {
             quoted += &format!("Its colours:\n{colours}");
         }
+        if let Some(end) = &look.end {
+            quoted += &format!("The program is over: {end}.\n");
+        }
         quoted
     }
 }
@@ -504,6 +535,7 @@ impl Terminal {
             look,
             room: tui::Size::default(),
             kept: None,
+            hint: Hint::Waits,
         });
         this
     }
@@ -513,6 +545,9 @@ impl Terminal {
         if let Some(stage) = &mut self.stage {
             stage.theme = crate::theme::with_light(look.light, cx);
             self.grid = Grid { columns: look.size.columns, lines: look.size.rows };
+            if look.end.is_some() && stage.hint == Hint::Shown {
+                stage.hint = Hint::Told;
+            }
             stage.look = look;
         }
         cx.notify();
@@ -529,10 +564,6 @@ impl Terminal {
         self.stage.as_ref().map(|stage| stage.room)
     }
 
-    pub fn takes_mouse(&self) -> bool {
-        self.term.lock().mode().intersects(TermMode::MOUSE_MODE)
-    }
-
     /// Remembers the screen to compare with, or forgets it.
     pub fn compare(&mut self, on: bool, cx: &mut Context<Self>) {
         // `pieces` locks the screen as well.
@@ -542,6 +573,7 @@ impl Terminal {
             shot,
             pieces: self.pieces(false, &mono(cx.theme()), &stage.theme),
             ground: stage.theme.background,
+            light: stage.look.light,
         });
         if let Some(stage) = &mut self.stage {
             stage.kept = kept;
@@ -560,22 +592,23 @@ impl Terminal {
         let kept = self.stage.as_ref()?.kept.as_ref()?;
         let (pieces, grid, ground) = (kept.pieces.clone(), kept.size, kept.ground);
         let marks = self.differences().unwrap_or_default();
-        let p = crate::theme::palette(cx);
+        let (p, mark) = (crate::theme::palette(cx), crate::theme::palette_on(kept.light).orange);
         let theme = cx.theme();
         let (family, font_size) = (theme.mono_font_family.clone(), theme.mono_font_size);
         let line_height = (font_size * 1.4).round();
         let drawing = canvas(
             move |bounds, window, _| shrunk(bounds.size, cell_of(family, font_size, line_height, window), grid),
             move |bounds, (cell, scale), window, cx| {
-                let origin = bounds.origin + point(PADDING, PADDING);
+                let origin = start_of(bounds, cell, grid);
+                paint_stage(origin, cell, grid, (ground, p.line), window);
                 for piece in pieces {
                     piece.paint(origin, cell, font_size * scale, window, cx);
                 }
-                paint_stage(origin, cell, grid, &marks, (p.line, p.orange), window);
+                paint_marks(origin, cell, grid, &marks, mark, window);
             },
         );
         let drawing = drawing.size_full();
-        Some(div().size_full().overflow_hidden().bg(ground).child(drawing).into_any_element())
+        Some(div().size_full().overflow_hidden().bg(p.page).child(drawing).into_any_element())
     }
 
     /// Shows output that comes from somewhere else than a shell, colours included.
@@ -769,6 +802,9 @@ impl Terminal {
 
     /// Input from the person: jumps back to the prompt and drops the selection.
     fn typed(&self, bytes: Vec<u8>) {
+        if self.is_over() {
+            return;
+        }
         let mut term = self.term.lock();
         term.scroll_display(Scroll::Bottom);
         term.selection = None;
@@ -866,9 +902,33 @@ impl Terminal {
             _ => String::new(),
         };
         drop(term);
-        let text = text.trim_end();
+        self.quote(text.trim_end(), &colours, window, cx);
+    }
+
+    /// Somebody tries to select text in a program that takes the mouse.
+    pub fn needs_shift(&self) -> bool {
+        self.stage.as_ref().is_some_and(|stage| stage.hint == Hint::Shown)
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selected().is_some()
+    }
+
+    /// What is selected, or the whole screen of a terminal app as it is now.
+    pub fn screen_to_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_selection() {
+            return self.add_to_chat(window, cx);
+        }
+        let (text, colours) = {
+            let term = self.term.lock();
+            (screen::text(&*term), screen::colours(&*term, |_| true))
+        };
+        self.quote(text.trim_end(), &colours, window, cx);
+    }
+
+    fn quote(&self, text: &str, colours: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = match &self.stage {
-            Some(stage) => stage.quote(text, &colours),
+            Some(stage) => stage.quote(text, colours),
             None => format!("From the terminal:\n```\n{text}\n```\n"),
         };
         let to_chat = self.to_chat.clone();
@@ -929,10 +989,11 @@ impl Terminal {
 
     fn fit(&mut self, bounds: Bounds<Pixels>, cell: Size<Pixels>, cx: &mut Context<Self>) {
         self.origin = bounds.origin + point(PADDING, PADDING);
-        let columns = ((bounds.size.width - PADDING * 2.) / cell.width)
+        let edge = if self.stage.is_some() { MARGIN } else { PADDING };
+        let columns = ((bounds.size.width - edge * 2.) / cell.width)
             .floor()
             .max(2.) as usize;
-        let lines = ((bounds.size.height - PADDING * 2.) / cell.height)
+        let lines = ((bounds.size.height - edge * 2.) / cell.height)
             .floor()
             .max(1.) as usize;
         if let Some(stage) = &mut self.stage {
@@ -941,6 +1002,7 @@ impl Terminal {
             let look = stage.look.size;
             self.grid = Grid { columns: look.columns, lines: look.rows };
             self.cell = usual;
+            self.origin = start_of(bounds, usual, look);
             return;
         }
         let grid = Grid { columns, lines };
@@ -979,8 +1041,29 @@ impl Terminal {
     }
 
     /// Whether the program wants the mouse. Shift keeps it for selecting.
-    fn follows_mouse(&self, modifiers: Modifiers) -> bool {
-        !modifiers.shift && self.term.lock().mode().intersects(TermMode::MOUSE_MODE)
+    fn follows_mouse(&self, position: Point<Pixels>, modifiers: Modifiers) -> bool {
+        !modifiers.shift
+            && self.reaches(position)
+            && self.term.lock().mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// Around the screen of an app there is nothing it could know of, and after its end nobody is there.
+    fn reaches(&self, position: Point<Pixels>) -> bool {
+        let area = size(
+            self.cell.width * self.grid.columns as f32,
+            self.cell.height * self.grid.lines as f32,
+        );
+        let over = self.stage.is_none() || self.held_down || Bounds::new(self.origin, area).contains(&position);
+        over && !self.is_over()
+    }
+
+    /// The app has ended. Its screen stays to be read.
+    fn is_over(&self) -> bool {
+        self.stage.as_ref().is_some_and(|stage| stage.look.end.is_some())
+    }
+
+    pub fn has_focus(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
     }
 
     /// Tells the program about a button or the wheel.
@@ -1003,7 +1086,8 @@ impl Terminal {
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
-        if self.follows_mouse(event.modifiers) {
+        self.hint(Hint::Shown, Hint::Told, cx);
+        if self.follows_mouse(event.position, event.modifiers) {
             if let Some(button) = button_code(event.button) {
                 self.report(button, true, event.position, event.modifiers);
                 self.held_down = true;
@@ -1029,14 +1113,14 @@ impl Terminal {
 
     fn release(&mut self, event: &MouseUpEvent) {
         self.reported = None;
-        let told = std::mem::take(&mut self.held_down);
         if !std::mem::take(&mut self.selecting)
-            && told
-            && self.follows_mouse(event.modifiers)
+            && self.held_down
+            && self.follows_mouse(event.position, event.modifiers)
             && let Some(button) = button_code(event.button)
         {
             self.report(button, false, event.position, event.modifiers);
         }
+        self.held_down = false;
     }
 
     fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -1050,9 +1134,12 @@ impl Terminal {
         self.selecting = false;
         let mode = *self.term.lock().mode();
         let held = event.pressed_button.and_then(button_code);
+        if held == Some(0) && self.held_down && !event.modifiers.shift {
+            self.hint(Hint::Waits, Hint::Shown, cx);
+        }
         let wanted = mode.contains(TermMode::MOUSE_MOTION)
             || (held.is_some() && mode.contains(TermMode::MOUSE_DRAG));
-        if wanted && !event.modifiers.shift && self.reported != Some(cell) {
+        if wanted && self.follows_mouse(event.position, event.modifiers) && self.reported != Some(cell) {
             self.reported = Some(cell);
             // 3 stands for no button, 32 for a movement.
             self.report(
@@ -1064,6 +1151,13 @@ impl Terminal {
         }
     }
 
+    fn hint(&mut self, from: Hint, to: Hint, cx: &mut Context<Self>) {
+        if let Some(stage) = self.stage.as_mut().filter(|stage| stage.hint == from) {
+            stage.hint = to;
+            cx.notify();
+        }
+    }
+
     fn scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         self.scrolled += event.delta.pixel_delta(self.cell.height).y;
         let lines = (self.scrolled / self.cell.height).trunc();
@@ -1071,10 +1165,11 @@ impl Terminal {
         if lines == 0. {
             return;
         }
+        let follows = self.follows_mouse(event.position, event.modifiers);
         let mut term = self.term.lock();
         let mode = *term.mode();
         let count = lines.abs() as usize;
-        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
+        if follows {
             drop(term);
             let button = if lines > 0. { 64 } else { 65 };
             for _ in 0..count {
@@ -1089,7 +1184,7 @@ impl Terminal {
                 (false, true) => "\x1bOB",
                 (false, false) => "\x1b[B",
             };
-            if mode.contains(TermMode::ALTERNATE_SCROLL) {
+            if mode.contains(TermMode::ALTERNATE_SCROLL) && self.reaches(event.position) {
                 self.send(key.repeat(count).into_bytes());
             }
         } else {
@@ -1132,7 +1227,7 @@ impl Terminal {
             if content.selection.is_some_and(|s| s.contains(cell.point)) {
                 bg = Some(theme.selection);
             }
-            if cell.point == cursor.point && cursor.shape != CursorShape::Hidden {
+            if cell.point == cursor.point && !self.is_over() && cursor.shape != CursorShape::Hidden {
                 if focused {
                     (fg, bg) = (Some(theme.background), Some(theme.foreground));
                 } else {
@@ -1448,7 +1543,8 @@ impl Render for Terminal {
         let ground = theme.background;
         let staged = self.stage.as_ref().map(|stage| stage.look.size);
         let marks = self.differences().unwrap_or_default();
-        let colours = (crate::theme::palette(cx).line, crate::theme::palette(cx).orange);
+        let p = crate::theme::palette(cx);
+        let mark = self.stage.as_ref().map_or(p.orange, |stage| crate::theme::palette_on(stage.look.light).orange);
         let pieces = self.pieces(self.focus.is_focused(window), &mono, theme);
         self.used = Instant::now();
         let marked = (!self.marked.is_empty()).then(|| {
@@ -1479,13 +1575,19 @@ impl Render for Terminal {
                 }
             },
             move |bounds, (cell, scale), window, cx| {
-                let origin = bounds.origin + point(PADDING, PADDING);
+                let origin = match staged {
+                    Some(grid) => start_of(bounds, cell, grid),
+                    None => bounds.origin + point(PADDING, PADDING),
+                };
                 let font_size = font_size * scale;
+                if let Some(grid) = staged {
+                    paint_stage(origin, cell, grid, (ground, p.line), window);
+                }
                 for piece in pieces {
                     piece.paint(origin, cell, font_size, window, cx);
                 }
                 if let Some(grid) = staged {
-                    paint_stage(origin, cell, grid, &marks, colours, window);
+                    paint_marks(origin, cell, grid, &marks, mark, window);
                 }
                 if let Some((text, run)) = marked {
                     let place = point(cell.width * column as f32, cell.height * line as f32);
@@ -1498,7 +1600,8 @@ impl Render for Terminal {
                 window.handle_input(&focus, ElementInputHandler::new(bounds, input), cx);
             },
         );
-        let selected = self.selected().is_some();
+        // A terminal app has a button for this below its screen.
+        let selected = self.stage.is_none() && self.has_selection();
         let buttons = h_flex()
             .absolute()
             .top(px(4.))
@@ -1509,11 +1612,11 @@ impl Render for Terminal {
             // Clicks here must not start a selection below.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(selected, |this| {
-                this.child(
+                this.bg(p.card).border_1().border_color(p.line).child(
                     quiet("terminal-to-chat", cx)
                         .xsmall()
                         .icon(IconName::MessageSquarePlus)
-                        .label("Add to chat")
+                        .label("Add to message")
                         .tooltip_with_action(
                             "Add the selected text to the message",
                             &AddToChat,
@@ -1561,12 +1664,12 @@ impl Render for Terminal {
             .group("terminal")
             .role(Role::Terminal)
             .aria_label("Terminal")
-            .key_context("Terminal")
+            .key_context(if self.stage.is_some() { "Terminal TerminalApp" } else { "Terminal" })
             .track_focus(&self.focus)
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(ground)
+            .bg(if staged.is_some() { p.page } else { ground })
             .font_family(family)
             .text_size(font_size)
             .line_height(line_height)
@@ -1579,6 +1682,7 @@ impl Render for Terminal {
                 if this.sender.is_none() {
                     return;
                 }
+                this.hint(Hint::Shown, Hint::Told, cx);
                 if this.exited && event.keystroke.key == "enter" {
                     this.start_again(cx);
                     return cx.stop_propagation();
@@ -1690,6 +1794,18 @@ mod tests {
             b"\x1bOA"
         );
         assert_eq!(key_bytes(&Keystroke::parse("cmd-k").unwrap(), false), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_app_is_in_the_middle_and_never_past_the_edge() {
+        let (cell, grid) = (size(px(8.), px(16.)), tui::Size { columns: 80, rows: 24 });
+        let room = |width| Bounds::new(point(px(100.), px(50.)), size(px(width), px(500.)));
+        assert_eq!(start_of(room(1000.), cell, grid), point(px(280.), px(64.)));
+        let narrow = room(300.);
+        let (cell, scale) = shrunk(narrow.size, cell, grid);
+        assert!(scale < 0.5);
+        assert_eq!(start_of(narrow, cell, grid), point(px(114.), px(64.)));
+        assert_eq!(start_of(room(20.), cell, grid).x, px(114.));
     }
 
     #[::core::prelude::v1::test]

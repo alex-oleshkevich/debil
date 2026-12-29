@@ -63,6 +63,8 @@ type Ask = Rc<dyn Fn(Wish, &mut Window, &mut App)>;
 
 pub struct DebugPanel {
     model: Entity<Model>,
+    /// Beside a session the tests have a panel of their own.
+    apart: bool,
     hub: Arc<Hub>,
     folder: Option<PathBuf>,
     /// The command of the last time stands there, or stood.
@@ -102,6 +104,7 @@ pub struct DebugPanel {
 impl DebugPanel {
     pub fn new(
         model: Entity<Model>,
+        apart: bool,
         ask: impl Fn(Wish, &mut Window, &mut App) + 'static,
         to_chat: ToChat,
         window: &mut Window,
@@ -161,6 +164,7 @@ impl DebugPanel {
         };
         Self {
             model,
+            apart,
             hub,
             folder: None,
             recalled_command: false,
@@ -200,7 +204,12 @@ impl DebugPanel {
     }
 
     pub fn show_tests(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.tab = if on { Tab::Tests } else { Tab::Frames };
+        self.tab = match on {
+            // They are not one of its tabs then.
+            true if self.apart => self.tab,
+            true => Tab::Tests,
+            false => Tab::Frames,
+        };
         cx.notify();
     }
 
@@ -1367,10 +1376,19 @@ impl DebugPanel {
             .into_any_element()
     }
 
-    fn bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// What the tests show in a panel of their own.
+    pub fn tests_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .size_full()
+            .bg(palette(cx).page)
+            .child(self.bar(true, cx))
+            .child(div().flex_1().min_h_0().child(self.tests.clone()))
+            .into_any_element()
+    }
+
+    fn bar(&self, on_tests: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let place = self.folder.as_deref().and_then(host::of);
-        let on_tests = self.tab == Tab::Tests;
         let tab = |id: &'static str, tab: Tab, label: &'static str, cx: &mut Context<Self>| {
             let on = self.tab == tab;
             quiet(id, cx)
@@ -1390,14 +1408,15 @@ impl DebugPanel {
             .gap_2()
             .border_b_1()
             .border_color(p.line)
-            .child(
+            .children((!self.apart || !on_tests).then(|| {
+                let first = if self.apart { "Variables" } else { "Debugger" };
                 h_flex()
                     .flex_none()
                     .gap(px(2.))
-                    .child(tab("debug-frames-tab", Tab::Frames, "Debugger", cx))
+                    .child(tab("debug-frames-tab", Tab::Frames, first, cx))
                     .child(tab("debug-console-tab", Tab::Console, "Console", cx))
-                    .child(tab("tests-tab", Tab::Tests, "Tests", cx)),
-            )
+                    .children((!self.apart).then(|| tab("tests-tab", Tab::Tests, "Tests", cx)))
+            }))
             .child(match on_tests {
                 true => self.tests.update(cx, |tests, cx| tests.controls(cx)),
                 false => self.controls(cx).into_any_element(),
@@ -1420,7 +1439,7 @@ impl DebugPanel {
                 true => self.tests.update(cx, |tests, cx| tests.what(cx)),
                 false => self.what(cx),
             })
-            .when(self.tab == Tab::Console, |this| {
+            .when(self.tab == Tab::Console && !on_tests, |this| {
                 this.child(
                     quiet("clear-console", cx)
                         .small()
@@ -1433,15 +1452,16 @@ impl DebugPanel {
                         })),
                 )
             })
-            .child(
+            // A panel of its own has a tab with a cross.
+            .children((!self.apart).then(|| {
                 quiet("close-debugger", cx)
                     .small()
                     .icon(IconName::X)
                     .tooltip("Hide")
                     .on_click(cx.listener(|this, _, window, cx| {
                         (this.ask.clone())(Wish::Close, window, cx)
-                    })),
-            )
+                    }))
+            }))
             .into_any_element()
     }
 }
@@ -1483,7 +1503,7 @@ impl Render for DebugPanel {
         v_flex()
             .size_full()
             .bg(p.page)
-            .child(self.bar(cx))
+            .child(self.bar(self.tab == Tab::Tests, cx))
             .children(self.status(cx).filter(|_| self.tab != Tab::Tests))
             .child(div().flex_1().min_h_0().child(body))
     }

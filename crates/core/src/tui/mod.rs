@@ -40,6 +40,8 @@ const QUIET: Duration = Duration::from_millis(150);
 const FIRST: Duration = Duration::from_secs(5);
 /// Something may move there all the time.
 const PATIENCE: Duration = Duration::from_millis(1500);
+/// Programs wait this long to see if a click is a double one, or Escape the start of another key.
+const ANSWER: Duration = Duration::from_millis(1200);
 /// Between keys, so that a program sees them one by one.
 const BETWEEN: Duration = Duration::from_millis(15);
 const MOST_TOLD: usize = 40_000;
@@ -58,7 +60,7 @@ const RULED: &str = "A rule of yours asks about this command.";
 const TAKEN: &str = "The user has taken over the program. You can read and wait, but not type until they hand it back.";
 const SHELL: &str = "This is a shell or another prompt that runs what is typed. Use your tool for commands, which \
     follows the rules of the user.";
-const ENDED: &str = "The program has ended. Use start.";
+const ENDED: &str = "The program has ended. Use read to see what it left, or start.";
 const NOTHING: &str = "No program was started here. Use start.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +148,8 @@ struct Run {
     doubt: bool,
     failed: bool,
     drawn: Instant,
+    /// The last thing it had to react to.
+    struck: Instant,
     /// It has shown something.
     begun: bool,
     line: Line,
@@ -380,7 +384,7 @@ impl Hub {
 
     fn change(&self) {
         self.changed.send_modify(|count| *count += 1);
-        self.drawn.send_modify(|count| *count += 1);
+        self.redraw();
     }
 
     /// Changes when a program starts, ends or is handed over.
@@ -456,6 +460,7 @@ impl Hub {
             doubt: false,
             failed: false,
             drawn: Instant::now(),
+            struck: Instant::now(),
             begun: false,
             line: Line::default(),
             follower: copy::Follower::default(),
@@ -497,6 +502,10 @@ impl Hub {
             }
         }
         drop(runs);
+        self.redraw();
+    }
+
+    fn redraw(&self) {
         self.drawn.send_modify(|count| *count += 1);
     }
 
@@ -505,11 +514,10 @@ impl Hub {
         let mut runs = self.runs();
         screen.lock().resize(size);
         if let Some(run) = runs.get_mut(session).filter(|run| run.look.number == number) {
-            (run.drawn, run.begun) = (Instant::now(), true);
             run.follower.resized();
         }
         drop(runs);
-        self.drawn.send_modify(|count| *count += 1);
+        self.redraw();
     }
 
     /// Whether something runs there in this folder.
@@ -574,7 +582,7 @@ impl Hub {
     pub fn resize(&self, session: &str, size: Size) {
         if let Some(run) = self.runs().get_mut(session).filter(|run| run.look.end.is_none()) {
             run.look.size = size;
-            run.drawn = Instant::now();
+            run.struck = Instant::now();
         }
         #[cfg(unix)]
         self.order(session, pty::Order::Resize(size));
@@ -720,10 +728,11 @@ impl Hub {
             })?,
             _ => self.still(session, number, only_looks(action))?,
         };
-        if !only_looks(action)
-            && let Some(run) = self.runs().get_mut(session)
-        {
-            run.look.used = true;
+        if !only_looks(action) {
+            let before = self.runs().get_mut(session).map(|run| std::mem::replace(&mut run.look.used, true));
+            if before == Some(false) {
+                self.change();
+            }
         }
         match action {
             "read" => return self.told(session),
@@ -742,12 +751,24 @@ impl Hub {
                 });
             }
             "keys" | "type" => {
+                let mut escaped = false;
                 for (index, stroke) in strokes(args)?.into_iter().enumerate() {
                     // What came before may have opened a prompt, which gets a moment to appear.
-                    if index > 0 && stroke.enters() {
+                    if escaped {
                         self.settle(session).await;
+                    } else if index > 0 && stroke.enters() {
+                        self.rest(session, Duration::ZERO).await;
                     }
-                    self.may_type(session, number).await?;
+                    if let Err(error) = self.may_type(session, number).await {
+                        // Its processes are gone a moment before its end is known.
+                        self.settle(session).await;
+                        if index == 0 || self.still(session, number, true)?.end.is_none() {
+                            return Err(error);
+                        }
+                        return Ok(format!("The program ended before it got all of this.\n{}", self.told(session)?));
+                    }
+                    // Right after Escape many programs take a key for one with Alt.
+                    escaped = matches!(&stroke, Stroke::Key(key) if key.name == "escape");
                     self.strike(session, stroke);
                     tokio::time::sleep(BETWEEN).await;
                 }
@@ -782,7 +803,7 @@ impl Hub {
         if run.line.text.len() > 4000 {
             run.line = Line { text: String::new(), unsure: true };
         }
-        run.drawn = Instant::now();
+        run.struck = Instant::now();
         let app = run.screen.lock().mode().contains(TermMode::APP_CURSOR);
         let bytes = match stroke {
             Stroke::Text(text) => text.replace('\n', "\r").into_bytes(),
@@ -823,7 +844,7 @@ impl Hub {
                 bytes.extend(keys::mouse_bytes(button, false, x, y, sgr));
             }
             if let Some(run) = self.runs().get_mut(session) {
-                run.drawn = Instant::now();
+                run.struck = Instant::now();
             }
             self.input(session, bytes);
             tokio::time::sleep(BETWEEN).await;
@@ -851,15 +872,24 @@ impl Hub {
         }
     }
 
-    /// Waits until the program has drawn what it wanted to.
+    /// Waits until the program has reacted and drawn what it wanted to.
     pub async fn settle(&self, session: &str) {
+        self.rest(session, ANSWER).await
+    }
+
+    async fn rest(&self, session: &str, answer: Duration) {
         let start = Instant::now();
         let mut moving = None;
         loop {
-            let state = self.runs().get(session).map(|run| (run.drawn.elapsed(), run.begun, run.look.end.is_some()));
+            let state = self.runs().get(session).map(|run| {
+                let waits = run.drawn <= run.struck && run.struck.elapsed() < answer;
+                let quiet = run.drawn.max(run.struck).elapsed();
+                (waits, quiet, run.begun, run.look.end.is_some())
+            });
             match state {
-                Some((_, false, false)) if start.elapsed() < FIRST => tokio::time::sleep(BETWEEN).await,
-                Some((quiet, true, false))
+                Some((_, _, false, false)) if start.elapsed() < FIRST => tokio::time::sleep(BETWEEN).await,
+                Some((true, _, true, false)) => tokio::time::sleep(BETWEEN).await,
+                Some((_, quiet, true, false))
                     if quiet < QUIET && moving.get_or_insert_with(Instant::now).elapsed() < PATIENCE =>
                 {
                     tokio::time::sleep(QUIET - quiet).await
@@ -891,7 +921,8 @@ impl Hub {
             let at = term.grid().cursor.point;
             let shown = term.mode().contains(TermMode::SHOW_CURSOR);
             let state = if shown { "cursor" } else { "hidden cursor" };
-            text += &format!(", {state} at row {}, column {}", at.line.0 + 1, at.column.0 + 1);
+            let ground = if look.light { "light" } else { "dark" };
+            text += &format!(", {state} at row {}, column {}, {ground} background", at.line.0 + 1, at.column.0 + 1);
         }
         text += &format!(".\n\n{}", screen::numbered(&screen::text(&term)));
         let colours = screen::colours(&term, |_| true);
@@ -932,7 +963,8 @@ fn told(args: &Value) -> String {
         "start" => word("command").into(),
         "keys" => match &args["keys"] {
             Value::Array(keys) => {
-                let keys: Vec<_> = keys.iter().filter_map(Value::as_str).collect();
+                let named = |key| if key == " " { "Space" } else { key };
+                let keys: Vec<_> = keys.iter().filter_map(Value::as_str).map(named).collect();
                 format!("Press {}", keys.join(" "))
             }
             one => format!("Press {}", one.as_str().unwrap_or_default()),
@@ -973,7 +1005,7 @@ pub fn definition(sandboxed: bool) -> Value {
         "command": string("For start"),
         "columns": number("For start and resize, 80 if left out"),
         "rows": number("For start and resize, 24 if left out"),
-        "light": { "type": "boolean", "description": "For start: a light background instead of the one the user has" },
+        "light": { "type": "boolean", "description": "For start: true for a light background, false for a dark one. The last one if left out" },
         "keys": { "type": "array", "items": { "type": "string" }, "description": "For keys: one after the other, such as j, Enter, Escape, ctrl+c, shift+Tab, F5" },
         "text": string("For type: the text, where a line break is Enter. For wait: what has to appear"),
         "column": number("For click, counted from 1"),
