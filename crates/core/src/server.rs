@@ -319,8 +319,9 @@ pub enum News {
     Models(String, PathBuf, Vec<ModelInfo>),
 }
 
-/// What is there when a window comes.
+/// What is there when a window comes. It is also kept, so an older one has to be read.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Start {
     pub sessions: Vec<Update>,
     pub spaces: Vec<Space>,

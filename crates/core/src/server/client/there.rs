@@ -740,3 +740,73 @@ impl There {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_from_before_servers_ran_tests_is_read() {
+        // As it was written then. Without it the server and the choices for it would be forgotten.
+        let old = r#"{
+    "host": "ssh:box",
+    "start": {
+        "sessions": [
+            {
+                "session": "one",
+                "head": {
+                    "meta": {
+                        "id": "one",
+                        "title": "Say hello",
+                        "agent": "mock",
+                        "cwd": "/ssh:box/work",
+                        "mode": "code",
+                        "created": 1798489527,
+                        "updated": 1798489527
+                    },
+                    "plan": [],
+                    "requests": [],
+                    "models": [],
+                    "current_model": null,
+                    "agent_modes": [],
+                    "tasks": [],
+                    "agent_options": [],
+                    "status_line": "",
+                    "waiting": null,
+                    "agent_commands": [],
+                    "servers": [],
+                    "interrupting": false,
+                    "editing": null,
+                    "live": false,
+                    "loaded": false
+                },
+                "items": [],
+                "all": true
+            }
+        ],
+        "spaces": [
+            {
+                "id": "two",
+                "name": "work",
+                "dir": "/ssh:box/work",
+                "agent": null,
+                "collapsed": false
+            }
+        ],
+        "automations": [],
+        "lost": []
+    },
+    "agents": [
+        "mock"
+    ],
+    "bypass": [
+        "one"
+    ]
+}"#;
+        let page: Page = serde_json::from_str(old).unwrap();
+        assert_eq!(page.start.sessions[0].session, "one");
+        assert_eq!(page.start.spaces.len(), 1);
+        assert!(page.agents.contains("mock") && page.bypass.contains("one"));
+        assert!(page.start.tests.is_empty() && page.start.debug.is_empty());
+    }
+}
