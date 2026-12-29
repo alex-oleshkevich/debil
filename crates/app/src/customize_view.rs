@@ -1156,16 +1156,17 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn new_files_are_found_again() {
-        let dir = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().canonicalize().unwrap();
         for tab in [Tab::Skills, Tab::Rules, Tab::Subagents, Tab::Hooks] {
             let (file, text) = template(tab, "my-one", true);
-            let path = dir.path().join(".devin").join(file);
+            let path = dir.join(".devin").join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
-        let all = customize::load(dir.path(), true);
+        let all = customize::load(&dir, true);
         for tab in [Tab::Skills, Tab::Rules, Tab::Subagents, Tab::Hooks] {
-            let here = |e: &Entry| e.path.starts_with(dir.path());
+            let here = |e: &Entry| e.path.starts_with(&dir);
             assert_eq!(
                 entries(tab, &all).iter().filter(|e| here(e)).count(),
                 1,

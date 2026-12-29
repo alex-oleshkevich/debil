@@ -4,6 +4,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// What somebody chose in the menu of the icon.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), expect(dead_code))]
 pub enum Wish {
     Show,
     New,

@@ -1354,7 +1354,10 @@ const MAX_COPIES: u64 = 500_000_000;
 pub fn remove_worktree(repo: &Path, path: &Path) -> Result<Removed> {
     let list = git(repo, &["worktree", "list", "--porcelain"])?;
     let known = list.lines().filter_map(|l| l.strip_prefix("worktree "));
-    if !known.skip(1).any(|p| Path::new(p) == path) {
+    // Git names it without the links that may lead there.
+    let real = path.canonicalize();
+    let real = real.as_deref().unwrap_or(path);
+    if !known.skip(1).any(|p| Path::new(p) == path || Path::new(p) == real) {
         bail!("git worktree: {} is not one", path.display());
     }
     if !path.exists() {
@@ -2162,6 +2165,22 @@ pub(crate) mod tests {
         let error = commit_all(p, "merged").unwrap_err().to_string();
         assert!(error.contains("b.txt"), "{error}");
         assert!(git(p, &["ls-files", "-u"]).unwrap().contains("b.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_behind_a_link_can_go() {
+        let dir = repo();
+        let p = dir.path();
+        write(p, "a.txt", "one\n");
+        commit_all(p, "first").unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::create_dir(parent.path().join("real")).unwrap();
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(parent.path().join("real"), &link).unwrap();
+        let tree = create_worktree(p, &link, "x").unwrap();
+        remove_worktree(p, &tree.path).unwrap();
+        assert!(!tree.path.exists());
     }
 
     #[test]
