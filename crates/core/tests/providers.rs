@@ -282,6 +282,7 @@ fn main() {
 
 struct Run {
     handle: Handle,
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     runtime: Runtime,
     rules: Arc<RuleStore>,
     dir: tempfile::TempDir,

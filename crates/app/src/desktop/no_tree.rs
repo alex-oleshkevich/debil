@@ -33,8 +33,3 @@ impl Tree {
 pub fn is_exactly(program: &str, wanted: &str) -> bool {
     program.trim().to_lowercase() == wanted.trim().to_lowercase()
 }
-
-pub fn is_called(program: &str, wanted: &str) -> bool {
-    let (program, wanted) = (program.to_lowercase(), wanted.trim().to_lowercase());
-    !wanted.is_empty() && program.contains(&wanted)
-}
