@@ -1,5 +1,32 @@
 # Live test
 
+## The new window: one column, tabs and splits, 28 and 29 December 2026
+
+What was agreed on in [mockups/zed](mockups/zed). The real window under Xvfb with a software renderer, release builds, injected mouse and keyboard, a
+scripted model.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Panels | a tab dragged to a side, Ctrl+\ to split, the terminal, the tests and the debugger below | the app started again: the same arrangement is back |
+| Files | a tab for each, beside the conversation or another file; the list on the left shows the one in front | closed with unsaved text: it asks first, and saves |
+| Left column | sessions, files and search, one at a time or none | |
+| Debugger | debugpy downloaded after a yes, a breakpoint, a step, an expression, the output | an error that nobody catches, in a file whose tab was closed: it opens at the line |
+| Tests | unittest: the tree and the output | |
+| Terminal apps | 13 scenarios of an agent, Claude and Codex, 63 combinations of keys | the program crashes while the agent types |
+| Android | the tab with a stand-in for the emulator, and the note about a crash in a panel 320 pixels wide | |
+| A folder on a server | connect, an agent that works there, its changes, a terminal, a file in a tab of its own | the connection cut while a command waits to be allowed, "Connect", then allowed; the app started without the server |
+| Narrow conversation | rows without room wrap | the narrowest there is |
+| Themes | light and dark | |
+
+Speed, processor time of the main thread for 120 keys, before the files got tabs of their own and after: 2.1 and 2.1 seconds in the message box, 2.5
+and 2.2 in a file.
+
+Found and fixed: "Worked for…", the buttons above the message box and the line about a lost connection were cut in a narrow conversation. The first
+click on a file that an agent named did nothing when the file is on a server.
+
+**Not tried in the window:** a graphics card, a debugger or tests on a server. In panels narrower than about 190 pixels "Mark as seen" below a file is
+still cut.
+
 ## The server on another computer keeps running, 28 December 2026
 
 Steps 3 and 5 of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model, and a container
