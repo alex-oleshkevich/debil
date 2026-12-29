@@ -49,6 +49,8 @@ impl Server {
             std::thread::spawn(move || tests.finish(ready));
             String::new()
         });
+        // Whoever hears that they run sees it too.
+        self.tell_tests();
         reply.give(self, begun.map_err(|error| format!("{error:#}")));
     }
 }
