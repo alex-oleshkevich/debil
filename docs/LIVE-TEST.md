@@ -63,7 +63,8 @@ Until now the tab had only been seen with a stand-in for the emulator. This time
 | Agent | asks first, starts an app, reads the screen, presses by name, takes a picture | the person takes the screen over: the agent waits, and goes on after "Hand back" |
 
 Found and fixed: on a device without a hardware keyboard Back, Home and Recent did nothing, for the person and for the agent. The emulator drops keys
-for such a device without an error, so they go through adb now.
+for such a device without an error, so they go through adb now. Tried again with the program from GitHub on such a device: each button sends its
+key once and does the same as the key sent by hand, also when the agent presses Back.
 
 **Not tried:** a graphics card (all was drawn by the processor), long text that is not Latin, installing an app, a crash of an app of one's own.
 Tab leaves the screen for the buttons of debil, so it does not reach Android from the keyboard. The computer was overloaded, so nothing was learned
