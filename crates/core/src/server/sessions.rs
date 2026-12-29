@@ -56,7 +56,7 @@ impl Sessions {
         self.iter().find(|s| s.meta.id == id)
     }
 
-    pub(crate) fn find_mut(&mut self, id: &str) -> Option<&mut Session> {
+    pub fn find_mut(&mut self, id: &str) -> Option<&mut Session> {
         self.0.iter_mut().find(|s| s.meta.id == id)
     }
 

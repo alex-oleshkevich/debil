@@ -22,7 +22,7 @@ A test for a bug fails without the fix. Its name says what is true for the perso
 From copies made by a build (see `builds`), with the libraries of `turn.sh`:
 
 ```sh
-. "$(sed -n 's/^\. //p' ~/.t3/projects/debil/target/dev/turn.sh)"
+. "$(sed -n 's/^\. //p' "$(git rev-parse --path-format=absolute --git-common-dir)/../target/dev/turn.sh")"
 cd crates/core && export CARGO_MANIFEST_DIR=$PWD    # crates/app for debil-*
 $COPIES/server-* agents_go_on                       # one word as a filter
 DEBIL_LINES=1 $COPIES/server-*                      # everything as JSON, as over ssh

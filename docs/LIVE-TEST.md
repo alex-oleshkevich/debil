@@ -27,6 +27,77 @@ Grok, Qwen Code, Muse, Codex and Claude ask by themselves before debil asks, so 
 **Not tried:** the new build with real models; OpenCode, which hangs by itself; Antigravity beyond its sign-in; a finished sign-in of an agent; an
 agent over ACP on a server; the window on macOS, where only the tests ran.
 
+## The tools on a server, 29 December 2026
+
+Step 4 of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model, a real Chromium, and a
+container with a real `sshd`. The connection was cut by killing `sshd` and refusing new ones.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Tests | pytest there, with the tree, the times and the output | |
+| Terminal app | runs there, and the agent reads its screen after a question; colours, wide characters, a part that scrolls, keys of the person | cut: it runs on, and the screen and the open question are back |
+| Debugger | Python: breakpoint, variables, on to the next stop | cut while it starts and while it is stopped: it is still there and goes on |
+| Terminal | a shell there | cut for 20 seconds: no line of the output is missing |
+| Browser | a page of `localhost` there and one of the internet, shown here and read by the agent | "Reject"; cut during the question: the agent is told and finishes without it |
+| Computer use | list of screens and a screenshot, each after a question here | switched off here: the agent does not get the tool |
+| After an update | a list of the server that the version before kept: its sessions are there without a connection, then connect, an agent and a terminal | before the fix the list was empty and the allowed agents were forgotten |
+| Two apps | both show the debugger and the terminal app; the browser and its question are only where the last message was written | |
+
+Found and fixed: without a shared ssh connection, pages of `localhost` never loaded, because the request stayed on this computer until the browser
+sent more. The question for a tab without a page read "Use the browser on ?". A new app did not understand an older server that was at work, since
+both used the same number for what they say. All but the questions, computer use and the emulator was tried again with the programs that GitHub built.
+
+**Not tried in the window:** the Android emulator, clicks and typing with computer use from a server, a server far away, real models.
+
+## The new window: one column, tabs and splits, 28 and 29 December 2026
+
+What was agreed on in [mockups/zed](mockups/zed). The real window under Xvfb with a software renderer, release builds, injected mouse and keyboard, a
+scripted model.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Panels | a tab dragged to a side, Ctrl+\ to split, the terminal, the tests and the debugger below | the app started again: the same arrangement is back |
+| Files | a tab for each, beside the conversation or another file; the list on the left shows the one in front | closed with unsaved text: it asks first, and saves |
+| Left column | sessions, files and search, one at a time or none | |
+| Debugger | debugpy downloaded after a yes, a breakpoint, a step, an expression, the output | an error that nobody catches, in a file whose tab was closed: it opens at the line |
+| Tests | unittest: the tree and the output | |
+| Terminal apps | 13 scenarios of an agent, Claude and Codex, 63 combinations of keys | the program crashes while the agent types |
+| Android | the tab with a stand-in for the emulator, and the note about a crash in a panel 320 pixels wide | |
+| A folder on a server | connect, an agent that works there, its changes, a terminal, a file in a tab of its own at the first click | the connection cut while a command waits to be allowed, "Connect", then allowed; a click on a file without a connection: it says why; the app started without the server |
+| Narrow conversation | rows without room wrap | the narrowest there is |
+| Themes | light and dark | |
+
+Speed, processor time of the main thread for 120 keys, before the files got tabs of their own and after: 2.1 and 2.1 seconds in the message box, 2.5
+and 2.2 in a file.
+
+Found and fixed: "Worked for…", the buttons above the message box and the line about a lost connection were cut in a narrow conversation. The first
+click on a file that an agent named did nothing when the file is on a server.
+
+**Not tried in the window:** a graphics card, a debugger or tests on a server. In panels narrower than about 190 pixels "Mark as seen" below a file is
+still cut.
+
+## The emulator tab with a real Android, 29 December 2026
+
+Until now the tab had only been seen with a stand-in for the emulator. This time debil itself started the emulator of the Android SDK (37.3, Android
+16) in a container with `/dev/kvm`. The real window under Xvfb, injected mouse and keyboard, a scripted model. What Android got was read from Android:
+`getevent`, `dumpsys`, `uiautomator`.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Start and stop | from the list, with the live screen while Android starts | an emulator that hangs at the start: Stop ends it in half a minute |
+| Mouse | press, drag, the same on a device that lies on its side | |
+| Keyboard | letters, Backspace, Enter, Delete, arrows, Home, End, Page Up and Down, Escape, a letter that is not on a US keyboard | |
+| Log and crashes | the log of all apps, real crashes and apps that do not respond | |
+| Agent | asks first, starts an app, reads the screen, presses by name, takes a picture | the person takes the screen over: the agent waits, and goes on after "Hand back" |
+
+Found and fixed: on a device without a hardware keyboard Back, Home and Recent did nothing, for the person and for the agent. The emulator drops keys
+for such a device without an error, so they go through adb now. Tried again with the program from GitHub on such a device: each button sends its
+key once and does the same as the key sent by hand, also when the agent presses Back.
+
+**Not tried:** a graphics card (all was drawn by the processor), long text that is not Latin, installing an app, a crash of an app of one's own.
+Tab leaves the screen for the buttons of debil, so it does not reach Android from the keyboard. The computer was overloaded, so nothing was learned
+about speed.
+
 ## The server on another computer keeps running, 28 December 2026
 
 Steps 3 and 5 of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model, and a container

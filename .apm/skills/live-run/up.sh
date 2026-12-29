@@ -12,7 +12,7 @@ if [ -z "$3" ] && [ ! -d "$FOLDER" ]; then
   git -C "$FOLDER" -c user.name=Test -c user.email=test@example.org commit -qm "First"
 fi
 # Libraries and programs that this computer lacks. They are beside those that turn.sh uses.
-. "$(sed -n 's/^\. //p' ~/.t3/projects/debil/target/dev/turn.sh)"
+. "$(sed -n 's/^\. //p' "$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse --path-format=absolute --git-common-dir)/../target/dev/turn.sh")"
 TOOLS=$(dirname "$R")
 [ -e "/tmp/.X11-unix/X$SHOWN" ] && { echo "Display $SHOWN is taken, set SHOWN." >&2; exit 1; }
 curl -s -m1 "127.0.0.1:$MODEL/v1/models" >/dev/null && { echo "Port $MODEL is taken, set MODEL." >&2; exit 1; }

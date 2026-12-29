@@ -438,6 +438,12 @@ pub fn dressed(view: TextView) -> TextView {
                 "Open this session. Ctrl: in a new tab, Alt: beside this one".into()
             } else if let Some(file) = url.strip_prefix("file:") {
                 format!("Open {}", visible(&file.replace("%20", " ")))
+            } else if url
+                .split_once(':')
+                .is_none_or(|(_, rest)| rest.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                // A file, perhaps with its line.
+                visible(&url.replace("%20", " "))
             } else {
                 format!("{} (not a web link, does not open)", visible(url))
             };

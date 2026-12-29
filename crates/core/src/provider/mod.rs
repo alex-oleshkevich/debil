@@ -62,6 +62,8 @@ pub struct SessionSpec {
     pub terminal_app: Option<Arc<crate::tui::Hub>>,
     /// The person lets agents use this computer.
     pub computer: Option<Arc<crate::computer::Computer>>,
+    /// The same three of the person's own computer, for an agent on a server.
+    pub lent: Option<crate::lend::Lent>,
     /// Sign-ins to MCP servers.
     pub logins: Arc<crate::oauth::Logins>,
     /// Our own MCP server, for agents that bring their own loop.

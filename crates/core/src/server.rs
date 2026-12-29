@@ -9,17 +9,20 @@ mod files;
 mod moving;
 mod places;
 mod sessions;
+mod tools;
 mod turns;
 
+use tools::all_screens;
 pub(crate) use client::start;
-pub use client::{Client, Link};
+pub use client::{Client, Link, server_of};
 pub use sessions::{Sessions, slug_of};
 pub use turns::{plans, wants_long_plan};
 
 use crate::automation::Automation;
 use crate::config::Agent;
 use crate::doings::{Doing, Doings};
-use crate::event::{Answer, Level, Mode, ModelInfo, Prompt};
+use crate::event::{Answer, Level, Mode, ModelInfo, Prompt, Request};
+use crate::lend::{Gave, Want};
 use crate::rules::RuleStore;
 use crate::runtime::Runtime;
 use crate::session::{Remember, Session, Update, When, workspace_name};
@@ -29,7 +32,8 @@ use crate::store::{
 };
 use crate::undo::Undo;
 use crate::host::Host;
-use crate::{diff, git, host, pull};
+use crate::calls::Bytes;
+use crate::{debug, diff, git, host, pull, testing, tui};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -45,6 +49,8 @@ use tokio::task::{JoinHandle, spawn_blocking, spawn_local};
 const TICK: Duration = Duration::from_secs(20);
 /// Seconds after which an agent without work is ended.
 const IDLE: u64 = 2 * 60 * 60;
+/// An open terminal keeps a server that nobody visits.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// What a person has to know is kept until a window comes, but not without end.
 const KEPT: usize = 100;
 
@@ -57,6 +63,8 @@ pub struct Setup {
     pub spend_limit: Option<f64>,
     /// Agents hear what the person does in the editor and the terminal.
     pub tell_edits: bool,
+    /// The window has a light background, which programs may want to know.
+    pub light: bool,
 }
 
 /// Where a new session works.
@@ -135,6 +143,26 @@ pub struct Queued {
 /// File, line and what is wrong there.
 pub type Problem = (PathBuf, u32, String);
 
+/// What a person does with the terminal app of a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum App {
+    /// Answers once it runs.
+    Start {
+        command: String,
+        size: tui::Size,
+        light: bool,
+    },
+    Input(Bytes),
+    Resize(tui::Size),
+    Light(bool),
+    /// Keeps the agent from typing, or lets it again.
+    Take(bool),
+    Stop,
+    /// Ends it and forgets its screen.
+    Close,
+}
+
 /// What a person wants from one session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,6 +232,7 @@ pub enum Do {
     Review(Option<String>),
     /// New errors in its folders. Answers with an empty text if there is nothing to tell.
     Problems(Vec<Problem>),
+    App(App),
     /// These answer with the id of the new session.
     Duplicate,
     SideChat,
@@ -249,6 +278,18 @@ pub enum Ask {
     Did(Doing),
     /// A file was written by the person.
     Wrote(PathBuf),
+    /// Runs tests in a folder. Answers once they have begun.
+    Test(PathBuf, String),
+    StopTests(PathBuf),
+    /// The terminal of a person with this name, which belongs to a session or a folder. To start
+    /// one that runs already is to look at it.
+    Shell(PathBuf, String, App),
+    /// The tools for agents that work on the computer of this window now.
+    Offer(Vec<String>),
+    /// What came of what an agent wanted there.
+    Gave(u64, Gave),
+    /// Something about the debugger of a folder, or the breakpoints of a file.
+    Debug(PathBuf, Box<debug::Wish>),
 }
 
 /// Something a person may want to know about.
@@ -278,14 +319,21 @@ pub enum News {
     Models(String, PathBuf, Vec<ModelInfo>),
 }
 
-/// What is there when a window comes.
+/// What is there when a window comes. It is also kept, so an older one has to be read.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Start {
     pub sessions: Vec<Update>,
     pub spaces: Vec<Space>,
     pub automations: Vec<Automation>,
     /// Folders of sessions that could not be read.
     pub lost: Vec<PathBuf>,
+    /// The last ones of each folder.
+    pub tests: Vec<testing::Piece>,
+    /// The terminal apps, by session.
+    pub apps: Vec<(String, tui::Piece)>,
+    pub shells: Vec<(String, tui::Piece)>,
+    pub debug: Vec<debug::Piece>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -309,12 +357,29 @@ pub enum Told {
         branch: Option<String>,
     },
     News(News),
+    /// What is new about the tests of a folder.
+    Tests(testing::Piece),
+    /// The same about the terminal app of a session. `None` if it was closed.
+    App(String, Option<Box<tui::Piece>>),
+    Shell(String, Option<Box<tui::Piece>>),
+    Debug(Box<debug::Piece>),
+    /// An agent wants something done on the computer of the person.
+    Want(u64, Box<Want>),
+    /// It does not any more.
+    Unwant(u64),
+    /// What this app asks the person about a session of another computer.
+    Asks(String, Vec<Request>),
+    /// Whatever ran on this computer before has ended, and what is told next runs there now.
+    Anew(Host),
     /// What came of the request with this number.
     Answer(u64, Result<String, String>),
     /// From another computer.
     There(Host, Box<Told>),
     /// How the connection to one is.
     Link(Host, Link),
+    /// A session or an automation there needs the key of an agent that was not used there from
+    /// here. What the person wanted was not done.
+    WantsKey(Host, String),
 }
 
 /// The folders of a session, each with the tree its changes count from and the agent's turns.
@@ -384,6 +449,13 @@ struct Server {
     /// Sessions whose changes are being read for a quick review.
     reviewing: HashSet<String>,
     counted: HashSet<String>,
+    tests: Arc<testing::Hub>,
+    /// What the windows know of them.
+    tested: HashMap<PathBuf, testing::Known>,
+    /// The same for the terminal apps.
+    shown: HashMap<String, tui::Known>,
+    typed: HashMap<String, tui::Known>,
+    debugged: debug::Known,
     pumps: HashMap<String, JoinHandle<()>>,
     /// Sessions that have changed, and whether that was more than their conversation.
     changed: Vec<(String, bool)>,
@@ -444,7 +516,9 @@ pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
                 let mut server = server.borrow_mut();
                 if server.is_busy() || server.automations.iter().any(|a| a.enabled) {
                     server.alone = Instant::now();
-                } else if server.alone.elapsed() >= rest.unwrap_or_default() {
+                } else if server.alone.elapsed() >= rest.unwrap_or_default()
+                    && (!server.has_shells() || server.alone.elapsed() >= DAY)
+                {
                     break;
                 }
                 continue;
@@ -455,10 +529,15 @@ pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
         match next {
             None | Some(Heard::End) => break,
             Some(Heard::Came(window, open, out)) => server.welcome(window, open, out),
-            Some(Heard::Left(window)) => drop(server.windows.remove(&window)),
+            Some(Heard::Left(window)) => {
+                server.windows.remove(&window);
+                if let Some(person) = &server.runtime.person {
+                    person.left(window);
+                }
+            }
             Some(Heard::Connected(true)) => server.connections += 1,
             Some(Heard::Connected(false)) => server.connections -= 1,
-            Some(Heard::Needed(answer)) => drop(answer.send(server.is_busy())),
+            Some(Heard::Needed(answer)) => drop(answer.send(server.is_busy() || server.has_shells())),
             Some(Heard::Ask(window, number, ask)) => {
                 let unanswered = server.unanswered.clone();
                 let reply = Reply {
@@ -471,7 +550,9 @@ pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
         }
         server.tell();
     }
-    server.borrow_mut().save();
+    let mut server = server.borrow_mut();
+    server.tests.kill_all();
+    server.save();
 }
 
 impl Server {
@@ -490,7 +571,7 @@ impl Server {
             // From now on only what changes is told.
             session.update();
         }
-        Rc::new_cyclic(|me| {
+        let server = Rc::new_cyclic(|me| {
             RefCell::new(Self {
                 me: me.clone(),
                 store,
@@ -510,12 +591,22 @@ impl Server {
                 packed: HashMap::new(),
                 reviewing: HashSet::new(),
                 counted: HashSet::new(),
+                tests: testing::Hub::new(),
+                tested: HashMap::new(),
+                shown: HashMap::new(),
+                typed: HashMap::new(),
+                debugged: debug::Known::default(),
                 pumps: HashMap::new(),
                 changed: vec![],
                 news: vec![],
                 unanswered: Unanswered::default(),
             })
-        })
+        });
+        server.borrow().follow_tools();
+        server.borrow().follow_screens(|server| &server.runtime.terminal_app);
+        server.borrow().follow_screens(|server| &server.runtime.shells);
+        server.borrow().follow_debugger();
+        server
     }
 
     /// Runs something slow beside everything else, and then goes on with what came of it.
@@ -599,11 +690,18 @@ impl Server {
             spaces: self.spaces.clone(),
             automations: self.automations.clone(),
             lost: self.store.unreadable(&known),
+            tests: self.all_tests(),
+            apps: all_screens(&self.runtime.terminal_app),
+            shells: all_screens(&self.runtime.shells),
+            debug: self.all_debug(),
         };
         let _ = out.send(Told::Start(start));
         let mine = |(to, _): &mut (u64, Told)| *to == 0 || *to == window;
         for (_, told) in self.kept.extract_if(.., mine) {
             let _ = out.send(told);
+        }
+        if let Some(person) = &self.runtime.person {
+            person.came(window, out.clone());
         }
         self.windows.insert(
             window,
@@ -622,7 +720,14 @@ impl Server {
             || self.connections > 0
             || !self.copying.is_empty()
             || !self.reviewing.is_empty()
+            || self.tests.is_running()
+            || self.runtime.terminal_app.as_ref().is_some_and(|hub| hub.is_running())
+            || self.runtime.debugger.as_ref().is_some_and(|hub| !hub.running().is_empty())
             || self.sessions.iter().any(|s| s.is_needed() || s.is_live() && waits(s))
+    }
+
+    fn has_shells(&self) -> bool {
+        self.runtime.shells.as_ref().is_some_and(|hub| hub.is_running())
     }
 
     fn is_looking(&self, id: &str) -> bool {
@@ -726,7 +831,27 @@ impl Server {
     }
 
     fn hear(&mut self, window: u64, ask: Ask, reply: Reply) {
+        if let Some(person) = &self.runtime.person {
+            use Do::{Answer, Implement, SendNow, Submit};
+            match &ask {
+                Ask::To(id, Submit { .. } | SendNow(_) | Answer { .. } | Implement) => {
+                    person.spoke(window, Some(id));
+                }
+                Ask::Create(..) => person.spoke(window, None),
+                _ => {}
+            }
+        }
         match ask {
+            Ask::Offer(tools) => {
+                if let Some(person) = &self.runtime.person {
+                    person.offer(window, tools);
+                }
+            }
+            Ask::Gave(number, gave) => {
+                if let Some(person) = &self.runtime.person {
+                    person.gave(window, number, gave);
+                }
+            }
             Ask::Setup(mut setup) => {
                 // Another computer only sends the keys that it needs here. An empty one is gone.
                 if self.windows.get(&window).is_some_and(|w| w.open.is_some()) {
@@ -734,6 +859,9 @@ impl Server {
                         setup.keys.entry(agent).or_insert(key);
                     }
                     setup.keys.retain(|_, key| !key.is_empty());
+                }
+                if let Some(hub) = &self.runtime.terminal_app {
+                    hub.set_light(setup.light);
                 }
                 self.setup = setup;
             }
@@ -749,7 +877,12 @@ impl Server {
             }
             Ask::To(id, what) => self.act(&id, what, reply),
             Ask::Create(new, prompt) => {
-                self.create(*new, prompt, |this, created| reply.give(this, created))
+                self.create(*new, prompt, move |this, created| {
+                    if let (Some(person), Ok(id)) = (&this.runtime.person, &created) {
+                        person.spoke(window, Some(id));
+                    }
+                    reply.give(this, created)
+                })
             }
             Ask::Renew(agent) => self.renew(&agent),
             Ask::CloseIdle => {
@@ -812,6 +945,10 @@ impl Server {
             Ask::Moved(id) => self.moved(id, reply),
             Ask::BringSpace(space) => self.bring_space(space),
             Ask::LeaveSpaces(host) => self.leave_spaces(&host),
+            Ask::Test(folder, command) => self.test(&folder, &command, reply),
+            Ask::StopTests(folder) => self.tests.stop(&folder),
+            Ask::Shell(folder, name, what) => self.shell(&folder, &name, what, reply),
+            Ask::Debug(place, wish) => self.debug(place, *wish, reply),
             Ask::Did(doing) => self.doings.add(doing),
             Ask::Wrote(path) => {
                 let near = self.sessions.iter().filter(|s| {
@@ -896,6 +1033,7 @@ impl Server {
             Do::AddFolder(dir) => self.add_folder(id, dir),
             Do::DropFolder(dir) => self.drop_folder(id, &dir),
             Do::Count => self.count(id),
+            Do::App(what) => self.app(id, what, reply),
             Do::Accept => self.accept(id),
             Do::AcceptShown(dir, tree) => self.accept_shown(id, dir, tree),
             Do::AcceptSome(dir, what) => self.accept_some(id, dir, what),

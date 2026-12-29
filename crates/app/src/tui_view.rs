@@ -5,7 +5,8 @@ use crate::terminal::{Terminal, ToChat};
 use crate::theme::{HEADER, STATUS_BAR, palette};
 use crate::ui::*;
 use debil_core::host;
-use debil_core::tui::{Hub, Look, Size as Cells, Start};
+use debil_core::server::{self, Ask, Do};
+use debil_core::tui::{Look, Screens, Size as Cells};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -41,7 +42,7 @@ pub struct TuiView {
 }
 
 /// Tells the windows when an app starts, ends or is handed over.
-pub fn watch(hub: &Arc<Hub>, cx: &mut Context<Model>) {
+pub fn watch(hub: &Arc<Screens>, cx: &mut Context<Model>) {
     let mut changes = hub.watch();
     cx.spawn(async move |this, cx| {
         while changes.changed().await.is_ok() {
@@ -118,8 +119,8 @@ impl TuiView {
         this
     }
 
-    fn hub(&self, cx: &App) -> Arc<Hub> {
-        self.model.read(cx).tui.clone()
+    fn tell(&self, what: server::App, cx: &App) {
+        self.model.read(cx).to(&self.session, Do::App(what));
     }
 
     /// The agent works on something and has the program for it, or may not type there.
@@ -141,7 +142,7 @@ impl TuiView {
     }
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let hub = self.hub(cx);
+        let hub = self.model.read(cx).tui.clone();
         let look = hub.look(&self.session);
         if look == self.look {
             return;
@@ -199,36 +200,24 @@ impl TuiView {
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let command = self.command.read(cx).value().trim().to_owned();
-        let Some(folder) = self.folder(cx).filter(|_| !command.is_empty()) else {
+        if command.is_empty() {
             return self.command.focus_handle(cx).focus(window, cx);
-        };
-        let (hub, session, size, light) = (self.hub(cx), self.session.clone(), self.size, self.light);
-        let (closing, of) = (hub.clone(), session.clone());
-        let started = self.model.read(cx).runtime.run(move || async move {
-            hub.start(
-                &session,
-                Start {
-                    command: &command,
-                    folder: &folder,
-                    size,
-                    light: Some(light),
-                    agent: false,
-                    remove_env: &[],
-                    sandbox: None,
-                },
-            )
-        });
+        }
+        let what = server::App::Start { command, size: self.size, light: self.light };
+        let ask = Ask::To(self.session.clone(), Do::App(what));
+        let (model, session) = (self.model.clone(), self.session.clone());
+        let started = model.read(cx).ask(ask, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = started.await else { return };
+            let result = started.await;
             let shown = this.update_in(cx, |this, window, cx| {
-                this.failed = result.err().map(|error| format!("{error:#}"));
+                this.failed = result.err();
                 this.sync(window, cx);
                 this.focus(window, cx);
                 cx.notify();
             });
             // The tab was closed in the meantime, which ends its program.
             if shown.is_err() {
-                closing.close(&of);
+                let _ = cx.update(|_, cx| model.read(cx).to(&session, Do::App(server::App::Close)));
             }
         })
         .detach();
@@ -237,14 +226,14 @@ impl TuiView {
     fn resize(&mut self, size: Cells, cx: &mut Context<Self>) {
         self.size = size;
         if self.runs() {
-            self.hub(cx).resize(&self.session, size);
+            self.tell(server::App::Resize(size), cx);
         }
         cx.notify();
     }
 
     fn paint(&mut self, light: bool, cx: &mut Context<Self>) {
         self.light = light;
-        self.hub(cx).paint_light(&self.session, light);
+        self.tell(server::App::Light(light), cx);
         cx.notify();
     }
 
@@ -287,7 +276,7 @@ impl TuiView {
                         .border_color(p.edge)
                         .text_color(p.text)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.hub(cx).take(&this.session, !taken);
+                            this.tell(server::App::Take(!taken), cx);
                             this.focus(window, cx);
                         })),
                 )
@@ -300,7 +289,7 @@ impl TuiView {
                 quiet("app-stop", cx)
                     .icon(IconName::Square)
                     .tooltip("Stop the program")
-                    .on_click(cx.listener(|this, _, _, cx| this.hub(cx).stop(&this.session)))
+                    .on_click(cx.listener(|this, _, _, cx| this.tell(server::App::Stop, cx)))
             }))
             .child(
                 quiet("app-run", cx)
@@ -430,13 +419,14 @@ impl TuiView {
     fn screens(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let Some(terminal) = &self.terminal else {
-            let remote = self.folder(cx).is_some_and(|dir| host::of(&dir).is_some());
-            return match (&self.failed, remote) {
+            let host = self.folder(cx).and_then(|dir| host::of(&dir));
+            let contained = host.is_some_and(|host| host.is_container());
+            return match (&self.failed, contained) {
                 (Some(error), _) => blank(IconName::TriangleAlert, "The program did not start", error.clone(), cx),
                 (None, true) => blank(
                     IconName::AppWindow,
-                    "Not on this computer",
-                    "Terminal apps can be tried only in folders on this computer.",
+                    "Not in containers",
+                    "Terminal apps can be tried in folders on this computer and on servers.",
                     cx,
                 ),
                 (None, false) => blank(

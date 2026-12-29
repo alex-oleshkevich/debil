@@ -213,6 +213,13 @@ impl Session {
         copy
     }
 
+    /// Questions that no server knows of, in place of those before.
+    pub fn asks_here(&mut self, requests: Vec<Request>) {
+        let old = std::mem::replace(&mut self.here, requests);
+        self.requests.retain(|request| old.iter().all(|old| old.id != request.id));
+        self.requests.extend(self.here.iter().cloned());
+    }
+
     /// Brings a copy up to date. False if something before this is missing.
     pub fn follow(&mut self, update: Update) -> bool {
         if update.all {
@@ -241,6 +248,7 @@ impl Session {
             self.meta = meta;
             self.plan = plan;
             self.requests = requests;
+            self.requests.extend(self.here.iter().cloned());
             self.models = models;
             self.current_model = current_model;
             self.agent_modes = agent_modes;

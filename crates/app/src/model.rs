@@ -33,7 +33,7 @@ use debil_core::store::{
 use debil_core::undo::Undo;
 use debil_core::{event, git};
 use gpui_kit::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,6 +51,8 @@ pub enum ModelEvent {
     Transcript(String),
     /// A turn ended or a question came up.
     Attention(String),
+    /// The key of an agent is needed on this computer, and only the person can say yes.
+    WantsKey(Host, String),
     /// This computer is there again, and what was said about it before is no longer so.
     Reached(Host, Vec<String>),
     /// The person has stopped the agent of this session.
@@ -198,7 +200,12 @@ pub struct Model {
     /// Breakpoints, and the programs that are debugged.
     pub debugger: Arc<debil_core::debug::Hub>,
     pub tests: Arc<debil_core::testing::Hub>,
-    pub tui: Arc<debil_core::tui::Hub>,
+    /// The screens of terminal apps, which run where the server is.
+    pub tui: Arc<debil_core::tui::Screens>,
+    /// The screens of terminals on servers, by session or folder.
+    pub shells: Arc<debil_core::tui::Screens>,
+    /// The background was light when the last message was sent.
+    light: Cell<bool>,
     /// What voice input works with, once somebody wanted it.
     pub speech: Option<&'static SpeechModel>,
     speech_load: Option<SpeechLoad>,
@@ -279,10 +286,9 @@ impl Model {
         runtime.browser = Some(hub.clone());
         let android = debil_core::android::Hub::new(store.root.join("android"));
         runtime.android = Some(android.clone());
-        let debugger = debil_core::debug::Hub::new(store.root.join("breakpoints.json"));
-        runtime.debugger = Some(debugger.clone());
-        let tui = debil_core::tui::Hub::new();
-        runtime.terminal_app = Some(tui.clone());
+        runtime.debugger = Some(debil_core::debug::Hub::new(store.root.join("breakpoints.json")));
+        let (debugger, errands) = debil_core::debug::Hub::copy();
+        runtime.terminal_app = Some(debil_core::tui::Hub::new());
         let (screen, looking) = Screen::new(store.root.join("remote-control.token"));
         screen.limit(&settings.computer_program);
         let screen = Arc::new(screen);
@@ -327,7 +333,9 @@ impl Model {
             android: android.clone(),
             debugger,
             tests: debil_core::testing::Hub::new(),
-            tui,
+            tui: debil_core::tui::Screens::new(debil_core::tui::HISTORY),
+            shells: debil_core::tui::Screens::new(debil_core::tui::SHELL_HISTORY),
+            light: Cell::default(),
             speech: speech::installed(),
             speech_load: None,
             looking: Some(looking),
@@ -374,6 +382,10 @@ impl Model {
         model.load_logins(renewed, cx);
         model.load_forges(cx);
         model.watch_browser(cx);
+        for piece in start.debug {
+            model.debugger.take(piece);
+        }
+        model.run_errands(errands, cx);
         crate::tui_view::watch(&model.tui, cx);
         crate::android_view::watch(android, cx);
         model
@@ -889,6 +901,7 @@ impl Model {
             memory_file: PathBuf::new(),
             browser: None,
             computer: None,
+            lent: None,
             debugger: None,
             terminal_app: None,
             android: None,
@@ -1060,7 +1073,7 @@ impl Model {
         self.ask(Ask::To(id.into(), what), cx)
     }
 
-    fn ask(&self, ask: Ask, cx: &mut Context<Self>) -> Task<Result<String, String>> {
+    pub fn ask(&self, ask: Ask, cx: &App) -> Task<Result<String, String>> {
         let answer = self.client.ask(ask);
         let gone = |_| Err("It was stopped.".to_owned());
         cx.background_spawn(async move { answer.await.unwrap_or_else(gone) })
@@ -1073,6 +1086,7 @@ impl Model {
             keys: self.keys.clone(),
             spend_limit: self.settings.spend_limit,
             tell_edits: self.settings.tell_edits,
+            light: self.light.get(),
         };
         if *self.setup.borrow() != setup {
             self.client.tell(Ask::Setup(setup.clone()));
@@ -1120,6 +1134,23 @@ impl Model {
         .detach();
     }
 
+    /// Takes what a person does with the debugger to the server it is for.
+    fn run_errands(&self, mut errands: UnboundedReceiver<debil_core::debug::Errand>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Some(errand) = errands.recv().await {
+                let done = errand.done;
+                let Ok(answer) = this.read_with(cx, |this, _| this.client.ask(errand.ask)) else {
+                    return;
+                };
+                cx.background_spawn(async move {
+                    done(answer.await.unwrap_or_else(|_| Err("It was stopped.".into())));
+                })
+                .detach();
+            }
+        })
+        .detach();
+    }
+
     fn hear(&mut self, told: Told, cx: &mut Context<Self>) {
         for told in self.client.hear(told) {
             self.take(told, cx);
@@ -1130,7 +1161,12 @@ impl Model {
         match told {
             // Whoever asked has it already, and the way to a server is known by the client.
             Told::Answer(..) => return,
-            Told::Start(_) | Told::There(..) => {}
+            Told::Start(_) | Told::There(..) | Told::Want(..) | Told::Unwant(_) => {}
+            Told::Asks(id, requests) => {
+                if let Some(session) = self.sessions.find_mut(&id) {
+                    session.asks_here(requests);
+                }
+            }
             Told::Link(host, Link::Away(why)) => {
                 let refused = self.refused.entry(host).or_default();
                 if !refused.contains(&why) {
@@ -1153,6 +1189,7 @@ impl Model {
             Told::Gone(id) => {
                 self.sessions.forget(&id);
                 self.reviews.remove(&id);
+                self.tui.take(&id, None);
             }
             Told::Spaces(spaces) => self.spaces = spaces,
             Told::Automations(automations) => self.automations = automations,
@@ -1170,6 +1207,22 @@ impl Model {
                 };
                 cx.emit(ModelEvent::Files(session));
             }
+            Told::Tests(piece) => return self.tests.take(piece),
+            Told::Shell(name, piece) => return self.shells.take(&name, piece.map(|piece| *piece)),
+            Told::Debug(piece) => return self.debugger.take(*piece),
+            Told::App(id, piece) => return self.tui.take(&id, piece.map(|piece| *piece)),
+            Told::Anew(host) => {
+                self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host));
+                self.debugger.lose(&host);
+                let there = |s: &Session| host::of(&s.meta.cwd).as_ref() == Some(&host);
+                self.tui.lose(|id| self.session(id).is_some_and(there));
+                self.shells.lose(|name| match name.starts_with('/') {
+                    true => host::of(Path::new(name)).as_ref() == Some(&host),
+                    false => self.session(name).is_some_and(there),
+                });
+                return;
+            }
+            Told::WantsKey(host, agent) => return cx.emit(ModelEvent::WantsKey(host, agent)),
             Told::News(news) => self.hear_news(news, cx),
         }
         cx.notify();
@@ -1242,8 +1295,8 @@ impl Model {
     /// What the terminal shows, for a message that is about it.
     fn terminal_for(&self, id: &str, dir: &Path, prompt: &Prompt, cx: &App) -> Option<String> {
         // Programs in the tab for them draw in the colors of the window.
-        self.tui
-            .set_light(!gpui_kit::component::ActiveTheme::theme(cx).is_dark());
+        self.light.set(!gpui_kit::component::ActiveTheme::theme(cx).is_dark());
+        self.tell_setup();
         let about = prompt.text.contains("@terminal");
         about.then(|| self.terminal_text(id, dir, cx)).flatten()
     }
@@ -1339,7 +1392,6 @@ impl Model {
     /// Saves everything and ends all agents. Blocks for a few seconds at most.
     pub fn shutdown(&mut self) {
         self.client.quit();
-        self.tests.kill_all();
         self.runtime.shutdown();
     }
 
@@ -2249,6 +2301,10 @@ impl Model {
     /// The computers with sessions of their own that are known here.
     pub fn servers(&self) -> Vec<Host> {
         self.client.hosts()
+    }
+
+    pub fn lend_key(&self, host: &Host, agent: &str) {
+        self.client.lend_key(host, agent);
     }
 
     /// The person may be asked for a password.

@@ -1,28 +1,31 @@
+use crate::calls::{Bytes, Far, calls};
 use crate::config::{find_program, search_path};
 use crate::debug::plan;
-use crate::host;
+use crate::host::{self, Host};
 use crate::process::{GroupGuard, signal_group};
 use anyhow::{Context as _, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 const MOST_OUTPUT: usize = 1_000_000;
 const MOST_SAID: usize = 60_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Passed,
     Failed,
     Skipped,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Case {
     /// How the runner is told to run this one alone.
     pub id: String,
@@ -35,7 +38,7 @@ pub struct Case {
     pub place: Option<(PathBuf, u32)>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Look {
     pub running: bool,
     pub command: String,
@@ -163,43 +166,51 @@ fn quoted(word: &str) -> String {
     shlex::try_quote(word).map_or(word.into(), |word| word.into_owned())
 }
 
-/// The command for all tests of a folder.
-pub fn all(folder: &Path) -> Vec<String> {
-    let has = |name: &str| folder.join(name).is_file();
-    let mut found = Vec::new();
-    if has("Cargo.toml") {
-        found.push("cargo test");
+calls! { here:
+    /// The commands for all tests of a folder.
+    fn all(folder: &Path) -> Vec<String>;
+}
+
+mod here {
+    use super::*;
+
+    pub fn all(folder: &Path) -> Vec<String> {
+        let has = |name: &str| folder.join(name).is_file();
+        let mut found = Vec::new();
+        if has("Cargo.toml") {
+            found.push("cargo test");
+        }
+        if has("go.mod") {
+            found.push("go test ./...");
+        }
+        let names = |dir: &str| {
+            let entries = std::fs::read_dir(folder.join(dir)).into_iter().flatten().flatten();
+            entries.map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let tests: Vec<_> = ["", "tests", "test"].into_iter().flat_map(names).collect();
+        let package = std::fs::read_to_string(folder.join("package.json")).unwrap_or_default();
+        let known = [
+            ("\"vitest\"", "npx vitest run"),
+            ("\"jest\"", "npx jest"),
+            ("\"@playwright/test\"", "npx playwright test"),
+        ];
+        let known = known.iter().filter(|(name, _)| package.contains(name)).map(|(_, command)| *command);
+        let known: Vec<_> = known.collect();
+        if known.is_empty() && tests.iter().any(|name| name.contains(".test.")) {
+            found.push("node --test");
+        }
+        found.extend(known);
+        let python = |name: &String| {
+            name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+        };
+        let set_up = ["pytest.ini", "conftest.py", "tox.ini"].iter().any(|name| has(name));
+        if has("manage.py") && !set_up {
+            found.push("python manage.py test");
+        } else if set_up || tests.iter().any(python) {
+            found.push("python -m pytest");
+        }
+        found.into_iter().map(String::from).collect()
     }
-    if has("go.mod") {
-        found.push("go test ./...");
-    }
-    let names = |dir: &str| {
-        let entries = std::fs::read_dir(folder.join(dir)).into_iter().flatten().flatten();
-        entries.map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>()
-    };
-    let tests: Vec<_> = ["", "tests", "test"].into_iter().flat_map(names).collect();
-    let package = std::fs::read_to_string(folder.join("package.json")).unwrap_or_default();
-    let known = [
-        ("\"vitest\"", "npx vitest run"),
-        ("\"jest\"", "npx jest"),
-        ("\"@playwright/test\"", "npx playwright test"),
-    ];
-    let known = known.iter().filter(|(name, _)| package.contains(name)).map(|(_, command)| *command);
-    let known: Vec<_> = known.collect();
-    if known.is_empty() && tests.iter().any(|name| name.contains(".test.")) {
-        found.push("node --test");
-    }
-    found.extend(known);
-    let python = |name: &String| {
-        name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
-    };
-    let set_up = ["pytest.ini", "conftest.py", "tox.ini"].iter().any(|name| has(name));
-    if has("manage.py") && !set_up {
-        found.push("python manage.py test");
-    } else if set_up || tests.iter().any(python) {
-        found.push("python -m pytest");
-    }
-    found.into_iter().map(String::from).collect()
 }
 
 /// The command that runs only these again.
@@ -603,6 +614,54 @@ struct State {
     counter: u64,
 }
 
+/// What is new about the tests of a folder, for a copy of the hub.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Piece {
+    folder: PathBuf,
+    /// Without the first cases, which are as they were.
+    look: Look,
+    kept: usize,
+    /// Where in all that was printed `said` begins.
+    from: u64,
+    said: Bytes,
+}
+
+impl Far for Piece {
+    fn at(mut self, host: &Host) -> Self {
+        for case in &mut self.look.cases {
+            case.place = case.place.take().map(|(path, line)| (path.at(host), line));
+        }
+        let folder = self.folder.at(host);
+        Self { folder, ..self }
+    }
+}
+
+/// What a copy has of the tests of a folder.
+pub type Known = (Look, u64);
+
+/// Tests that may begin now.
+pub struct Ready {
+    folder: PathBuf,
+    kit: Kit,
+    words: Vec<String>,
+    number: u64,
+}
+
+/// Remembers how each test ended.
+fn settle(last: &mut HashMap<PathBuf, HashMap<String, Outcome>>, folder: &Path, cases: &[Case]) {
+    // One test can have several sets of values. The worst counts.
+    let mut fresh: HashMap<String, Outcome> = HashMap::new();
+    for case in cases {
+        let id = case.id.split('[').next().unwrap_or(&case.id).to_owned();
+        let one = fresh.entry(id).or_insert(case.outcome);
+        if case.outcome == Outcome::Failed || *one == Outcome::Skipped {
+            *one = case.outcome;
+        }
+    }
+    last.entry(folder.into()).or_default().extend(fresh);
+}
+
+/// Runs tests, or is a copy of one that does.
 pub struct Hub {
     state: Mutex<State>,
     changes: watch::Sender<u64>,
@@ -611,7 +670,13 @@ pub struct Hub {
 impl Hub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                // No other server gives these numbers, also not the next one here.
+                counter: SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |time| time.as_millis() as u64),
+                ..State::default()
+            }),
             changes: watch::Sender::new(0),
         })
     }
@@ -672,6 +737,75 @@ impl Hub {
         (run.total, run.said.range(run.said.len() - new..).copied().collect())
     }
 
+    pub fn folders(&self) -> Vec<PathBuf> {
+        self.state().runs.keys().cloned().collect()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state().runs.values().any(|run| run.look.running)
+    }
+
+    /// What a copy that has `known` does not have, and what it has then.
+    pub fn piece(&self, folder: &Path, known: Option<&Known>) -> Option<(Piece, Known)> {
+        let state = self.state();
+        let run = state.runs.get(folder)?;
+        let known = known.filter(|(look, _)| look.number == run.look.number);
+        if known.is_some_and(|(look, total)| *total == run.total && *look == run.look) {
+            return None;
+        }
+        let (kept, seen) = known.map_or((0, 0), |(look, total)| {
+            let pairs = look.cases.iter().zip(&run.look.cases);
+            (pairs.take_while(|(old, new)| old == new).count(), *total)
+        });
+        let new = (run.total.saturating_sub(seen) as usize).min(run.said.len());
+        let look = run.look.clone();
+        let mut fresh = look.clone();
+        fresh.cases.drain(..kept);
+        let piece = Piece {
+            folder: folder.into(),
+            look: fresh,
+            kept,
+            from: run.total - new as u64,
+            said: Bytes(run.said.range(run.said.len() - new..).copied().collect()),
+        };
+        Some((piece, (look, run.total)))
+    }
+
+    /// Becomes what the other one is, one piece after the other.
+    pub fn take(&self, piece: Piece) {
+        let mut state = self.state();
+        let State { runs, last, .. } = &mut *state;
+        let run = runs.entry(piece.folder.clone()).or_default();
+        let mut look = piece.look;
+        if run.look.number != look.number {
+            *run = Run::default();
+        }
+        let mut cases = std::mem::take(&mut run.look.cases);
+        cases.truncate(piece.kept);
+        cases.append(&mut look.cases);
+        run.look = Look { cases, ..look };
+        // Some of it may be here already, from when this window came.
+        let known = run.total.saturating_sub(piece.from) as usize;
+        run.said.extend(piece.said.0.get(known..).unwrap_or_default());
+        let over = run.said.len().saturating_sub(MOST_OUTPUT);
+        run.said.drain(..over);
+        run.total = run.total.max(piece.from + piece.said.0.len() as u64);
+        if !run.look.running {
+            settle(last, &piece.folder, &run.look.cases);
+        }
+        drop(state);
+        self.change();
+    }
+
+    /// The other one started anew, and knows nothing of what ran in these folders.
+    pub fn lose(&self, gone: impl Fn(&Path) -> bool) {
+        for (_, run) in self.state().runs.iter_mut().filter(|(dir, run)| run.look.running && gone(dir)) {
+            run.look.running = false;
+            run.look.error = Some("The server stopped while the tests were running.".into());
+        }
+        self.change();
+    }
+
     /// The app goes, and nobody would end them then.
     pub fn kill_all(&self) {
         for run in self.state().runs.values().filter(|run| run.look.running) {
@@ -693,7 +827,13 @@ impl Hub {
 
     /// Runs a command and reads what it says about each test. Waits for the end.
     pub fn run(&self, folder: &Path, command: &str) -> Result<()> {
-        ensure!(host::split(folder).is_none(), "tests of a server run in its terminal only");
+        self.finish(self.begin(folder, command)?);
+        Ok(())
+    }
+
+    /// They count as running from now on.
+    pub fn begin(&self, folder: &Path, command: &str) -> Result<Ready> {
+        ensure!(host::split(folder).is_none(), "tests in a container run in its terminal only");
         let words = shlex::split(command).context("a quote in the command is not closed")?;
         ensure!(!words.is_empty(), "say which tests to run");
         let kit = kit(&words)?;
@@ -715,11 +855,27 @@ impl Hub {
             number
         };
         self.change();
+        Ok(Ready {
+            folder: folder.into(),
+            kit,
+            words,
+            number,
+        })
+    }
+
+    /// Waits for the end.
+    pub fn finish(&self, ready: Ready) {
+        let Ready {
+            folder,
+            kit,
+            words,
+            number,
+        } = ready;
         let begin = Instant::now();
-        let done = self.carry_out(folder, kit, words, number);
+        let done = self.carry_out(&folder, kit, words, number);
         let mut state = self.state();
         let State { runs, last, .. } = &mut *state;
-        if let Some(run) = runs.get_mut(folder).filter(|run| run.look.number == number) {
+        if let Some(run) = runs.get_mut(&folder).filter(|run| run.look.number == number) {
             run.look.running = false;
             run.look.seconds = begin.elapsed().as_secs_f64();
             run.group = None;
@@ -727,21 +883,10 @@ impl Hub {
                 Ok(cases) => run.look.cases = cases,
                 Err(error) => run.look.error = Some(format!("{error:#}")),
             }
-            let last = last.entry(folder.into()).or_default();
-            // One test can have several sets of values. The worst counts.
-            let mut fresh: HashMap<String, Outcome> = HashMap::new();
-            for case in &run.look.cases {
-                let id = case.id.split('[').next().unwrap_or(&case.id).to_owned();
-                let one = fresh.entry(id).or_insert(case.outcome);
-                if case.outcome == Outcome::Failed || *one == Outcome::Skipped {
-                    *one = case.outcome;
-                }
-            }
-            last.extend(fresh);
+            settle(last, &folder, &run.look.cases);
         }
         drop(state);
         self.change();
-        Ok(())
     }
 
     fn carry_out(&self, folder: &Path, kit: Kit, words: Vec<String>, number: u64) -> Result<Vec<Case>> {
@@ -772,34 +917,51 @@ impl Hub {
         if let Some(run) = self.state().runs.get_mut(folder) {
             run.group = Some(child.id());
         }
+        let (tell, pieces) = std::sync::mpsc::sync_channel(16);
+        std::thread::spawn(move || {
+            let mut piece = [0; 16 * 1024];
+            while let Ok(count @ 1..) = output.read(&mut piece) {
+                if tell.send(piece[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
         let mut text = Vec::new();
-        let mut piece = [0; 16 * 1024];
         let mut read = Instant::now();
+        // Something was printed after that.
+        let mut unread = false;
         let mut half = Vec::new();
         loop {
-            let count = output.read(&mut piece)?;
-            if count == 0 {
-                break;
-            }
-            let fresh = &piece[..count];
-            text.extend_from_slice(fresh);
+            // Reading all of it again takes longer the more there is.
+            let pace = Duration::from_millis(300 + text.len() as u64 / 4000);
+            // One test may take long, and those before it are shown meanwhile.
+            let wait = match unread {
+                true => pace.saturating_sub(read.elapsed()),
+                false => Duration::from_secs(3600),
+            };
+            let fresh = match pieces.recv_timeout(wait) {
+                Ok(fresh) => fresh,
+                Err(RecvTimeoutError::Timeout) if unread => vec![],
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            unread |= kit.is_read_live() && !fresh.is_empty();
+            text.extend_from_slice(&fresh);
             if text.len() > 8 * MOST_OUTPUT {
                 text.drain(..4 * MOST_OUTPUT);
             }
-            // Reading all of it again takes longer the more there is.
-            let pace = Duration::from_millis(300 + text.len() as u64 / 4000);
-            let known = (kit.is_read_live() && read.elapsed() > pace).then(|| {
-                read = Instant::now();
+            let known = (unread && read.elapsed() >= pace).then(|| {
+                (read, unread) = (Instant::now(), false);
                 kit.printed(&String::from_utf8_lossy(&text), folder)
             });
             let shown = match kit {
                 Kit::Go => {
-                    half.extend_from_slice(fresh);
+                    half.extend_from_slice(&fresh);
                     let whole = half.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
                     let lines: Vec<u8> = half.drain(..whole).collect();
                     go_words(&String::from_utf8_lossy(&lines)).into_bytes()
                 }
-                _ => fresh.to_vec(),
+                _ => fresh,
             };
             if let Some(run) = self.state().runs.get_mut(folder).filter(|r| r.look.number == number) {
                 run.total += shown.len() as u64;

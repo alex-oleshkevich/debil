@@ -136,7 +136,8 @@ GitHub does both for every change, on Linux (x86_64) and macOS (Apple silicon).
 ## Releases
 
 A tag such as `v0.1.0`, the same as the version in `Cargo.toml`, builds [a release](https://github.com/alex-oleshkevich/debil/releases) for both
-systems, with `debil-server-x86_64` for remote servers. GitHub signs where the files came from:
+systems, with `debil-server-x86_64` for remote servers. The Linux program needs glibc 2.39 or newer.
+GitHub signs where the files came from, and `gh` 2.49 or newer checks it:
 
 ```sh
 gh attestation verify debil-*.tar.gz --repo alex-oleshkevich/debil
@@ -271,7 +272,7 @@ What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs
 - Rules, skills and subagents of a project are told to API agents, Claude Code and Codex (which has no use for subagents). Agents over ACP only
   know what they find themselves.
 - An agent never types into a shell or a prompt that Debil knows, and typing into another terminal app has a permission of its own. What such
-  a program does with the keys, for example `:!command` in an editor, cannot be seen. Terminal apps run only in folders on this computer.
+  a program does with the keys, for example `:!command` in an editor, cannot be seen. Terminal apps do not run in containers.
   Only those that the built-in agent starts are in the sandbox.
 - MCP sign-ins are renewed for the built-in agent. Others keep the token they were started with until the session is started again.
 - Some ACP agents start in a mode that approves actions by itself. The app only replaces modes that approve

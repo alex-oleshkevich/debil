@@ -1,4 +1,9 @@
-//! Every run of a debugger, and the breakpoints. The window and the agents use the same one.
+//! Every run of a debugger, and the breakpoints. The window and the agents use the same one: the
+//! window has a copy of it, which passes on what a person does.
+
+mod share;
+
+pub use share::{Errand, Kept, Known, Piece, Wish};
 
 use super::*;
 use crate::event::{Tool, ToolKind};
@@ -11,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
@@ -64,12 +69,16 @@ struct State {
     watched: BTreeMap<PathBuf, Vec<String>>,
     runs: HashMap<PathBuf, Run>,
     counter: u64,
+    /// Only for a copy.
+    servers: share::Servers,
 }
 
 pub struct Hub {
     file: PathBuf,
     state: Mutex<State>,
     changed: watch::Sender<u64>,
+    /// For a copy, where the real ones are.
+    away: Option<share::Away>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -108,9 +117,14 @@ impl Hub {
                 traps: saved.traps,
                 commands: saved.commands,
                 watched: saved.watched,
+                // No other server gives these numbers, also not the next one here.
+                counter: SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |time| time.as_millis() as u64),
                 ..State::default()
             }),
             changed: watch::channel(0).0,
+            away: None,
         })
     }
 
@@ -128,6 +142,9 @@ impl Hub {
     }
 
     fn save(&self, state: &State) {
+        if self.away.is_some() {
+            return;
+        }
         let saved = json!({
             "points": state.points, "traps": state.traps,
             "commands": state.commands, "watched": state.watched,
@@ -161,6 +178,12 @@ impl Hub {
             true => state.points.remove(file),
             false => state.points.insert(file.into(), points.clone()),
         };
+        if let Some(away) = &self.away {
+            state.changing(file);
+            away.points(file, points);
+            drop(state);
+            return self.change();
+        }
         self.save(&state);
         let there = host::split(file);
         let plain = there.as_ref().map_or(file, |(_, path)| path);
@@ -199,6 +222,9 @@ impl Hub {
     }
 
     pub fn watch_for(&self, folder: &Path, expressions: Vec<String>) {
+        if let Some(away) = &self.away {
+            away.tell(folder, Wish::Watch(expressions.clone()));
+        }
         let mut state = self.state();
         match expressions.is_empty() {
             true => state.watched.remove(folder),
@@ -264,6 +290,9 @@ impl Hub {
     }
 
     pub fn clear(&self, folder: &Path) {
+        if let Some(away) = &self.away {
+            return away.tell(folder, Wish::Clear);
+        }
         if let Some(run) = self.state().runs.get_mut(folder) {
             run.said.clear();
             run.size = 0;
@@ -282,6 +311,9 @@ impl Hub {
     /// Starts a program. What ran in this folder before is stopped.
     pub async fn start(self: &Arc<Self>, folder: &Path, command: &str, by: Option<&str>) -> Result<()> {
         ensure!(!command.trim().is_empty(), "say what to run");
+        if let Some(away) = &self.away {
+            return away.ask(folder, Wish::Start(command.into())).await.map(drop);
+        }
         self.stop(folder).await;
         let there = host::split(folder);
         let plain = there.as_ref().map_or(folder, |(_, path)| path).to_owned();
@@ -314,13 +346,8 @@ impl Hub {
                     command: start.command.clone(),
                     ..Look::default()
                 },
-                said: VecDeque::new(),
-                size: 0,
-                total: 0,
-                read: 0,
                 orders: Some(orders),
-                asked: HashMap::new(),
-                by: by.map(Into::into),
+                ..Run::new(by)
             };
             state.runs.insert(folder.into(), run);
             (number, start)
@@ -396,6 +423,16 @@ impl Hub {
     }
 
     fn order(&self, folder: &Path, order: Order) -> Result<()> {
+        if let Some(away) = &self.away {
+            ensure!(self.look(folder).is_on(), "nothing is being debugged here");
+            match order {
+                Order::Step(step) => away.tell(folder, Wish::Step(step)),
+                Order::Thread(id) => away.tell(folder, Wish::Thread(id)),
+                Order::Frame(id) => away.tell(folder, Wish::Frame(id)),
+                other => bail!("a copy cannot pass on {other:?}"),
+            }
+            return Ok(());
+        }
         let state = self.state();
         let run = state.runs.get(folder).and_then(|run| run.orders.as_ref());
         run.and_then(|orders| orders.send(order).ok()).context("nothing is being debugged here")
@@ -403,6 +440,10 @@ impl Hub {
 
     /// Ends the program and waits until it has.
     pub async fn stop(&self, folder: &Path) {
+        if let Some(away) = &self.away {
+            let _ = away.ask(folder, Wish::Stop).await;
+            return;
+        }
         let mut changes = self.watch();
         if self.order(folder, Order::Stop).is_err() {
             return;
@@ -437,6 +478,9 @@ impl Hub {
 
     /// Which exceptions stop the program, now and the next times.
     pub fn set_traps(&self, folder: &Path, on: Vec<String>) {
+        if let Some(away) = &self.away {
+            return away.tell(folder, Wish::Traps(on));
+        }
         let mut state = self.state();
         if let Some(kind) = state.runs.get(folder).and_then(|run| run.look.kind) {
             state.traps.insert(kind, on.clone());
@@ -447,6 +491,10 @@ impl Hub {
     }
 
     pub async fn ask(&self, folder: &Path, command: &str, arguments: Value) -> Result<Value> {
+        if let Some(away) = &self.away {
+            let answer = away.ask(folder, Wish::Ask(command.into(), arguments)).await?;
+            return Ok(serde_json::from_str(&answer)?);
+        }
         let (reply, answer) = oneshot::channel();
         {
             let mut state = self.state();
@@ -525,6 +573,10 @@ impl Hub {
 
     /// What a person types into the console.
     pub async fn typed(&self, folder: &Path, text: &str) {
+        if let Some(away) = &self.away {
+            let _ = away.ask(folder, Wish::Typed(text.into())).await;
+            return;
+        }
         self.say(folder, Voice::Typed, format!("{text}\n"));
         let (voice, text) = match self.evaluate(folder, text, true).await {
             Ok(result) if result.value.is_empty() => return,
@@ -815,6 +867,20 @@ impl Hub {
 }
 
 impl Run {
+    fn new(by: Option<&str>) -> Self {
+        Self {
+            number: 1,
+            look: Look::default(),
+            said: VecDeque::new(),
+            size: 0,
+            total: 0,
+            read: 0,
+            orders: None,
+            asked: HashMap::new(),
+            by: by.map(Into::into),
+        }
+    }
+
     fn say(&mut self, voice: Voice, text: String) {
         self.total += text.len() as u64;
         self.size += text.len();
@@ -1032,20 +1098,9 @@ mod tests {
 
         let state = json!({ "action": "state" });
         assert!(hub.is_free(folder, "s", &state));
-        let run = |by: Option<&str>| Run {
-            number: 1,
-            look: Look::default(),
-            said: VecDeque::new(),
-            size: 0,
-            total: 0,
-            read: 0,
-            orders: None,
-            asked: HashMap::new(),
-            by: by.map(Into::into),
-        };
-        hub.state().runs.insert(folder.into(), run(None));
+        hub.state().runs.insert(folder.into(), Run::new(None));
         assert!(!hub.is_free(folder, "s", &state), "what the person's program printed");
-        hub.state().runs.insert(folder.into(), run(Some("s")));
+        hub.state().runs.insert(folder.into(), Run::new(Some("s")));
         assert!(hub.is_free(folder, "s", &state));
     }
 

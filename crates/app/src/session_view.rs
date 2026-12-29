@@ -2343,7 +2343,7 @@ impl SessionView {
         let row = |text: String| {
             tray_row("server-away", cx)
                 .child(icon)
-                .child(div().flex_1().min_w_0().truncate().child(text))
+                .child(div().flex_1().min_w_0().py_1().child(text))
         };
         let why = match link {
             Link::Connected => return None,
@@ -3327,6 +3327,11 @@ pub fn link_files(text: &str, cwd: &Path) -> String {
 
 /// The file and line that `src/main.rs:12` means, if it exists.
 pub fn file_place(text: &str, cwd: &Path) -> Option<(std::path::PathBuf, Option<u32>)> {
+    meant_place(text, cwd).filter(|(path, _)| host::is_file_by_now(path))
+}
+
+/// The same without a look at whether there is such a file.
+fn meant_place(text: &str, cwd: &Path) -> Option<(std::path::PathBuf, Option<u32>)> {
     if text.len() > 300 || !text.contains(['.', '/']) || text.starts_with('-') {
         return None;
     }
@@ -3342,13 +3347,17 @@ pub fn file_place(text: &str, cwd: &Path) -> Option<(std::path::PathBuf, Option<
     if let Some(host) = host::of(cwd).filter(|_| host::of(&path).is_none()) {
         path = host.join(path);
     }
-    host::is_file_by_now(&path).then_some((path, line))
+    Some((path, line))
 }
 
 /// The file and line behind a link that `link_files` made or the agent wrote.
 pub fn linked_place(url: &str, cwd: &Path) -> Option<(std::path::PathBuf, Option<u32>)> {
+    file_place(&link_text(url), cwd)
+}
+
+fn link_text(url: &str) -> String {
     let path = url.strip_prefix("file:").unwrap_or(url);
-    file_place(&path.replace("%20", " "), cwd)
+    path.replace("%20", " ")
 }
 
 /// Says once that links can open beside the conversation.
@@ -3481,8 +3490,25 @@ fn follow(
             return;
         };
         if let Some((path, line)) = linked_place(url, &cwd) {
-            this.open_file(&path, line, window, cx);
+            return this.open_file(&path, line, window, cx);
         }
+        // The other computer may not have been asked about this file yet.
+        let Some((path, line)) = meant_place(&link_text(url), &cwd) else {
+            return;
+        };
+        if host::of(&path).is_none() {
+            return;
+        }
+        let asked = path.clone();
+        let found = cx.background_spawn(async move { host::is_file(&asked) });
+        cx.spawn_in(window, async move |this, cx| {
+            if found.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.open_file(&path, line, window, cx)
+                });
+            }
+        })
+        .detach();
     });
 }
 
@@ -4001,6 +4027,11 @@ mod tests {
         assert_eq!(file_place("a.rs:7", dir.path()).unwrap().1, Some(7));
         assert!(file_place("a.rs:x", dir.path()).is_none());
         assert_eq!(linked_place("file:a.rs:3", dir.path()).unwrap().1, Some(3));
+        // One on a server is known by its name before the server was asked.
+        let there = Path::new("/ssh:box/work");
+        let meant = meant_place(&link_text("src/my%20a.rs:3"), there).unwrap();
+        assert_eq!(meant, ("/ssh:box/work/src/my a.rs".into(), Some(3)));
+        assert!(linked_place("src/my%20a.rs:3", there).is_none());
     }
 
     #[::core::prelude::v1::test]

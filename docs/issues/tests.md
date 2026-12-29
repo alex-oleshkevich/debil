@@ -17,5 +17,5 @@ a commit without a pull request were decided against on 2026-12-27.
 
 - Gradle, Maven, PHPUnit, RSpec, Mocha and dotnet are left out until somebody needs them.
 - Tests in JavaScript and Go are found by a pattern. A name that is put together while it runs has no button.
-- Tests of a folder on a server run in its terminal only.
+- Tests of a folder in a container run in its terminal only. Those on a server run there, also while nobody is connected.
 - An agent runs tests with its shell. What it ran is not in the tab.
