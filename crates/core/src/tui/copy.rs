@@ -105,6 +105,8 @@ struct Seen {
     /// As it was when the program began to draw something that is to appear at once.
     before: Option<Hidden>,
     finished: bool,
+    /// A control character came, which may stand within a sequence and does not end it.
+    control: bool,
     /// It went to its own screen or left it. A copy may not know what the other one was like.
     switched: bool,
 }
@@ -115,7 +117,11 @@ impl Perform for Seen {
     }
 
     fn execute(&mut self, byte: u8) {
-        self.finished = true;
+        match byte {
+            // These two end whatever is not complete.
+            0x18 | 0x1a => self.finished = true,
+            _ => self.control = true,
+        }
         match byte {
             0x0e => self.now.shifted = true,
             0x0f => self.now.shifted = false,
@@ -182,11 +188,18 @@ impl Follower {
     pub fn wrote(&mut self, bytes: &[u8]) {
         for byte in bytes {
             self.half.push(*byte);
-            self.seen.finished = false;
+            (self.seen.finished, self.seen.control) = (false, false);
             self.parser.advance(&mut self.seen, std::slice::from_ref(byte));
-            if self.seen.finished && self.seen.before.is_none() || self.half.len() > MOST_HALF {
+            let shown = self.seen.before.is_none();
+            if self.seen.finished && shown || self.half.len() > MOST_HALF {
                 self.half.clear();
+                // It ends what was before it, and begins something itself.
+                if matches!(byte, 0x1b | 0xc2..=0xf4) {
+                    self.half.push(*byte);
+                }
                 self.anew += u64::from(std::mem::take(&mut self.seen.switched));
+            } else if self.seen.control && shown {
+                self.half.pop();
             }
         }
         self.kept.extend(bytes);
@@ -723,6 +736,34 @@ mod tests {
                     screens.take("s", Some(piece));
                 }
                 same(&real.term, &copy.lock(), &format!("{seed}, {step}: {text:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_comes_within_a_sequence_goes_on_with_it() {
+        const ALL: &[&[u8]] = &[
+            b"a\x1bP+q\x1b\\b",
+            b"a\x1b]2;title\x1b\\b",
+            b"a\x1b[3\r\n1mb",
+            b"a\x1b[3\x181mb",
+            b"a\xe6\x1b[31mb",
+            b"a\xe6\xc3\xa9b",
+            b"a\xe6\nb",
+        ];
+        for all in ALL {
+            for middle in 0..=all.len() {
+                let mut real = Real::new(20, 4);
+                let screens = Screens::new(HISTORY);
+                let mut known = None;
+                real.write(&all[..middle]);
+                screens.take("s", real.piece(&mut known));
+                real.write(&all[middle..]);
+                if let Some(piece) = real.piece(&mut known) {
+                    screens.take("s", Some(piece));
+                }
+                let copy = screens.screen("s").unwrap();
+                same(&real.term, &copy.lock(), &format!("{middle}: {}", all.escape_ascii()));
             }
         }
     }
