@@ -20,7 +20,8 @@ use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -30,6 +31,9 @@ use tokio::task::{AbortHandle, JoinSet};
 pub const NAME: &str = "debil";
 /// Holds the address and the secret for `debil --mcp`.
 const VARIABLE: &str = "DEBIL_MCP";
+
+/// An agent may still be starting its servers when a short first turn ends.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 type Reply = oneshot::Sender<Result<(String, Option<String>), String>>;
 
@@ -104,6 +108,11 @@ pub struct Bridge {
     folder: PathBuf,
     session: String,
     counter: usize,
+    agent: String,
+    /// The agent has started `debil --mcp`.
+    met: Arc<AtomicBool>,
+    /// Until the person was told that it has not.
+    opened: Option<Instant>,
     _listener: JoinSet<()>,
 }
 
@@ -155,10 +164,12 @@ impl Bridge {
         };
         let (sender, calls) = unbounded_channel();
         let mut accept = JoinSet::new();
+        let met = Arc::new(AtomicBool::new(false));
+        let seen = met.clone();
         accept.spawn(async move {
             let mut connections = JoinSet::new();
             while let Ok((stream, _)) = listener.accept().await {
-                connections.spawn(serve(stream, secret.clone(), tools.clone(), sender.clone()));
+                connections.spawn(serve(stream, secret.clone(), tools.clone(), sender.clone(), seen.clone()));
                 while connections.try_join_next().is_some() {}
             }
         });
@@ -181,6 +192,9 @@ impl Bridge {
             folder: spec.cwd.clone(),
             session: spec.session.clone(),
             counter: 0,
+            agent: spec.agent.name.clone(),
+            met,
+            opened: Some(Instant::now()),
             _listener: accept,
         })
     }
@@ -459,6 +473,16 @@ impl Bridge {
         if let Some((id, ..)) = self.asking.take() {
             let _ = events.send(Event::RequestClosed { id });
         }
+        let late = self.opened.is_some_and(|opened| opened.elapsed() > PATIENCE);
+        if late && !self.met.load(Ordering::Relaxed) {
+            self.opened = None;
+            let text = format!(
+                "{} did not connect to the tools of debil, such as the browser and terminal apps, so it cannot use them. \
+                 Some agents do that only in folders they trust: start it in this folder in a terminal once, and say that you trust it.",
+                self.agent
+            );
+            let _ = events.send(Event::notice(Level::Warning, text));
+        }
     }
 }
 
@@ -471,11 +495,17 @@ fn mode_of(spec: &SessionSpec) -> Mode {
 }
 
 /// One connection of `debil --mcp`: first the secret, then JSON-RPC in lines.
-async fn serve(stream: TcpStream, secret: String, tools: Arc<Value>, calls: UnboundedSender<Call>) {
+async fn serve(
+    stream: TcpStream,
+    secret: String,
+    tools: Arc<Value>,
+    calls: UnboundedSender<Call>,
+    met: Arc<AtomicBool>,
+) {
     let (input, mut output) = stream.into_split();
     let mut lines = BufReader::new(input).lines();
     match tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await {
-        Ok(Ok(Some(line))) if line == secret => {}
+        Ok(Ok(Some(line))) if line == secret => met.store(true, Ordering::Relaxed),
         _ => return,
     }
     let (answers, mut ready) = unbounded_channel::<Value>();
@@ -604,6 +634,45 @@ fn still_there(program: PathBuf) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_person_hears_once_that_an_agent_did_not_take_the_tools() {
+        let warnings = |met: bool, open_for: Duration| {
+            let (events, mut seen) = unbounded_channel();
+            let mut bridge = Bridge {
+                server: McpServer {
+                    name: NAME.into(),
+                    config: McpConfig::default(),
+                    path: "debil".into(),
+                    scope: Scope::User,
+                },
+                calls: unbounded_channel().1,
+                asking: None,
+                running: JoinSet::new(),
+                hub: None,
+                computer: None,
+                debugger: None,
+                terminal_app: None,
+                key: None,
+                android: None,
+                folder: "/w".into(),
+                session: "s".into(),
+                counter: 0,
+                agent: "Muse".into(),
+                met: Arc::new(AtomicBool::new(met)),
+                opened: Instant::now().checked_sub(open_for),
+                _listener: JoinSet::new(),
+            };
+            bridge.end_turn(&events);
+            bridge.end_turn(&events);
+            std::iter::from_fn(|| seen.try_recv().ok()).count()
+        };
+        assert_eq!(warnings(false, PATIENCE * 2), 1);
+        assert_eq!(warnings(false, Duration::ZERO), 0);
+        assert_eq!(warnings(true, PATIENCE * 2), 0);
+    }
+
     #[test]
     fn an_updated_app_is_still_found() {
         let name = |path: &str| super::still_there(path.into());
