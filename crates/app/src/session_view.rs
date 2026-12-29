@@ -2731,7 +2731,9 @@ impl SessionView {
                 .child(counts(tally.added, tally.removed, cx).flex_none())
                 .child(
                     h_flex()
-                        .flex_none()
+                        .min_w_0()
+                        .flex_wrap()
+                        .justify_end()
                         .ml_auto()
                         .gap_1()
                         .child(
