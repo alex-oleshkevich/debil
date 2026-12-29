@@ -155,6 +155,8 @@ pub(super) struct There {
     spaces: Vec<Space>,
     automations: Vec<Automation>,
     agents: BTreeSet<String>,
+    /// Those of them that were told to work since it is connected.
+    keys: HashSet<String>,
     lent: Option<Lent>,
     logins: HashMap<PathBuf, Instant>,
     retry: Option<Instant>,
@@ -195,6 +197,7 @@ impl There {
                 spaces: vec![],
                 automations: vec![],
                 agents: BTreeSet::new(),
+                keys: HashSet::new(),
                 lent: None,
                 logins: HashMap::new(),
                 retry: None,
@@ -557,9 +560,12 @@ impl There {
     /// The settings, with those keys only that the person needs there. What the server tells of
     /// its sessions and automations does not count, since it could name any agent.
     fn shared_setup(&self) -> Setup {
+        let jobs = self.automations.iter().filter(|a| a.enabled);
+        let used = jobs.map(|a| &a.agent).chain(&self.keys);
+        let used: HashSet<&String> = used.filter(|agent| self.agents.contains(*agent)).collect();
         let mut setup = self.setup.clone();
-        setup.keys.retain(|agent, _| self.agents.contains(agent));
-        for agent in &self.agents {
+        setup.keys.retain(|agent, _| used.contains(agent));
+        for agent in used {
             setup.keys.entry(agent.clone()).or_default();
         }
         setup
@@ -594,9 +600,10 @@ impl There {
     }
 
     fn allow(&mut self, agent: String) {
-        if self.agents.insert(agent) {
+        if self.agents.insert(agent.clone()) {
             self.changed = true;
         }
+        self.keys.insert(agent);
         self.share();
     }
 
@@ -612,7 +619,10 @@ impl There {
         // Each time, since another window may have other agents.
         match is_own(ask) {
             true => self.allow(agent),
-            false => self.share(),
+            false => {
+                self.keys.insert(agent);
+                self.share();
+            }
         }
         if self.logins.get(&folder).is_none_or(|at| at.elapsed() > LOGINS) {
             self.lend_logins(&folder);
