@@ -5,6 +5,7 @@ use crate::theme::{palette, scaled};
 use crate::ui::{busy, quiet, visible};
 use debil_core::debug::plan::{self, Target};
 use debil_core::event::Level;
+use debil_core::server::Ask as Asked;
 use debil_core::testing::{Case, Hub, Look, Outcome, again, all};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -314,21 +315,18 @@ impl TestPanel {
             return;
         };
         self.picked = None;
-        let hub = self.hub.clone();
-        let done = self.model.read(cx).runtime.run(move || async move {
-            tokio::task::spawn_blocking(move || hub.run(&folder, &command)).await
-        });
+        let begun = self.model.read(cx).ask(Asked::Test(folder, command), cx);
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Err(error))) = done.await {
-                let _ = this.update(cx, |this, cx| this.say(format!("{error:#}"), cx));
+            if let Err(error) = begun.await {
+                let _ = this.update(cx, |this, cx| this.say(error, cx));
             }
         })
         .detach();
     }
 
-    fn stop(&self) {
+    fn stop(&self, cx: &App) {
         if let Some(folder) = &self.folder {
-            self.hub.stop(folder);
+            self.model.read(cx).tell(Asked::StopTests(folder.clone()));
         }
     }
 
@@ -465,7 +463,7 @@ impl TestPanel {
                 false => button("run-tests", IconName::Play, "Run the tests")
                     .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
                 true => button("stop-tests", IconName::Square, "Stop")
-                    .on_click(cx.listener(|this, _, _, _| this.stop())),
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
             })
             .child(
                 button("run-failed", IconName::RotateCcw, "Run those that failed again")

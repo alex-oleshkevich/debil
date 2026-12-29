@@ -240,7 +240,7 @@ impl Down {
 
 /// The number of what is said here. A server that is at work and has the same one goes on with
 /// a newer app.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 
 static AWAY: AtomicBool = AtomicBool::new(false);
 
@@ -311,6 +311,7 @@ pub(crate) fn answer(name: &str, args: Value) -> Result<Value> {
         "programs" => programs::answer(function, args),
         "pull" => pull::answer(function, args),
         "search" => search::answer(function, args),
+        "testing" => crate::testing::answer(function, args),
         _ => only_there(name, args),
     }
 }

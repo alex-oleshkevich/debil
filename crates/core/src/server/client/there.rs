@@ -300,6 +300,7 @@ impl There {
             spaces: self.spaces.clone(),
             automations: self.automations.clone(),
             lost: vec![],
+            tests: vec![],
         };
         if start == Start::default() {
             let _ = std::fs::remove_file(file);

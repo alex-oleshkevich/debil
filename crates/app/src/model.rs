@@ -1060,7 +1060,7 @@ impl Model {
         self.ask(Ask::To(id.into(), what), cx)
     }
 
-    fn ask(&self, ask: Ask, cx: &mut Context<Self>) -> Task<Result<String, String>> {
+    pub fn ask(&self, ask: Ask, cx: &App) -> Task<Result<String, String>> {
         let answer = self.client.ask(ask);
         let gone = |_| Err("It was stopped.".to_owned());
         cx.background_spawn(async move { answer.await.unwrap_or_else(gone) })
@@ -1169,6 +1169,11 @@ impl Model {
                     None => self.branches.remove(&session),
                 };
                 cx.emit(ModelEvent::Files(session));
+            }
+            Told::Tests(piece) => return self.tests.take(piece),
+            Told::Anew(host) => {
+                self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host));
+                return;
             }
             Told::News(news) => self.hear_news(news, cx),
         }
@@ -1339,7 +1344,6 @@ impl Model {
     /// Saves everything and ends all agents. Blocks for a few seconds at most.
     pub fn shutdown(&mut self) {
         self.client.quit();
-        self.tests.kill_all();
         self.runtime.shutdown();
     }
 

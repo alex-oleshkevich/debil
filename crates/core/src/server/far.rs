@@ -118,6 +118,7 @@ impl Far for Start {
             spaces: self.spaces.at(host),
             automations: self.automations.at(host),
             lost: self.lost.at(host),
+            tests: self.tests.at(host),
         }
     }
 }
@@ -149,6 +150,7 @@ impl Far for Told {
                 }
             }
             Told::News(news) => Told::News(news.at(host)),
+            Told::Tests(piece) => Told::Tests(piece.at(host)),
             other => other,
         }
     }

@@ -12,6 +12,7 @@ use debil_core::server::{
 };
 use debil_core::session::{Found, Remember, Session, When};
 use debil_core::store::{SessionMeta, Space, Store, write_json};
+use debil_core::testing::{self, Outcome};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -78,10 +79,12 @@ fn main() {
         ("copies_side_chats_and_the_end_of_them", copies_side_chats_and_the_end_of_them),
         ("a_worktree_comes_and_goes", a_worktree_comes_and_goes),
         ("what_cannot_be_sent_comes_back", what_cannot_be_sent_comes_back),
+        ("tests_run_where_the_folder_is", tests_run_where_the_folder_is),
     ];
     let far: &[Test] = &[
         ("agents_go_on_without_a_connection", agents_go_on_without_a_connection),
         ("nothing_is_done_twice", nothing_is_done_twice),
+        ("tests_go_on_without_a_connection", tests_go_on_without_a_connection),
         ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
         ("two_windows_see_the_same", two_windows_see_the_same),
         ("a_newer_server_takes_over", a_newer_server_takes_over),
@@ -205,6 +208,8 @@ struct Desk {
     order: Vec<String>,
     news: Vec<News>,
     tallies: HashMap<String, Tally>,
+    /// A copy, as a window has one.
+    tests: Arc<testing::Hub>,
     answers: HashMap<u64, Result<String, String>>,
     mock: Mock,
     /// The folder of the project, and what it is called where it is.
@@ -273,6 +278,7 @@ fn desk(way: Way, name: &str) -> Desk {
         order: vec![],
         news: vec![],
         tallies: HashMap::new(),
+        tests: testing::Hub::new(),
         answers: HashMap::new(),
         mock: mock(),
         dir: host.as_ref().map_or(dir.clone(), |host| host.join(&dir)),
@@ -335,6 +341,8 @@ impl Desk {
             Told::Tally { session, tally, .. } => drop(self.tallies.insert(session, tally)),
             Told::News(news) => self.news.push(news),
             Told::Answer(number, answer) => drop(self.answers.insert(number, answer)),
+            Told::Tests(piece) => self.tests.take(piece),
+            Told::Anew(host) => self.tests.lose(|dir| host::of(dir).as_ref() == Some(&host)),
             Told::Spaces(_) | Told::Automations(_) | Told::Link(..) => {}
             Told::There(..) => panic!("the client tells it as if it were from here"),
         }
@@ -445,6 +453,7 @@ impl Desk {
             order: vec![],
             news: vec![],
             tallies: HashMap::new(),
+            tests: testing::Hub::new(),
             answers: HashMap::new(),
             ..self
         };
@@ -755,6 +764,7 @@ fn two_windows_see_the_same(mut desk: Desk) {
         order: vec![],
         news: vec![],
         tallies: HashMap::new(),
+        tests: testing::Hub::new(),
         answers: HashMap::new(),
         mock: mock(),
         dir: host.join(&desk.real),
@@ -786,6 +796,60 @@ fn two_windows_see_the_same(mut desk: Desk) {
     other.until("the name", |d| d.sessions[&id].title() == "One");
     other.until("the counts", |d| d.tallies.contains_key(&id));
     assert_eq!(servers(desk.real.parent().unwrap()).len(), 1);
+}
+
+/// One that fails, one that passes, and one that waits for a file.
+fn write_tests(desk: &Desk) {
+    let text = "import os, time, unittest\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.fail('no')\n    def test_b(self):\n        print('hello from b', flush=True)\n    def test_c(self):\n        while not os.path.exists('go'): time.sleep(0.05)\n";
+    std::fs::write(desk.real.join("test_it.py"), text).unwrap();
+}
+
+const TESTS: &str = "python3 -m unittest -v test_it";
+
+fn tests_run_where_the_folder_is(mut desk: Desk) {
+    write_tests(&desk);
+    let dir = desk.dir.clone();
+    assert_eq!(testing::all(&dir), ["python -m pytest"]);
+    assert!(desk.ask(Ask::Test(dir.clone(), "ls".into())).is_err());
+    desk.ask(Ask::Test(dir.clone(), TESTS.into())).unwrap();
+    let said = |desk: &Desk| String::from_utf8_lossy(&desk.tests.news(&dir, 0).1).into_owned();
+    desk.until("the first ones", |d| d.tests.look(&dir).cases.len() >= 2);
+    desk.until("what one prints", |d| said(d).contains("hello from b"));
+    assert!(desk.tests.look(&dir).running);
+    assert!(desk.ask(Ask::Test(dir.clone(), TESTS.into())).is_err());
+    std::fs::write(desk.real.join("go"), "").unwrap();
+    desk.until("the end", |d| !d.tests.look(&dir).running);
+    let look = desk.tests.look(&dir);
+    assert_eq!((look.count(Outcome::Failed), look.count(Outcome::Passed)), (1, 2), "{look:?}");
+    let failed = look.cases.iter().find(|case| case.outcome == Outcome::Failed).unwrap();
+    assert_eq!(failed.place, Some((dir.join("test_it.py"), 5)));
+    assert_eq!(said(&desk).matches("hello from b").count(), 1);
+    std::fs::remove_file(desk.real.join("go")).unwrap();
+    desk.ask(Ask::Test(dir.clone(), TESTS.into())).unwrap();
+    desk.until("the first ones", |d| d.tests.look(&dir).cases.len() >= 2);
+    desk.client.tell(Ask::StopTests(dir.clone()));
+    desk.until("the end", |d| !d.tests.look(&dir).running);
+}
+
+fn tests_go_on_without_a_connection(mut desk: Desk) {
+    write_tests(&desk);
+    let dir = desk.dir.clone();
+    desk.ask(Ask::Test(dir.clone(), TESTS.into())).unwrap();
+    desk.until("the first ones", |d| d.tests.look(&dir).cases.len() >= 2);
+    desk.cut();
+    std::fs::write(desk.real.join("go"), "").unwrap();
+    assert!(desk.ask(Ask::Test(dir.clone(), TESTS.into())).is_err());
+    desk.back();
+    desk.until("the end", |d| !d.tests.look(&dir).running);
+    assert_eq!(desk.tests.look(&dir).count(Outcome::Passed), 2);
+    // A server that is gone has no tests that run.
+    std::fs::remove_file(desk.real.join("go")).unwrap();
+    desk.ask(Ask::Test(dir.clone(), TESTS.into())).unwrap();
+    desk.until("the first ones", |d| d.tests.look(&dir).cases.len() >= 2);
+    kill(&servers(desk.real.parent().unwrap()));
+    desk.until("the end", |d| !d.tests.look(&dir).running);
+    assert!(desk.tests.look(&dir).error.unwrap().contains("server stopped"));
+    std::fs::write(desk.real.join("go"), "").unwrap();
 }
 
 fn a_newer_server_takes_over(mut desk: Desk) {

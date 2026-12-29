@@ -9,6 +9,7 @@ mod files;
 mod moving;
 mod places;
 mod sessions;
+mod tools;
 mod turns;
 
 pub(crate) use client::start;
@@ -29,7 +30,7 @@ use crate::store::{
 };
 use crate::undo::Undo;
 use crate::host::Host;
-use crate::{diff, git, host, pull};
+use crate::{diff, git, host, pull, testing};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -249,6 +250,9 @@ pub enum Ask {
     Did(Doing),
     /// A file was written by the person.
     Wrote(PathBuf),
+    /// Runs tests in a folder. Answers once they have begun.
+    Test(PathBuf, String),
+    StopTests(PathBuf),
 }
 
 /// Something a person may want to know about.
@@ -286,6 +290,8 @@ pub struct Start {
     pub automations: Vec<Automation>,
     /// Folders of sessions that could not be read.
     pub lost: Vec<PathBuf>,
+    /// The last ones of each folder.
+    pub tests: Vec<testing::Piece>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -309,6 +315,10 @@ pub enum Told {
         branch: Option<String>,
     },
     News(News),
+    /// What is new about the tests of a folder.
+    Tests(testing::Piece),
+    /// Whatever ran on this computer before has ended, and what is told next runs there now.
+    Anew(Host),
     /// What came of the request with this number.
     Answer(u64, Result<String, String>),
     /// From another computer.
@@ -384,6 +394,9 @@ struct Server {
     /// Sessions whose changes are being read for a quick review.
     reviewing: HashSet<String>,
     counted: HashSet<String>,
+    tests: Arc<testing::Hub>,
+    /// What the windows know of them.
+    tested: HashMap<PathBuf, testing::Known>,
     pumps: HashMap<String, JoinHandle<()>>,
     /// Sessions that have changed, and whether that was more than their conversation.
     changed: Vec<(String, bool)>,
@@ -471,7 +484,9 @@ pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
         }
         server.tell();
     }
-    server.borrow_mut().save();
+    let mut server = server.borrow_mut();
+    server.tests.kill_all();
+    server.save();
 }
 
 impl Server {
@@ -490,7 +505,7 @@ impl Server {
             // From now on only what changes is told.
             session.update();
         }
-        Rc::new_cyclic(|me| {
+        let server = Rc::new_cyclic(|me| {
             RefCell::new(Self {
                 me: me.clone(),
                 store,
@@ -510,12 +525,16 @@ impl Server {
                 packed: HashMap::new(),
                 reviewing: HashSet::new(),
                 counted: HashSet::new(),
+                tests: testing::Hub::new(),
+                tested: HashMap::new(),
                 pumps: HashMap::new(),
                 changed: vec![],
                 news: vec![],
                 unanswered: Unanswered::default(),
             })
-        })
+        });
+        server.borrow().follow_tools();
+        server
     }
 
     /// Runs something slow beside everything else, and then goes on with what came of it.
@@ -599,6 +618,7 @@ impl Server {
             spaces: self.spaces.clone(),
             automations: self.automations.clone(),
             lost: self.store.unreadable(&known),
+            tests: self.all_tests(),
         };
         let _ = out.send(Told::Start(start));
         let mine = |(to, _): &mut (u64, Told)| *to == 0 || *to == window;
@@ -622,6 +642,7 @@ impl Server {
             || self.connections > 0
             || !self.copying.is_empty()
             || !self.reviewing.is_empty()
+            || self.tests.is_running()
             || self.sessions.iter().any(|s| s.is_needed() || s.is_live() && waits(s))
     }
 
@@ -812,6 +833,8 @@ impl Server {
             Ask::Moved(id) => self.moved(id, reply),
             Ask::BringSpace(space) => self.bring_space(space),
             Ask::LeaveSpaces(host) => self.leave_spaces(&host),
+            Ask::Test(folder, command) => self.test(&folder, &command, reply),
+            Ask::StopTests(folder) => self.tests.stop(&folder),
             Ask::Did(doing) => self.doings.add(doing),
             Ask::Wrote(path) => {
                 let near = self.sessions.iter().filter(|s| {

@@ -203,6 +203,7 @@ impl Client {
             Ask::To(id, _) => having(&|known| known.sessions.contains(id)),
             Ask::Create(new, _) => place(server_of(&new.dir)),
             Ask::Distrust(dir) | Ask::AddSpace(dir) => place(server_of(dir)),
+            Ask::Test(dir, _) | Ask::StopTests(dir) => place(server_of(dir)),
             Ask::TakeWorktree(tree, ..) => {
                 let kept = self.old.borrow().values().any(|old| old.dir.starts_with(&tree.path));
                 place(server_of(&tree.origin).filter(|_| !kept))
@@ -528,6 +529,8 @@ impl Client {
                 drop(far);
                 self.arrived(host, &all_ids);
                 all.extend([self.all_spaces(), self.all_automations()]);
+                all.push(Told::Anew(host.clone()));
+                all.extend(start.tests.into_iter().map(Told::Tests));
                 return all;
             }
             Told::Spaces(spaces) => {
