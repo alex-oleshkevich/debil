@@ -20,4 +20,9 @@ The session that gives the work owns the result: it reads the diff, decides on e
 
 ## Review
 
-`adversarial-review` shapes the brief. The reviewer gets the pull request or a commit and changes nothing. Fixes go into the same branch.
+`adversarial-review` shapes the brief. The reviewer gets the pull request or a commit and changes nothing.
+
+## Where the general skills differ
+
+Where `planning` or `epic-orchestrator` say otherwise, this file and `AGENTS.md` win: workers commit on their branch, and work reaches `master`
+through a pull request, never through a local merge.

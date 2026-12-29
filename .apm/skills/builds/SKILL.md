@@ -31,8 +31,9 @@ whoever is stopped while waiting starts again at the end of the queue.
 
 ## Several branches wait
 
-They share one turn as a train (`build-train` skill). The train branch stays on this computer, in a worktree of its own, and builds with `turn.sh`
-like any other. Each branch then goes into `master` through its own pull request.
+Merge them into one throwaway train branch and build it once, in one turn (the global `build-train` skill, if you have it). The train branch stays on
+this computer, in a worktree of its own, and builds with `turn.sh` like any other. It has no build folder of its own: `target` is shared, so never
+delete it. Remove only the train branch, its worktree and your copies. Each branch then goes into `master` through its own pull request.
 
 A pull request is also a build: CI checks it on Linux and macOS, and keeps the Linux programs for three days (`gh run download <run> -n programs`).
 
