@@ -10,7 +10,12 @@ look. It talks to OpenAI-compatible APIs, Claude Code, Codex and any agent over 
 | anything that asks for files, git or sessions, or a tool for agents | the `server-parts` skill, `docs/PLAN-3.md` |
 | folders on other computers | `docs/REMOTE.md` |
 | a screen, a panel, words a person reads | the `code-style` skill, `docs/mockups/zed` |
-| a feature that seems to be missing | `docs/issues/`, "Known gaps" in the README |
+| a feature that seems to be missing | the issues and Reference pages of Denrei, "Known gaps" in the README |
+
+## Tracker
+
+Denrei, project `DEB`: issues, epics, plans, research, mockups and releases. It replaces beads; `.beads` and `docs/issues` are only history.
+A branch name has the issue key, and a pull request title starts with it (`DEB-12 ...`).
 
 ## Skills
 
@@ -41,7 +46,8 @@ Skills of others are pinned in `apm.yml`, own ones are in `.apm/skills/`. Edit t
 - **`master` works**, and changes only through a pull request. Merge `origin/master` into your branch first, then build, run all tests and look at
   the app. Merge the pull request yourself, with a merge commit, when it is reviewed and CI is green on Linux and macOS. If CI is red on `master`,
   that comes before anything else. A branch is pushed for its pull request, or when the user asks.
-- **A release** is a tag `v<version of debil>` on `master`, and `release.yml` publishes it. Push a tag only when the user asks.
+- **A release** is a tag `v<version of debil>` on `master`, and `release.yml` publishes it and ships the Denrei release of the same
+  version. Push a tag only when the user asks.
 - **The repository is public**, with its history. Nothing private goes into a commit: no names of people, computers or other projects.
 - **One build of debil at a time**, through the queue in `builds`. This is a shared computer that is short of processors.
 - **Tests and live runs use folders of their own**, never the settings, sessions, keyring, logins or repositories of the user. GitHub is a
