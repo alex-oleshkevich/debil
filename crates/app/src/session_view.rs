@@ -1653,6 +1653,7 @@ impl SessionView {
             ),
         };
         let buttons = self.request_buttons(&request, editing.is_some(), cx);
+        let answers = h_flex().flex_wrap().gap_2().children(buttons);
         card(cx)
             .id("request")
             .role(Role::Group)
@@ -1688,7 +1689,14 @@ impl SessionView {
                 this.child(div().text_color(p.soft).child(visible(&request.reason)))
             })
             .child(body)
-            .child(h_flex().flex_wrap().gap_2().children(buttons))
+            .child(match request.options.is_empty() {
+                true => answers.into_any_element(),
+                // However many and long they are, none is pushed out of the window.
+                false => {
+                    let list = div().id("answers").max_h(px(220.)).overflow_y_scroll();
+                    list.child(answers).into_any_element()
+                }
+            })
             .into_any_element()
     }
 

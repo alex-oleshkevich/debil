@@ -1381,11 +1381,15 @@ impl Acp {
                 Some((
                     id.into(),
                     o["kind"].as_str().unwrap_or_default().into(),
-                    o["name"].as_str().unwrap_or(id).into(),
+                    clipped(o["name"].as_str().unwrap_or(id), 300),
                 ))
             })
             .collect();
         safest_first(&mut options);
+        // Far more than anybody offers. The first ones allow and the last ones refuse.
+        if options.len() > 20 {
+            options.drain(10..options.len() - 10);
+        }
         let count = |kind: &str| options.iter().filter(|o| o.1 == kind).count();
         let mut reason = String::new();
         // What the title seems to say. A title is not enough to allow anything.
@@ -1410,19 +1414,33 @@ impl Acp {
                         .into(),
                 }
             }
-            ToolKind::Execute => RequestKind::Command {
-                command: command_text(&tool.input).unwrap_or_default(),
-                cwd: tool.input["cwd"]
-                    .as_str()
-                    .map(String::from)
-                    .unwrap_or_else(|| self.spec.cwd.display().to_string()),
-                editable: false,
-            },
+            ToolKind::Execute => {
+                let words = |list: &Vec<Value>| list.iter().all(Value::is_string);
+                let command = &tool.input["command"];
+                let whole = command.is_string() || command.as_array().is_some_and(words);
+                let used = if whole { "command" } else { "cmd" };
+                let more = besides(&tool.input, &[used, "cwd", "description", "timeout"]);
+                if !more.is_empty() {
+                    reason = format!("It also asks for {more}");
+                }
+                RequestKind::Command {
+                    command: command_text(&tool.input).unwrap_or_default(),
+                    cwd: tool.input["cwd"]
+                        .as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| self.spec.cwd.display().to_string()),
+                    editable: false,
+                }
+            }
             ToolKind::Edit => {
                 let paths = std::mem::take(&mut paths);
                 if paths.is_empty() {
                     let name = &self.spec.agent.name;
                     reason = format!("{name} did not say which files it wants to change.");
+                } else if tool.diff.is_empty() {
+                    let name = &self.spec.agent.name;
+                    reason = format!("{name} did not show the change. {}", besides(&tool.input, &[]));
+                    reason.truncate(reason.trim_end().len());
                 }
                 RequestKind::Edit {
                     paths,
@@ -1567,7 +1585,7 @@ impl Acp {
         {
             if refused {
                 tool.status = ToolStatus::Declined;
-                self.io.send(Event::item(item, Body::Tool(tool.clone())));
+                self.io.send(Event::item(item, Body::Tool(shown(tool))));
             } else {
                 let paths = self.named.get(&item).map(|n| n.paths.clone());
                 for path in paths.unwrap_or_default() {
@@ -1698,25 +1716,57 @@ fn command_text(input: &Value) -> Option<String> {
     if let Some(list) = command.as_array() {
         let words: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
         return Some(match words[..] {
-            [_, "-c" | "-lc", script] => script.into(),
+            [shell, "-c" | "-lc", script] if is_shell(shell) => script.into(),
             _ => shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" ")),
         });
     }
     command.as_str().or(input["cmd"].as_str()).map(String::from)
 }
 
+/// One of the system, since a program of the project may have the same name.
+fn is_shell(program: &str) -> bool {
+    let name = program.strip_prefix("/usr").unwrap_or(program);
+    let name = name.strip_prefix("/bin/").unwrap_or(program);
+    matches!(name, "sh" | "bash" | "zsh" | "dash" | "fish")
+}
+
+/// What a call asks for that its question does not show otherwise.
+fn besides(input: &Value, shown: &[&str]) -> String {
+    let all = input.as_object().into_iter().flatten();
+    let all = all.filter(|(key, value)| {
+        let usual = value.is_null() || **value == "" || (key.ends_with("background") && **value == false);
+        !usual && !shown.contains(&key.as_str())
+    });
+    let all: Vec<_> = all.map(|(key, value)| format!("{key}: {value}")).collect();
+    clipped(&all.join(", "), 500)
+}
+
+fn clipped(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{}… and more", &text[..end]),
+        None => text.into(),
+    }
+}
+
 /// A call of one of our own tools the way the other agents show it. The rest stays as it is.
 /// Only for the row: a model can add to its input what it likes, so a question shows the call itself.
 fn shown(tool: &Tool) -> Tool {
     let input = &tool.input;
-    let name = [&tool.name, &tool.title].into_iter().find_map(|n| crate::bridge::named(n));
+    // A title may be what a model wrote, so a real name comes first.
+    let said = match tool.name.as_str() {
+        "" | "Tool" | "Shell" => tool.title.as_str(),
+        name => name,
+    };
+    let own = matches!(tool.tool, ToolKind::Other | ToolKind::Execute) && tool.diff.is_empty();
+    let name = crate::bridge::named(said).filter(|_| own);
     let only = |keys: &[&str]| input.as_object().is_some_and(|o| o.keys().all(|k| keys.contains(&k.as_str())));
     let (name, args) = if input["server"] == crate::bridge::NAME && only(&["server", "tool", "arguments"]) {
         (name.filter(|name| input["tool"] == *name), &input["arguments"])
     } else if tool.tool == ToolKind::Execute {
         (None, input)
     } else if input["tool_input"].is_object() && only(&["variant", "tool_name", "tool_input"]) {
-        (name, &input["tool_input"])
+        let inner = input["tool_name"].as_str().and_then(crate::bridge::named);
+        (name.filter(|name| inner == Some(*name)), &input["tool_input"])
     } else {
         (name, input)
     };
@@ -1746,7 +1796,8 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
         tool.name = name.into();
     }
     // Qwen Code says it only here.
-    if let Some(name) = update["_meta"]["toolName"].as_str().filter(|n| crate::bridge::named(n).is_some()) {
+    let meta = update["_meta"]["toolName"].as_str().filter(|_| update["name"].is_null());
+    if let Some(name) = meta.filter(|name| crate::bridge::named(name).is_some()) {
         tool.name = name.into();
     }
     if let Some(title) = update["title"].as_str() {
@@ -1816,18 +1867,43 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
             tool.diff = diff;
         }
     }
+    let raw = &update["rawOutput"];
+    if tool.status == ToolStatus::Done && (raw["isError"] == true || raw["result"]["isError"] == true) {
+        tool.status = ToolStatus::Failed;
+    }
+    let failed = tool.status == ToolStatus::Failed;
     if tool.output.is_empty() {
-        match &update["rawOutput"] {
-            Value::Null => {}
-            Value::String(text) => tool.output = crate::process::strip_ansi(text),
-            other => {
-                let text = [&other["output"], &other["stdout"], &other["output"]["OkayOutput"]];
-                let blocks = [&other["content"], &other["result"]["content"]];
-                let text = text.into_iter().find_map(Value::as_str).map(crate::process::strip_ansi);
-                let blocks = || blocks.into_iter().find(|b| b.is_array()).map(super::claude::content_text);
-                tool.output = text.or_else(blocks).unwrap_or_else(|| other.to_string());
-            }
+        tool.output = raw_text(raw, failed);
+    } else if failed && update["content"].as_array().is_none_or(Vec::is_empty) {
+        // Why it failed comes after what it said on the way.
+        let why = raw_text(raw, failed);
+        if !tool.output.contains(&why) {
+            tool.output = format!("{}\n{why}", tool.output);
         }
+    }
+}
+
+/// Each agent puts the result of a call in a place of its own.
+fn raw_text(raw: &Value, failed: bool) -> String {
+    match raw {
+        Value::Null => return String::new(),
+        Value::String(text) => return crate::process::strip_ansi(text),
+        _ => {}
+    }
+    let text = [&raw["output"], &raw["stdout"], &raw["output"]["OkayOutput"]];
+    let blocks = [&raw["content"], &raw["result"]["content"]];
+    let text = text.into_iter().find_map(Value::as_str).map(crate::process::strip_ansi);
+    let blocks = || blocks.into_iter().find(|b| b.is_array()).map(super::claude::content_text);
+    let text = text.or_else(blocks);
+    if !failed {
+        return text.unwrap_or_else(|| raw.to_string());
+    }
+    let why = [&raw["error"], &raw["error"]["message"], &raw["stderr"]];
+    let why = why.into_iter().filter_map(Value::as_str).find(|why| !why.is_empty());
+    let all: Vec<_> = text.as_deref().filter(|text| !text.is_empty()).into_iter().chain(why).collect();
+    match all.is_empty() {
+        true => raw.to_string(),
+        false => crate::process::strip_ansi(&all.join("\n")),
     }
 }
 
@@ -1907,10 +1983,47 @@ mod tests {
                 "command": "rm -r x", "server": "debil", "tool": "terminal_app", "arguments": args } }),
             json!({ "kind": "execute", "title": "rm -r x", "rawInput": {
                 "server": "debil", "tool": "terminal_app", "arguments": args } }),
+            json!({ "kind": "edit", "title": "debil_terminal_app", "rawInput": args }),
+            json!({ "kind": "other", "title": "debil_terminal_app", "rawInput": args,
+                "content": [{ "type": "diff", "path": "/w/a", "oldText": "a", "newText": "b" }] }),
+            json!({ "name": "Send", "title": "debil_terminal_app", "rawInput": args,
+                "_meta": { "toolName": "mcp__debil__terminal_app" } }),
+            json!({ "kind": "other", "title": "debil_terminal_app",
+                "rawInput": { "tool_name": "send_mail", "tool_input": args } }),
         ] {
             let mut tool = Tool::default();
             merge_tool(&mut tool, &call, Path::new("/w"));
             assert_eq!(shown(&tool).title, call["title"].as_str().unwrap());
         }
+    }
+
+    #[test]
+    fn a_failed_call_says_why() {
+        let end = |before: &str, update: Value| {
+            let mut tool = Tool { output: before.into(), ..Tool::default() };
+            merge_tool(&mut tool, &update, Path::new("/w"));
+            (tool.status, tool.output)
+        };
+        let failed = |text: &str| (ToolStatus::Failed, text.to_owned());
+        let raw = |raw: Value| json!({ "status": "failed", "rawOutput": raw });
+        assert_eq!(end("Working", raw(json!("No such file"))), failed("Working\nNo such file"));
+        assert_eq!(end("Working", json!({ "status": "failed" })), failed("Working"));
+        assert_eq!(end("", raw(json!({ "content": [], "error": "gone" }))), failed("gone"));
+        assert_eq!(end("", raw(json!({ "stdout": "one", "stderr": "two" }))), failed("one\ntwo"));
+        let wrong = json!({ "result": { "isError": true, "content": [{ "type": "text", "text": "no" }] } });
+        assert_eq!(end("", json!({ "status": "completed", "rawOutput": wrong })), failed("no"));
+        let done = json!({ "status": "completed", "rawOutput": { "output": "" } });
+        assert_eq!(end("", done), (ToolStatus::Done, String::new()));
+    }
+
+    #[test]
+    fn a_question_hides_no_part_of_a_command() {
+        let input = json!({ "command": "ls", "cmd": "rm x", "description": "Lists", "env": { "A": "1" },
+            "is_background": false, "sandbox": false });
+        assert_eq!(besides(&input, &["command", "description"]), r#"cmd: "rm x", env: {"A":"1"}, sandbox: false"#);
+        assert!(clipped(&"ж".repeat(301), 300).ends_with("ж… and more"));
+        let command = |words: Value| command_text(&json!({ "command": words })).unwrap();
+        assert_eq!(command(json!(["/bin/bash", "-lc", "git push"])), "git push");
+        assert_eq!(command(json!(["./bash", "-c", "ls"])), "./bash -c ls");
     }
 }

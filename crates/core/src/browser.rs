@@ -650,10 +650,14 @@ pub fn told(args: &Value) -> String {
 
 /// The card for one call of the tool.
 pub fn card(args: &Value, site: &str) -> Tool {
-    let about = ["url", "text", "key", "script"]
-        .iter()
-        .find_map(|k| args[*k].as_str());
     let action = args["action"].as_str().unwrap_or_default();
+    let about = match action {
+        "open" => args["url"].as_str(),
+        "type" | "dialog" => args["text"].as_str(),
+        "press" => args["key"].as_str(),
+        "run" => args["script"].as_str(),
+        _ => None,
+    };
     Tool {
         name: "Browser".into(),
         title: format!("{action} {}", about.unwrap_or(site))

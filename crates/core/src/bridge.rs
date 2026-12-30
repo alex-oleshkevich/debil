@@ -33,7 +33,7 @@ pub const NAME: &str = "debil";
 /// Holds the address and the secret for `debil --mcp`.
 const VARIABLE: &str = "DEBIL_MCP";
 
-/// An agent may still be starting its servers when a short first turn ends.
+/// An agent may still be starting its servers when a short turn ends.
 const PATIENCE: Duration = Duration::from_secs(20);
 
 type Reply = oneshot::Sender<Result<(String, Option<String>), String>>;
@@ -125,8 +125,10 @@ pub struct Bridge {
     agent: String,
     /// The agent has started `debil --mcp`.
     met: Arc<AtomicBool>,
-    /// Until the person was told that it has not.
-    opened: Option<Instant>,
+    /// When its first turn began.
+    since: Option<Instant>,
+    /// Until the person was told that it has not come. Only agents over ACP may leave our tools out.
+    expected: bool,
     /// What the names of its questions begin with.
     mark: String,
     /// The call that somebody else carries out on another computer.
@@ -214,7 +216,8 @@ impl Bridge {
             counter: 0,
             agent: spec.agent.name.clone(),
             met,
-            opened: Some(Instant::now()),
+            since: None,
+            expected: spec.agent.backend == Backend::Acp,
             mark: "own-".into(),
             lent: None,
             _listener: accept,
@@ -245,8 +248,9 @@ impl Bridge {
             counter: 0,
             agent: String::new(),
             met: Arc::default(),
+            since: None,
             // It has its tools from its own computer.
-            opened: None,
+            expected: false,
             mark: mark.into(),
             lent: None,
             _listener: JoinSet::new(),
@@ -590,16 +594,25 @@ impl Bridge {
         if let Some((id, ..)) = self.asking.take() {
             let _ = events.send(Event::RequestClosed { id });
         }
-        let late = self.opened.is_some_and(|opened| opened.elapsed() > PATIENCE);
-        if late && !self.met.load(Ordering::Relaxed) {
-            self.opened = None;
-            let text = format!(
-                "{} did not connect to the tools of debil, such as the browser and terminal apps, so it cannot use them. \
-                 Some agents do that only in folders they trust: start it in this folder in a terminal once, and say that you trust it.",
-                self.agent
-            );
-            let _ = events.send(Event::notice(Level::Warning, text));
+    }
+
+    pub fn begin_turn(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    /// Tells the person once that the agent did a whole turn without our tools.
+    pub fn miss_agent(&mut self, events: &UnboundedSender<Event>) {
+        let late = self.since.is_some_and(|since| since.elapsed() > PATIENCE);
+        if !self.expected || !late || self.met.load(Ordering::Relaxed) {
+            return;
         }
+        self.expected = false;
+        let text = format!(
+            "{} did not connect to the tools of debil, such as the browser and terminal apps, so it cannot use them. \
+             Some agents do that only in folders they trust: start it in this folder in a terminal once, and say that you trust it.",
+            self.agent
+        );
+        let _ = events.send(Event::notice(Level::Warning, text));
     }
 }
 
@@ -756,21 +769,25 @@ mod tests {
 
     #[test]
     fn a_person_hears_once_that_an_agent_did_not_take_the_tools() {
-        let warnings = |met: bool, open_for: Duration| {
+        let warnings = |met: bool, since: Option<Instant>| {
             let (events, mut seen) = unbounded_channel();
             let mut bridge = Bridge {
                 agent: "Muse".into(),
                 met: Arc::new(AtomicBool::new(met)),
-                opened: Instant::now().checked_sub(open_for),
+                since,
+                expected: true,
                 ..Bridge::guest("s", "own-", None, None, None)
             };
-            bridge.end_turn(&events);
-            bridge.end_turn(&events);
+            bridge.miss_agent(&events);
+            bridge.begin_turn();
+            bridge.miss_agent(&events);
             std::iter::from_fn(|| seen.try_recv().ok()).count()
         };
-        assert_eq!(warnings(false, PATIENCE * 2), 1);
-        assert_eq!(warnings(false, Duration::ZERO), 0);
-        assert_eq!(warnings(true, PATIENCE * 2), 0);
+        let long_ago = Instant::now().checked_sub(PATIENCE * 2);
+        assert_eq!(warnings(false, long_ago), 1);
+        assert_eq!(warnings(false, Some(Instant::now())), 0);
+        assert_eq!(warnings(false, None), 0);
+        assert_eq!(warnings(true, long_ago), 0);
     }
 
     #[test]
