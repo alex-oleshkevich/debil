@@ -1766,15 +1766,24 @@ fn besides_diff(input: &Value, paths: &[String], content: &Value, diff: &str, cw
     let parts = content.as_array().into_iter().flatten();
     let texts: Vec<_> = parts.flat_map(|part| [&part["oldText"], &part["newText"]]).collect();
     let lines: HashSet<&str> = diff.lines().filter_map(|line| line.get(1..)).collect();
-    let told = |value: &Value| {
+    // Only fields that are known to hold these. Any other one may have the same words by chance.
+    let told = |name: &str, value: &Value| {
         let Some(text) = value.as_str() else { return false };
-        paths.iter().any(|path| cwd.join(path) == cwd.join(text))
-            || texts.contains(&value)
-            || (!text.is_empty() && text.lines().all(|line| lines.contains(line)))
+        let field = name.rsplit('.').next().unwrap_or_default().replace('_', "").to_lowercase();
+        match &*field {
+            "path" | "file" | "filepath" | "filename" | "absolutepath" | "targetfile" => {
+                paths.iter().any(|path| cwd.join(path) == cwd.join(text))
+            }
+            "old" | "oldstr" | "oldstring" | "oldtext" | "new" | "newstr" | "newstring" | "newtext" | "content"
+            | "text" | "filetext" => {
+                texts.contains(&value) || (!text.is_empty() && text.lines().all(|line| lines.contains(line)))
+            }
+            _ => false,
+        }
     };
     let mut all = Vec::new();
     leaves(String::new(), input, &mut all);
-    listed(all.into_iter().filter(|(name, value)| !is_usual(name, value) && !told(value)))
+    listed(all.into_iter().filter(|(name, value)| !is_usual(name, value) && !told(name, value)))
 }
 
 /// A long text comes last and is cut, so that it hides no flag beside it.
@@ -1932,9 +1941,7 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
         return;
     }
     let mut said = raw_texts(raw);
-    let places = [raw, &raw["output"], &raw["stdout"], &raw["content"], &raw["result"]["content"]];
-    let is_silent = raw.is_string() || (!failed && places.iter().any(|p| p.is_string() || p.is_array()));
-    if said.is_empty() && !raw.is_null() && !is_silent {
+    if said.is_empty() && !is_blank(raw) {
         said.push(raw.to_string());
     }
     for text in said {
@@ -1943,6 +1950,18 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
         } else if !format!("\n{}\n", tool.output).contains(&format!("\n{}\n", text.trim())) {
             tool.output = format!("{}\n{text}", tool.output);
         }
+    }
+}
+
+/// Such as no output and the exit code 0.
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => true,
+        Value::Bool(true) => false,
+        Value::Number(number) => number.as_i64() == Some(0),
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(list) => list.iter().all(is_blank),
+        Value::Object(fields) => fields.values().all(is_blank),
     }
 }
 
@@ -2097,8 +2116,16 @@ mod tests {
             assert_eq!(end("", update), failed("Working\nno"));
         }
         assert_eq!(end("", raw(json!({ "reason": "no" }))), failed(r#"{"reason":"no"}"#));
-        let done = json!({ "status": "completed", "rawOutput": { "output": "" } });
-        assert_eq!(end("", done), (ToolStatus::Done, String::new()));
+        let log = json!([{ "type": "resource", "resource": { "uri": "file:///log", "text": "denied" } }]);
+        assert_eq!(end("", raw(json!({ "content": log }))), failed("denied"));
+        for (raw, text) in [
+            (json!({ "output": "", "exit_code": 0 }), ""),
+            (json!(["one", "two"]), r#"["one","two"]"#),
+            (json!({ "content": [], "count": 42 }), r#"{"content":[],"count":42}"#),
+        ] {
+            let done = json!({ "status": "completed", "rawOutput": raw });
+            assert_eq!(end("", done), (ToolStatus::Done, text.to_owned()));
+        }
     }
 
     #[test]
@@ -2111,7 +2138,7 @@ mod tests {
         let odd = json!({ "path": "/w/a", "edits": [{ "old": "one", "new": "two", "replace_all": true }] });
         assert_eq!(more(odd), "edits[0].replace_all: true");
         assert_eq!(more(json!({ "path": "/etc/b" })), r#"path: "/etc/b""#);
-        assert_eq!(more(json!({ "mode": "everywhere" })), r#"mode: "everywhere""#);
+        assert_eq!(more(json!({ "mode": "two", "path": "two" })), r#"mode: "two", path: "two""#);
         assert_eq!(more(json!({ "new": "" })), r#"new: """#);
         let long = more(json!({ "a": "x".repeat(900), "b": "y".repeat(900), "c": "z".repeat(900), "replace_all": true }));
         assert!(long.starts_with("replace_all: true, a: ") && long.ends_with("… and more"), "{long}");

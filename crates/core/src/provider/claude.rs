@@ -1143,7 +1143,7 @@ pub(super) fn content_text(content: &Value) -> String {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
             .iter()
-            .map(|b| match b["text"].as_str() {
+            .map(|b| match b["text"].as_str().or(b["resource"]["text"].as_str()) {
                 Some(text) => text.to_owned(),
                 None => format!("[{}]", b["type"].as_str().unwrap_or("content")),
             })
