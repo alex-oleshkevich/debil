@@ -1,5 +1,44 @@
 # Live test
 
+## Terminal apps with agents over ACP, 29 December 2026
+
+The debug build of GitHub for the common branch, in a container with Ubuntu 24.04 under Xvfb, injected mouse and keyboard. Seven agents as they are
+published, each with a scripted model of 16 steps: start a program in the tab, press keys, type, click, wait, read the screen, change its size until
+the program crashes, start it again, stop it, quit it, and ask for an action that does not exist.
+
+| Agent | The 16 steps | Also tried |
+|---|---|---|
+| Claude, Codex | all | the person takes over: keys, text and clicks are refused, reading and waiting are not; handed back, the agent goes on |
+| Grok, Muse | all | the same, a key of the person in between, Stop while a question is open, the next message |
+| Qwen Code | all | an answer with a long text in a narrow chat |
+| OMP | all; it calls our tools as commands, and they are shown as such | |
+| Muse in a folder it does not trust | it has none of our tools, and the person is told so once, after 20 seconds | a first turn that is shorter: told after the second |
+
+The app was closed while Grok waited for an answer and started again: the question was still there, and after "Allow" the agent went on.
+
+An older release build was tried with real models of Claude and Codex over ACP: both found two bugs in a terminal program, repaired them and showed
+the result in the same tab. There "Reject" was tried with Grok too, for our question and for its own.
+
+Found and fixed: calls of our tools had the names and the JSON of each agent instead of words. Muse was silent about the tools it did not take. An
+answer that an agent offers was cut in a narrow chat, and characters that hide were not shown in it.
+
+Grok, Qwen Code, Muse, Codex and Claude ask by themselves before debil asks, so many steps have two questions.
+
+On 30 December the builds of GitHub after the review were tried with a stand-in agent that asks in bad ways:
+
+| What the agent does | What the person sees |
+|---|---|
+| asks for `ls` and puts `rm`, a variable and `sandbox: false` beside it | "It also asks for …" with all three, above the command. Now, with two commands in one call, the whole call as it came |
+| asks for an edit and shows no change | "did not show the change", and what it sent |
+| offers 29 answers of several lines, with characters that hide | a list that scrolls, the characters as numbers, "Reject" always below it; the refusal arrives |
+| offers five short answers | one row, as before |
+| a call fails after it told how far it got | both, how far it got and why it failed |
+| does not connect to our tools | the warning once, after the first whole turn that ends 20 seconds or later after the start |
+
+**Not tried:** the new build with real models; the seven agents again after the review; the question for typing with the computer, which has
+only tests; OpenCode, which hangs by itself; Antigravity beyond its sign-in; a finished sign-in of an agent; an
+agent over ACP on a server; the window on macOS, where only the tests ran.
+
 ## Smart and "Always allow", 29 December 2026
 
 The debug build of GitHub for the common branch, in a container with Ubuntu 24.04 under Xvfb, injected mouse and keyboard, a scripted model that

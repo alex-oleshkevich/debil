@@ -21,7 +21,8 @@ use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -32,11 +33,21 @@ pub const NAME: &str = "debil";
 /// Holds the address and the secret for `debil --mcp`.
 const VARIABLE: &str = "DEBIL_MCP";
 
+/// An agent may still be starting its servers when a short turn ends.
+const PATIENCE: Duration = Duration::from_secs(20);
+
 type Reply = oneshot::Sender<Result<(String, Option<String>), String>>;
 
 /// The name of one of our tools, from the name Claude has for it.
 pub fn own(name: &str) -> Option<&str> {
     name.strip_prefix("mcp__debil__")
+}
+
+/// The same from the names other agents make up, such as `debil_browser` or `debil: browser`.
+pub fn named(text: &str) -> Option<&str> {
+    let text = text.strip_prefix("mcp__").unwrap_or(text).strip_prefix(NAME)?;
+    let tool = text.trim_start_matches(['_', ':', '.', '/', ' ']);
+    Use::of(tool).map(|_| tool)
 }
 
 pub fn card(tool: &str, args: &Value) -> Tool {
@@ -111,6 +122,13 @@ pub struct Bridge {
     folder: PathBuf,
     session: String,
     counter: usize,
+    agent: String,
+    /// The agent has started `debil --mcp`.
+    met: Arc<AtomicBool>,
+    /// When its first turn began.
+    since: Option<Instant>,
+    /// Until the person was told that it has not come. Only agents over ACP may leave our tools out.
+    expected: bool,
     /// What the names of its questions begin with.
     mark: String,
     /// The call that somebody else carries out on another computer.
@@ -168,10 +186,12 @@ impl Bridge {
         };
         let (sender, calls) = unbounded_channel();
         let mut accept = JoinSet::new();
+        let met = Arc::new(AtomicBool::new(false));
+        let seen = met.clone();
         accept.spawn(async move {
             let mut connections = JoinSet::new();
             while let Ok((stream, _)) = listener.accept().await {
-                connections.spawn(serve(stream, secret.clone(), tools.clone(), sender.clone()));
+                connections.spawn(serve(stream, secret.clone(), tools.clone(), sender.clone(), seen.clone()));
                 while connections.try_join_next().is_some() {}
             }
         });
@@ -194,6 +214,10 @@ impl Bridge {
             folder: spec.cwd.clone(),
             session: spec.session.clone(),
             counter: 0,
+            agent: spec.agent.name.clone(),
+            met,
+            since: None,
+            expected: spec.agent.backend == Backend::Acp,
             mark: "own-".into(),
             lent: None,
             _listener: accept,
@@ -222,6 +246,11 @@ impl Bridge {
             folder: PathBuf::new(),
             session: session.into(),
             counter: 0,
+            agent: String::new(),
+            met: Arc::default(),
+            since: None,
+            // It has its tools from its own computer.
+            expected: false,
             mark: mark.into(),
             lent: None,
             _listener: JoinSet::new(),
@@ -566,6 +595,25 @@ impl Bridge {
             let _ = events.send(Event::RequestClosed { id });
         }
     }
+
+    pub fn begin_turn(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    /// Tells the person once that the agent did a whole turn without our tools.
+    pub fn miss_agent(&mut self, events: &UnboundedSender<Event>) {
+        let late = self.since.is_some_and(|since| since.elapsed() > PATIENCE);
+        if !self.expected || !late || self.met.load(Ordering::Relaxed) {
+            return;
+        }
+        self.expected = false;
+        let text = format!(
+            "{} did not connect to the tools of debil, such as the browser and terminal apps, so it cannot use them. \
+             Some agents do that only in folders they trust: start it in this folder in a terminal once, and say that you trust it.",
+            self.agent
+        );
+        let _ = events.send(Event::notice(Level::Warning, text));
+    }
 }
 
 /// ACP agents have modes of their own, which say nothing here.
@@ -577,11 +625,17 @@ fn mode_of(spec: &SessionSpec) -> Mode {
 }
 
 /// One connection of `debil --mcp`: first the secret, then JSON-RPC in lines.
-async fn serve(stream: TcpStream, secret: String, tools: Arc<Value>, calls: UnboundedSender<Call>) {
+async fn serve(
+    stream: TcpStream,
+    secret: String,
+    tools: Arc<Value>,
+    calls: UnboundedSender<Call>,
+    met: Arc<AtomicBool>,
+) {
     let (input, mut output) = stream.into_split();
     let mut lines = BufReader::new(input).lines();
     match tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await {
-        Ok(Ok(Some(line))) if line == secret => {}
+        Ok(Ok(Some(line))) if line == secret => met.store(true, Ordering::Relaxed),
         _ => return,
     }
     let (answers, mut ready) = unbounded_channel::<Value>();
@@ -711,6 +765,31 @@ fn still_there(program: PathBuf) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_person_hears_once_that_an_agent_did_not_take_the_tools() {
+        let warnings = |met: bool, since: Option<Instant>| {
+            let (events, mut seen) = unbounded_channel();
+            let mut bridge = Bridge {
+                agent: "Muse".into(),
+                met: Arc::new(AtomicBool::new(met)),
+                since,
+                expected: true,
+                ..Bridge::guest("s", "own-", None, None, None)
+            };
+            bridge.miss_agent(&events);
+            bridge.begin_turn();
+            bridge.miss_agent(&events);
+            std::iter::from_fn(|| seen.try_recv().ok()).count()
+        };
+        let long_ago = Instant::now().checked_sub(PATIENCE * 2);
+        assert_eq!(warnings(false, long_ago), 1);
+        assert_eq!(warnings(false, Some(Instant::now())), 0);
+        assert_eq!(warnings(false, None), 0);
+        assert_eq!(warnings(true, long_ago), 0);
+    }
+
     #[test]
     fn an_updated_app_is_still_found() {
         let name = |path: &str| super::still_there(path.into());

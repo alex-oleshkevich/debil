@@ -1032,8 +1032,13 @@ pub fn card(args: &Value) -> Tool {
         Some(line) => format!("{file}:{line}"),
         None => file.to_owned(),
     });
-    let about = word("command").or(word("expression")).map(str::to_owned).or(place);
     let action = word("action").unwrap_or_default();
+    let about = match action {
+        "start" => word("command").map(str::to_owned),
+        "evaluate" => word("expression").map(str::to_owned),
+        "targets" | "break" | "unbreak" => place,
+        _ => None,
+    };
     Tool {
         name: "Debugger".into(),
         title: format!("{action} {}", about.unwrap_or_default()).trim().to_owned(),
