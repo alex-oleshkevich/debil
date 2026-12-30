@@ -45,9 +45,11 @@ jobs:
       artifact-metadata: write
     strategy:
       matrix:
-        include:
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
-          - { target: aarch64-apple-darwin, os: macos-26 }
+        # Free Macs are few: only a release tag gets one.
+        include: >-
+          ${{ fromJSON(github.ref_type == 'tag'
+          && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-24.04"},{"target":"aarch64-apple-darwin","os":"macos-26"}]'
+          || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-24.04"}]') }}
     steps:
       - uses: actions/checkout@v7
         with:
