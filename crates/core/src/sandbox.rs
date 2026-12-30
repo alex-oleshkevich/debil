@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod carry;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -276,6 +278,25 @@ pub struct Watch {
     within: Vec<PathBuf>,
 }
 
+/// What was in the way when files were put back.
+#[derive(Default)]
+struct Asides {
+    /// One in each folder that had something in the way.
+    folders: Vec<PathBuf>,
+    /// Where each thing was, and where it is now.
+    kept: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Tells where things are now, to be put after a sentence without its full stop.
+pub fn moved_text(kept: &[(PathBuf, PathBuf)]) -> String {
+    let each = kept.iter().map(|(was, now)| format!("{} is now {}", was.display(), now.display()));
+    let each: Vec<String> = each.collect();
+    match each.is_empty() {
+        true => String::new(),
+        false => format!(". What was in the way was kept: {}", each.join(", ")),
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum Kept {
     /// With its rights.
@@ -347,9 +368,9 @@ impl Kept {
 
 impl Watch {
     /// Puts back all it can. Fails if something is left. What is in the way is never deleted, since
-    /// a command may have moved it there. It goes to the folders that are returned.
-    pub fn restore(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        let mut asides = Vec::new();
+    /// a command may have moved it there. Returns where it was and where it is now.
+    pub fn restore(&self, paths: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let mut asides = Asides::default();
         // What is behind a new link may look as before, and goes away with it.
         let below = self.files.keys().filter(|file| paths.iter().any(|path| file.starts_with(path)));
         // In this order a link comes before what is behind it.
@@ -364,13 +385,13 @@ impl Watch {
                 failed.push((path, error));
             }
         }
+        for folder in &asides.folders {
+            // Only if nothing is in it.
+            let _ = std::fs::remove_dir(folder);
+        }
         match failed.into_iter().next() {
-            None => Ok(asides),
-            Some((_, error)) if asides.is_empty() => Err(error),
-            Some((_, error)) => {
-                let kept: Vec<_> = asides.iter().map(|dir| dir.display().to_string()).collect();
-                bail!("{error:#}. What was in the way is in {}", kept.join(", "))
-            }
+            None => Ok(asides.kept),
+            Some((_, error)) => bail!("{error:#}{}", moved_text(&asides.kept)),
         }
     }
 
@@ -399,8 +420,9 @@ impl Watch {
         Ok(())
     }
 
-    /// Moves what is there as a whole into a new folder, in which no program looks for settings.
-    fn set_aside(&self, place: &Path, asides: &mut Vec<PathBuf>) -> Result<()> {
+    /// Moves what is there as a whole into a new folder of its own, in which no program looks for
+    /// settings.
+    fn set_aside(&self, place: &Path, asides: &mut Asides) -> Result<()> {
         if place.symlink_metadata().is_err() {
             return Ok(());
         }
@@ -408,30 +430,44 @@ impl Watch {
         let roots = self.within.iter().filter(|root| real.starts_with(root) && real != **root);
         let root = roots.max_by_key(|root| root.components().count());
         let root: &Path = root.with_context(|| format!("{} is out of the folders", real.display()))?;
-        let known = asides.iter().find(|dir| dir.parent() == Some(root)).cloned();
-        let mut spot = match known {
-            Some(dir) => dir,
+        let known = asides.folders.iter().find(|dir| dir.parent() == Some(root)).cloned();
+        let folder = match known {
+            Some(folder) => folder,
             None => {
-                let dir = root.join(format!("undone-{}", uuid::Uuid::new_v4()));
-                std::fs::create_dir(&dir)?;
-                asides.push(dir.clone());
-                dir
+                let folder = tempfile::Builder::new().prefix("undone-").tempdir_in(root)?.keep();
+                asides.folders.push(folder.clone());
+                folder
             }
         };
-        for part in real.strip_prefix(root)? {
-            // `.git` and `.claude` would still be found by their names.
-            let hidden = part.as_encoded_bytes().starts_with(b".");
-            let mut name = std::ffi::OsString::from(if hidden { "dot" } else { "" });
-            name.push(part);
-            spot.push(name);
+        let number = format!("{}-", asides.kept.len() + 1);
+        // This one goes away again if nothing gets there.
+        let own = tempfile::Builder::new().prefix(&number).tempdir_in(folder)?;
+        // `.git` and `.claude` would still be found by their names.
+        let name = real.file_name().and_then(|name| name.to_str());
+        let name = name.map(|name| name.trim_start_matches('.')).filter(|name| !name.is_empty());
+        let kept = own.path().join(name.unwrap_or("file"));
+        let (_held, spot) = self.hold(&kept)?;
+        let problem = || format!("{} could not be moved away", real.display());
+        let far = match std::fs::rename(place, &spot) {
+            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => true,
+            moved => {
+                moved.with_context(problem)?;
+                false
+            }
+        };
+        if far {
+            carry::copy(place, &spot).and_then(|()| carry::compare(place, &spot)).with_context(problem)?;
         }
-        std::fs::create_dir_all(spot.parent().unwrap_or(root))?;
-        let (_held, spot) = self.hold(&spot)?;
-        ensure!(spot.symlink_metadata().is_err(), "there is no place to keep {}", real.display());
-        std::fs::rename(place, spot).with_context(|| format!("{} could not be moved away", real.display()))
+        // From here on it may be the only one.
+        let _ = own.keep();
+        asides.kept.push((real.clone(), kept));
+        if far {
+            carry::remove(place, &spot).with_context(problem)?;
+        }
+        Ok(())
     }
 
-    fn put_back(&self, path: &Path, asides: &mut Vec<PathBuf>) -> Result<()> {
+    fn put_back(&self, path: &Path, asides: &mut Asides) -> Result<()> {
         let old = self.files.get(path);
         // It may have come back or gone with a link above it.
         if Kept::of(path).as_ref() == old {
@@ -472,10 +508,10 @@ impl Watch {
             }
             _ => None,
         };
-        match home {
-            Some((_held, home)) => std::fs::rename(&place, home)?,
-            None if stays => {}
-            None => self.set_aside(&place, asides)?,
+        // If it cannot, it is moved away like all else.
+        let back = home.is_some_and(|(_held, home)| std::fs::rename(&place, home).is_ok());
+        if !back && !stays {
+            self.set_aside(&place, asides)?;
         }
         match old {
             None | Some(Kept::Closed(_) | Kept::Folder(_)) => Ok(()),
@@ -686,7 +722,7 @@ mod tests {
         write(".debil/rules/a.md/b", "new");
         let asides = before.restore(&fence.changed(&before).0).unwrap();
         assert_eq!(read(".debil/rules/a.md").as_deref(), Some("old"));
-        assert_eq!(std::fs::read(asides[0].join("dot.debil/rules/a.md/b")).unwrap(), b"new");
+        assert_eq!(std::fs::read(asides[0].1.join("b")).unwrap(), b"new");
         let before = fence.watch();
         write(".claude/worktrees/a/main.rs", "new");
         assert!(fence.changed(&before).0.is_empty());
@@ -765,7 +801,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(text("shared/run.sh").as_deref(), Some("shared/run.sh"));
-        assert_eq!(std::fs::read(asides[0].join("dot.claude/worktrees/a/main.rs")).unwrap(), b"work");
+        assert_eq!(std::fs::read(asides[0].1.join("worktrees/a/main.rs")).unwrap(), b"work");
         // Now the links lead elsewhere without a change of their own.
         let done = undo(&|| {
             std::fs::rename(at("shared"), at("away")).unwrap();
@@ -809,8 +845,28 @@ mod tests {
         assert!(fence.changed(&before).0.is_empty());
         assert_eq!(text(at("tree/.claude/settings.json")), "old");
         assert!(!at("tree/.claude/hooks/more").exists());
-        assert_eq!(text(asides[0].join("dot.claude/settings.json")), "notes");
-        assert_eq!(text(asides[0].join("dot.claude/hooks/more")), "more");
+        let kept = |name: &str| {
+            let found = asides.iter().find(|(was, _)| *was == at(name));
+            text(found.unwrap().1.clone())
+        };
+        assert_eq!(kept("tree/.claude/settings.json"), "notes");
+        assert_eq!(kept("tree/.claude/hooks/more"), "more");
+
+        // Names that differ only in what makes them hidden.
+        let pair = ["tree/.claude/.settings.json", "tree/.claude/dot.settings.json", "tree/.claude/settings.json"];
+        for name in pair {
+            std::fs::write(at(name), "old").unwrap();
+        }
+        let before = fence.watch();
+        for name in pair {
+            std::fs::write(at(name), name).unwrap();
+        }
+        let asides = before.restore(&fence.changed(&before).0).unwrap();
+        for name in pair {
+            assert_eq!(text(at(name)), "old");
+            let found = asides.iter().find(|(was, _)| *was == at(name));
+            assert_eq!(text(found.unwrap().1.clone()), name);
+        }
 
         // A link on the way leads to another file.
         let before = fence.watch();

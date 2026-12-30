@@ -155,6 +155,10 @@ fn main() {
             openai_leaves_the_sandbox_by_rule,
         ),
         (
+            "openai_is_told_when_settings_could_not_be_put_back",
+            openai_is_told_when_settings_could_not_be_put_back,
+        ),
+        (
             "openai_sandbox_keeps_settings_and_secrets",
             openai_sandbox_keeps_settings_and_secrets,
         ),
@@ -1977,6 +1981,32 @@ fn openai_leaves_the_sandbox_by_rule() {
             .1
             .contains("A rule set by the user keeps it there")
     );
+}
+
+fn openai_is_told_when_settings_could_not_be_put_back() {
+    if !sandbox::blocks_all() {
+        return;
+    }
+    let (mut agent, bodies) = server(vec![
+        call("bash", r#"{"command":"rm shared/current; ln -s v2 shared/current"}"#),
+        say("Done"),
+    ]);
+    agent.sandbox = sandbox::Level::Offline;
+    let mut run = start(agent, |_| {});
+    write(run.dir.path(), "shared/v1", "one");
+    write(run.dir.path(), "shared/v2", "two");
+    write(run.dir.path(), ".claude/hooks/other", "other");
+    let work = run.dir.path().join("work");
+    std::os::unix::fs::symlink("v1", work.join("shared/current")).unwrap();
+    std::os::unix::fs::symlink("../../shared/current", work.join(".claude/hooks/run")).unwrap();
+    run.prompt("go");
+    let request = run.request();
+    assert_eq!(request.title, "Keep the settings this command changed?");
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+    let all: Vec<Value> = bodies.try_iter().collect();
+    let told = ends(&all[1]).1;
+    assert!(told.contains("could be put back") && !told.contains("as before"), "{told}");
 }
 
 fn openai_sandbox_keeps_settings_and_secrets() {

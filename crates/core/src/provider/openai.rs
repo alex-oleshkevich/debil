@@ -2052,36 +2052,42 @@ impl Loop {
         if granted(answer).is_ok() {
             return Ok(String::new());
         }
-        self.put_back(before);
+        let done = self.put_back(before);
         let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-        Ok(format!(
-            "\n[The user did not want these files changed, so they are as before: {}]",
-            paths.join(", ")
-        ))
+        let paths = paths.join(", ");
+        Ok(match done {
+            true => format!("\n[The user did not want these files changed, so they are as before: {paths}]"),
+            false => format!(
+                "\n[The user did not want these files changed, but not all of them could be put back: {paths}. \
+                 The user knows. Leave them alone and do not use git here until the user has looked at them]"
+            ),
+        })
     }
 
-    fn put_back(&self, before: &Watch) {
-        let Some(sandbox) = &self.sandbox else { return };
+    /// Whether all is as before.
+    fn put_back(&self, before: &Watch) -> bool {
+        let Some(sandbox) = &self.sandbox else {
+            return true;
+        };
         let (paths, _) = sandbox.changed(before);
         if paths.is_empty() {
-            return;
+            return true;
         }
         let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         let names = names.join(", ");
-        self.io.send(match before.restore(&paths) {
-            Ok(asides) => {
-                let mut text = format!("Put back what a command changed: {names}");
-                if !asides.is_empty() {
-                    let kept: Vec<_> = asides.iter().map(|dir| dir.display().to_string()).collect();
-                    text += &format!(". What was in the way is in {}", kept.join(", "));
-                }
-                Event::notice(Level::Info, text)
-            }
+        let result = before.restore(&paths);
+        let done = result.is_ok();
+        self.io.send(match result {
+            Ok(kept) => Event::notice(
+                Level::Info,
+                format!("Put back what a command changed: {names}{}", sandbox::moved_text(&kept)),
+            ),
             Err(error) => Event::notice(
                 Level::Error,
                 format!("A command changed {names}, and this could not be undone: {error:#}. Look at them before you use git here."),
             ),
         });
+        done
     }
 
     /// Rules for matching files, and those of the folders on the way to this one.
