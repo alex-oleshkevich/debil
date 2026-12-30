@@ -174,6 +174,10 @@ fn main() {
             openai_question_that_stood_open,
         ),
         (
+            "openai_question_of_a_hook_that_stood_open",
+            openai_question_of_a_hook_that_stood_open,
+        ),
+        (
             "openai_denied_rule_and_broken_calls",
             openai_denied_rule_and_broken_calls,
         ),
@@ -2169,6 +2173,60 @@ fn openai_question_that_stood_open() {
     let all: Vec<Value> = bodies.try_iter().collect();
     assert!(ends(&all[1]).1.contains("changed meanwhile"));
     assert!(ends(&all[2]).1.contains("is empty"));
+}
+
+fn openai_question_of_a_hook_that_stood_open() {
+    let delete = |path: &str| call("delete_file", &json!({ "path": path }).to_string());
+    let (agent, bodies) = server(vec![
+        call("edit_file", r#"{"path":"a.txt","old_string":"one","new_string":"two"}"#),
+        delete("a.txt"),
+        delete("picture"),
+        delete("link"),
+        delete("old.txt"),
+        say("Done"),
+    ]);
+    let mut run = start(agent, |spec| {
+        // The rule would let all of it pass, but the hook wants a question.
+        rule(spec, Effect::Allow, "Edit(**)");
+        let ask = r#"echo '{"hookSpecificOutput":{"permissionDecision":"ask"}}'"#;
+        let hooks = json!({ "PreToolUse": [{ "hooks": [{ "command": ask }] }] });
+        write(spec.cwd.parent().unwrap(), ".debil/hooks.v1.json", &hooks.to_string());
+    });
+    let work = run.dir.path().join("work");
+    let link = |to: &str| std::os::unix::fs::symlink(to, work.join("link")).unwrap();
+    std::fs::write(work.join("a.txt"), "one").unwrap();
+    std::fs::write(work.join("old.txt"), "old").unwrap();
+    // No diff tells one of these from another.
+    std::fs::write(work.join("picture"), [0xffu8, 1]).unwrap();
+    link("a.txt");
+    run.prompt("go");
+    let changes: [&dyn Fn(); 5] = [
+        &|| std::fs::write(work.join("a.txt"), "one, and mine").unwrap(),
+        &|| std::fs::write(work.join("a.txt"), "all mine").unwrap(),
+        &|| {
+            std::fs::write(work.join("new"), [0xffu8, 2]).unwrap();
+            std::fs::rename(work.join("new"), work.join("picture")).unwrap();
+        },
+        &|| {
+            std::fs::remove_file(work.join("link")).unwrap();
+            link("old.txt");
+        },
+        // This one stays as it was.
+        &|| {},
+    ];
+    for change in changes {
+        let request = run.request();
+        change();
+        run.allow(&request.id);
+    }
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "all mine");
+    assert_eq!(std::fs::read(work.join("picture")).unwrap(), [0xff, 2]);
+    assert!(work.join("link").is_symlink() && !work.join("old.txt").exists());
+    let all: Vec<Value> = bodies.try_iter().collect();
+    for body in &all[1..5] {
+        assert!(ends(body).1.contains("changed meanwhile"), "{}", ends(body).1);
+    }
 }
 
 fn openai_denied_rule_and_broken_calls() {

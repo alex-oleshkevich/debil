@@ -1855,14 +1855,7 @@ impl Loop {
                 self.show(&call.id, Body::Tool(card));
                 return Ok((FORBIDDEN.into(), false));
             }
-            let prepared = match call.name.as_str() {
-                "delete_file" => {
-                    let plan = tools::prepare_delete(args, &cwd);
-                    plan.map(|(path, diff)| (path, String::new(), diff))
-                }
-                name => tools::prepare_edit(name, args, &cwd),
-            };
-            match prepared {
+            match tools::prepare(&call.name, args, &cwd) {
                 Ok(prepared) => {
                     card.diff = prepared.2.clone();
                     edit = Some(prepared);
@@ -1958,18 +1951,12 @@ impl Loop {
             }
             return Ok((format!("exit code {code}\n{text}"), false));
         }
-        if let Some((_, content, _)) = &edit
-            && shown
-            && call.name != "delete_file"
+        // The person may have changed the file while a question was open, whoever wanted that one.
+        if let Some(edit) = &edit
+            && !tools::prepare(&call.name, args, &cwd).is_ok_and(|again| again == *edit)
         {
-            // The person may have changed the file while the question was open.
-            let again = tools::prepare_edit(&call.name, args, &cwd);
-            if !again.is_ok_and(|(_, now, diff)| now == *content && diff == card.diff) {
-                let error = anyhow!(
-                    "the file was changed meanwhile, so nothing was written. Read it again"
-                );
-                return Ok((self.failed(call, card, error), false));
-            }
+            let error = anyhow!("the file was changed meanwhile, so it was left as it is. Read it again");
+            return Ok((self.failed(call, card, error), false));
         }
         let result = match (&edit, call.name.as_str()) {
             (Some((path, ..)), "delete_file") => std::fs::remove_file(path)
