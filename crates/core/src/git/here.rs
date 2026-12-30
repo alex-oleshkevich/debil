@@ -2311,24 +2311,34 @@ pub(crate) mod tests {
     #[test]
     fn who_puts_files_back_waits_for_the_one_before() {
         use crate::diff::{parts, split_files};
-        let dir = repo();
-        let p = dir.path();
-        write(p, "a.txt", "old\n");
-        commit_all(p, "first").unwrap();
+        // The same twice: in the first one somebody else is at work, in the second one nobody is.
+        let (dir, free) = (repo(), repo());
+        let (p, free) = (dir.path(), free.path());
+        for p in [p, free] {
+            write(p, "a.txt", "old\n");
+            commit_all(p, "first").unwrap();
+        }
         let base = snapshot(p, "test").unwrap();
+        assert_eq!(snapshot(free, "test").unwrap(), base);
         write(p, "a.txt", "new\n");
         let part = parts(&split_files(&changes(p, None).unwrap())[0].1).remove(0);
         let put = restore(p, None, None).unwrap();
         let paths = ["a.txt".to_owned()];
-        let check = |before: &str, after: &str, work: &(dyn Fn() -> Result<Put> + Sync)| {
+        let check = |before: &str, after: &str, work: &(dyn Fn(&Path) -> Result<Put> + Sync)| {
             write(p, "a.txt", before);
             let turn = in_turn(&root(p).unwrap());
             let held = turn.lock().unwrap();
             std::thread::scope(|scope| {
-                let other = scope.spawn(move || work().unwrap().count);
-                // The third one who knows of the turn is the other one, once it waits for it.
+                let other = scope.spawn(move || work(p).unwrap().count);
+                // The third one who knows of the turn is the other one, just before it waits.
                 while Arc::strong_count(&turn) < 3 && !other.is_finished() {
                     std::thread::yield_now();
+                }
+                // However slow the computer is, this is time enough for it to get through.
+                for _ in 0..10 {
+                    write(free, "a.txt", before);
+                    assert_eq!(work(free).unwrap().count, 1);
+                    assert_eq!(read(free, "a.txt"), after);
                 }
                 assert!(!other.is_finished(), "it did not wait");
                 assert_eq!(read(p, "a.txt"), before);
@@ -2337,10 +2347,10 @@ pub(crate) mod tests {
             });
             assert_eq!(read(p, "a.txt"), after);
         };
-        check("new\n", "old\n", &|| undo_part(p, &part));
-        check("new\n", "old\n", &|| reject(p, Some(&base), &[], &paths));
-        check("new\n", "old\n", &|| restore(p, None, None));
-        check("old\n", "new\n", &|| undo(p, &put.undo));
+        check("new\n", "old\n", &|p| undo_part(p, &part));
+        check("new\n", "old\n", &|p| reject(p, Some(&base), &[], &paths));
+        check("new\n", "old\n", &|p| restore(p, None, None));
+        check("old\n", "new\n", &|p| undo(p, &put.undo));
     }
 
     #[test]
