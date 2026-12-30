@@ -271,6 +271,9 @@ pub struct Request {
     /// Answers only this agent understands, used when yes/no does not cover its choices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<Choice>,
+    /// A hook or a skill wants the person to decide, whatever they allowed before.
+    #[serde(default)]
+    pub must_ask: bool,
 }
 
 impl Request {

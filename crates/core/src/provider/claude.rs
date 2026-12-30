@@ -849,6 +849,7 @@ impl Claude {
                 reason,
                 kind,
                 options: vec![],
+                must_ask: false,
             }));
             self.requests
                 .insert(id, json!({ "subtype": "elicitation", "params": params }));
@@ -923,6 +924,7 @@ impl Claude {
                 .into(),
             kind,
             options: vec![],
+            must_ask: false,
         }));
         self.requests.insert(id, frame["request"].clone());
     }

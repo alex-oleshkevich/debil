@@ -2282,7 +2282,7 @@ impl Loop {
         }
         let bypass = self.spec.mode == Mode::Bypass && leaves.is_none();
         let public = public_call(&call.name, args).to_owned();
-        let (mut rule, mut told) = (rule, String::new());
+        let (mut rule, mut told, mut must_ask) = (rule, String::new(), false);
         let subject = leaves.as_ref().unwrap_or(&need.subject);
         let skill = self.skills_say(&public, Some(subject));
         let skill = skill.map(|(effect, name)| (effect, format!("The skill {name} says so.")));
@@ -2290,6 +2290,7 @@ impl Loop {
         // and nothing outside the sandbox.
         for (effect, why) in [skill, self.said.clone()].into_iter().flatten() {
             let allows = effect == Effect::Allow;
+            must_ask |= effect == Effect::Ask;
             if rule.is_none_or(|rule| effect > rule && !allows) && !(allows && leaves.is_some()) {
                 (rule, told) = (Some(effect), why);
             }
@@ -2316,7 +2317,7 @@ impl Loop {
         }
         // This goes before all that could let it pass without a question.
         if let Some(why) = verdict.ask {
-            (rule, told) = (Some(Effect::Ask), why);
+            (rule, told, must_ask) = (Some(Effect::Ask), why, true);
         }
         // The person wants to be asked, whatever a hook thinks.
         if (verdict.approve || need.agreed) && rule.is_none() {
@@ -2340,7 +2341,7 @@ impl Loop {
                 },
             }
         }
-        let answer = granted(self.ask(call, need.title, reason, need.kind).await?);
+        let answer = granted(self.put(call, need.title, reason, need.kind, must_ask).await?);
         self.person_agreed = answer.is_ok();
         Ok(answer)
     }
@@ -2374,8 +2375,20 @@ impl Loop {
         &mut self,
         call: &Call,
         title: String,
+        reason: String,
+        kind: RequestKind,
+    ) -> Result<Answer, Stop> {
+        self.put(call, title, reason, kind, false).await
+    }
+
+    /// The same. With `must_ask` nothing that was allowed before answers it.
+    async fn put(
+        &mut self,
+        call: &Call,
+        title: String,
         mut reason: String,
         kind: RequestKind,
+        must_ask: bool,
     ) -> Result<Answer, Stop> {
         if self.chat.parent.is_some() {
             let title = self.kept.as_ref().map(|kept| kept.title.as_str());
@@ -2397,6 +2410,7 @@ impl Loop {
             reason,
             kind,
             options: vec![],
+            must_ask,
         }));
         let result = loop {
             match self.io.commands.recv().await {

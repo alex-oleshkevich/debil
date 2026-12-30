@@ -207,6 +207,7 @@ mod tests {
                 editable: true,
             },
             options: vec![],
+            must_ask: false,
         }
     }
 
