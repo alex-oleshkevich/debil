@@ -2,6 +2,7 @@
 
 use super::places::begin;
 use super::*;
+use crate::runtime::SNAPSHOT;
 use crate::undo::Put;
 
 impl Back {
@@ -55,6 +56,15 @@ impl Back {
 }
 
 type Snapshots = Vec<(anyhow::Result<String>, PathBuf)>;
+/// Folders, and how they are.
+pub(super) type Trees = Vec<(PathBuf, String)>;
+
+/// How these folders are now.
+fn snapshots(folders: Vec<PathBuf>, owner: &str) -> Snapshots {
+    // A folder without git has nothing to look at.
+    let all = folders.into_iter().filter(|dir| git::root(dir).is_some());
+    all.map(|dir| (git::snapshot(&dir, owner), dir)).collect()
+}
 
 impl Server {
     /// Notes how the folders of an idle session are, and goes on if no turn began meanwhile,
@@ -66,12 +76,7 @@ impl Server {
         let (id, folders) = (id.to_owned(), session.meta.folders());
         let turn = session.meta.turns.list.len();
         let owner = id.clone();
-        let work = move || {
-            // A folder without git has nothing to look at.
-            let all = folders.into_iter().filter(|dir| git::root(dir).is_some());
-            all.map(|dir| (git::snapshot(&dir, &owner), dir)).collect()
-        };
-        self.later(work, move |this, trees| {
+        self.later(move || snapshots(folders, &owner), move |this, trees| {
             let same = |s: &Session| !s.is_running() && s.meta.turns.list.len() == turn;
             if this.sessions.find(&id).is_some_and(same) {
                 then(this, &id, trees);
@@ -79,19 +84,37 @@ impl Server {
         });
     }
 
-    /// Notes how the agent left the files, so that what others do from now on is theirs.
-    pub(super) fn note_turn(&self, id: &str) {
-        self.note(id, |this, id, trees| {
-            this.change(id, |meta| {
-                for (tree, dir) in trees {
-                    if let Ok(tree) = tree {
-                        meta.end_turn(&dir, tree);
-                    }
-                }
-            });
-            // A turn that began by itself was not a part of the work until now.
-            this.count(id);
+    /// How the agent of a session leaves the files at the end of its turn. Until that is known
+    /// nobody is told of the end, so what others do from then on is theirs. `None` if there is
+    /// no such turn. What could not be noted in time is missing.
+    pub(super) async fn note_end(me: &Weak<RefCell<Self>>, id: &str) -> Option<Trees> {
+        let folders = {
+            let server = me.upgrade()?;
+            let server = server.borrow();
+            let session = server.sessions.find(id).filter(|s| s.is_heard())?;
+            session.meta.folders()
+        };
+        let owner = id.to_owned();
+        let work = spawn_blocking(move || snapshots(folders, &owner));
+        let all = match tokio::time::timeout(SNAPSHOT, work).await {
+            Ok(Ok(all)) => all,
+            Ok(Err(error)) => {
+                log::error!("{error}");
+                vec![]
+            }
+            Err(_) => {
+                log::warn!("noting the files after a turn took too long");
+                vec![]
+            }
+        };
+        let noted = all.into_iter().filter_map(|(tree, dir)| match tree {
+            Ok(tree) => Some((dir, tree)),
+            Err(error) => {
+                log::warn!("the files were not noted after a turn: {error:#}");
+                None
+            }
         });
+        Some(noted.collect())
     }
 
     /// Everything as it is now counts as looked at, in all folders.

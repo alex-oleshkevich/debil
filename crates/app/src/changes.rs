@@ -45,7 +45,7 @@ const MAX_DIFF: usize = 4_000_000;
 /// The list of files stands beside the diff if there is this much room.
 const LIST_ROOM: f32 = 860.;
 /// Why nothing is rejected if some turns of the agent were not noted.
-pub const UNKNOWN: &str = "It was not noted how the files were each time the agent began or ended its work, so your own changes cannot be told from its changes. If it has only just ended, try again in a moment. You can reject single parts, or choose “Uncommitted” in Changes to go back to the last commit.";
+pub const UNKNOWN: &str = "It was not noted how the files were each time the agent began or ended its work, so your own changes cannot be told from its changes. You can reject single parts, or choose “Uncommitted” in Changes to go back to the last commit.";
 const STILL: &str = "The changes are still being read. Try again in a moment.";
 
 #[derive(Clone, Copy, Debug, PartialEq)]

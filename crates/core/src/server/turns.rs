@@ -1,5 +1,6 @@
 //! Messages to an agent, and what comes back.
 
+use super::files::Trees;
 use super::sessions::summary;
 use super::*;
 use crate::assist::{self, Codemap};
@@ -8,6 +9,7 @@ use crate::customize::{self, Customizations};
 use crate::event::{Event, TurnEnd};
 use crate::provider;
 use crate::store::read_json;
+use std::collections::VecDeque;
 
 /// Agent events are applied at most this often, so fast streams do not flood the window.
 const COALESCE: Duration = Duration::from_millis(33);
@@ -254,16 +256,33 @@ impl Server {
 
     fn pump(&mut self, id: &str, mut events: UnboundedReceiver<Event>) {
         let (me, key) = (self.me.clone(), id.to_owned());
+        let ends = |event: &Event| matches!(event, Event::TurnEnded { .. } | Event::Stopped { .. });
         let task = spawn_local(async move {
-            while let Some(first) = events.recv().await {
-                let mut batch = vec![first];
-                while let Ok(event) = events.try_recv() {
-                    batch.push(event);
+            let mut ready = VecDeque::new();
+            loop {
+                if ready.is_empty() {
+                    let Some(event) = events.recv().await else { return };
+                    ready.push_back(event);
                 }
+                while let Ok(event) = events.try_recv() {
+                    ready.push_back(event);
+                }
+                let mut trees = None;
+                if ready.front().is_some_and(ends) {
+                    // Nobody hears of the end before that is done.
+                    trees = Self::note_end(&me, &key).await;
+                    while let Ok(event) = events.try_recv() {
+                        ready.push_back(event);
+                    }
+                }
+                // What was before the next end is told without waiting for it.
+                let next = ready.iter().skip(1).position(ends);
+                let count = next.map_or(ready.len(), |n| n + 1);
+                let batch: Vec<Event> = ready.drain(..count).collect();
                 let Some(server) = me.upgrade() else { return };
                 {
                     let mut server = server.borrow_mut();
-                    server.apply(&key, batch);
+                    server.apply(&key, batch, trees);
                     server.tell();
                 }
                 drop(server);
@@ -276,15 +295,24 @@ impl Server {
         }
     }
 
-    fn apply(&mut self, id: &str, events: Vec<Event>) {
+    /// `trees` is how the files were when a turn ended, if the first event is its end.
+    fn apply(&mut self, id: &str, events: Vec<Event>, trees: Option<Trees>) {
         let looking = self.is_looking(id);
         let Some(session) = self.sessions.find_mut(id) else {
             return;
         };
-        let (mut notable, mut quiet) = (false, true);
+        let (mut notable, mut quiet, mut over) = (false, true, false);
         let mut models = None;
         // Whoever stops an agent need not be told that it stopped.
         let by_hand = session.is_stopping();
+        if let Some(trees) = trees {
+            // If the agent has gone on by itself meanwhile, its new changes may be in there. But
+            // nobody has heard of the end yet, so it is as if there was nothing in between.
+            session.at_once = events.iter().any(|event| matches!(event, Event::TurnStarted));
+            if !session.at_once {
+                session.end_noted(trees);
+            }
+        }
         for event in events {
             quiet &= matches!(
                 event,
@@ -295,10 +323,14 @@ impl Server {
             {
                 models = Some(all.clone());
             }
+            let ran = session.is_running();
             notable |= session.apply(event, &self.store, &self.rules);
+            over |= ran && !session.is_running();
         }
+        session.at_once = false;
         let next = session.next_prompt(&self.store);
-        let ended = notable && !session.is_running();
+        // A subagent in the background can ask something when no turn runs, and that ends nothing.
+        let ended = over && !session.is_running();
         if ended && next.is_none() && session.meta.archived && !session.is_working() {
             session.close();
         }
@@ -322,12 +354,11 @@ impl Server {
         self.mark(id, !quiet);
         news.into_iter().for_each(|news| self.say(news));
         if ended {
-            self.note_turn(id);
             self.count(id);
         }
         match next {
             Some(prompt) => {
-                // Its end is not noted any more, but nobody can have done anything since.
+                // Also if its end could not be noted, nobody can have done anything since.
                 self.with(id, |s, _| s.at_once = ended);
                 self.submit_queued(id, prompt);
                 self.with(id, |s, _| s.at_once = false);
