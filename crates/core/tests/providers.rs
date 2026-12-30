@@ -120,6 +120,7 @@ fn main() {
         ),
         ("acp_titles_allow_nothing", acp_titles_allow_nothing),
         ("acp_files_ask_first", acp_files_ask_first),
+        ("a_link_is_checked_by_both_names", a_link_is_checked_by_both_names),
         ("acp_sign_in_in_the_middle", acp_sign_in_in_the_middle),
         ("acp_terminal_sign_in", acp_terminal_sign_in),
         (
@@ -1000,6 +1001,45 @@ fn acp_titles_allow_nothing() {
     }
 }
 
+/// The built-in agent and one over ACP. Codex has a test of its own.
+fn a_link_is_checked_by_both_names() {
+    let write_file = |path: &str| call("write_file", &json!({ "path": path, "content": "x" }).to_string());
+    let (own, _bodies) = server(vec![
+        write_file(".vscode/tasks.json"),
+        say("One"),
+        write_file("notes.txt"),
+        say("Two"),
+    ]);
+    for agent in [own, agent(Backend::Acp, "acp")] {
+        let mut run = start(agent, |spec| {
+            spec.mode = Mode::Code;
+            rule(spec, Effect::Deny, "Edit(notes.txt)");
+        });
+        write(run.dir.path(), "config/shared.json", "old");
+        write(run.dir.path(), "plain.txt", "old");
+        let work = run.dir.path().join("work");
+        std::fs::create_dir(work.join(".vscode")).unwrap();
+        std::os::unix::fs::symlink("../config/shared.json", work.join(".vscode/tasks.json")).unwrap();
+        std::os::unix::fs::symlink("plain.txt", work.join("notes.txt")).unwrap();
+
+        run.prompt("write .vscode/tasks.json");
+        let request = run.request();
+        let RequestKind::Edit { paths, .. } = &request.kind else { panic!("{request:?}") };
+        for name in [".vscode/tasks.json", "config/shared.json"] {
+            assert!(paths.iter().any(|path| path.ends_with(name)), "{paths:?}");
+        }
+        assert_eq!(std::fs::read_to_string(work.join("config/shared.json")).unwrap(), "old");
+        run.allow(&request.id);
+        assert_eq!(run.end(), TurnEnd::Completed);
+        assert_eq!(std::fs::read_to_string(work.join("config/shared.json")).unwrap(), "x");
+
+        // `end` fails on any question: the rule for the name of the link says no by itself.
+        run.prompt("write notes.txt");
+        assert_eq!(run.end(), TurnEnd::Completed);
+        assert_eq!(std::fs::read_to_string(work.join("plain.txt")).unwrap(), "old");
+    }
+}
+
 fn acp_files_ask_first() {
     let mut run = start(agent(Backend::Acp, "acp"), |spec| {
         rule(spec, Effect::Ask, "Edit(careful.txt)");
@@ -1008,7 +1048,7 @@ fn acp_files_ask_first() {
         run.prompt(prompt);
         let request = run.request();
         assert!(
-            matches!(&request.kind, RequestKind::Edit { paths, .. } if paths.len() == 1),
+            matches!(&request.kind, RequestKind::Edit { paths, .. } if !paths.is_empty()),
             "{request:?}"
         );
         if twice {

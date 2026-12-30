@@ -1,7 +1,7 @@
 //! What Smart mode may run without asking. Known-harmless commands run, risky kinds always
 //! ask, and a fast model looks at the rest.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,7 +269,22 @@ pub fn is_control(path: &Path) -> bool {
     false
 }
 
-/// The same for the words of a command.
+/// A file as it was written, if that is through a link, and then as what is really there. Either
+/// may be a setting or named by a rule.
+pub fn names_of(cwd: &Path, path: &Path) -> Vec<PathBuf> {
+    let mut named = PathBuf::new();
+    for part in cwd.join(path).components() {
+        match part {
+            Component::ParentDir => drop(named.pop()),
+            Component::CurDir => {}
+            part => named.push(part),
+        }
+    }
+    let real = crate::rules::resolve(cwd, path);
+    if named == real { vec![real] } else { vec![named, real] }
+}
+
+/// [`is_control`] for the words of a command.
 fn names_control(command: &str) -> bool {
     command
         .split(|c: char| c.is_whitespace() || "'\"`=:;()<>|&".contains(c))

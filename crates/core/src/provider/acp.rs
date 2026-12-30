@@ -1258,8 +1258,10 @@ impl Acp {
             let mode = self.options.modes.iter().find(|m| m.id == *id);
             mode.is_some_and(allows_everything)
         };
+        let named = Path::new(params["path"].as_str().unwrap_or_default());
+        let names = crate::safety::names_of(&self.spec.cwd, named);
         let governs = write
-            && crate::safety::is_control(&path)
+            && names.iter().any(|name| crate::safety::is_control(name))
             && !self.options.mode.as_ref().is_some_and(everything);
         let ask = match effect {
             Some(Effect::Ask) => true,
@@ -1277,7 +1279,7 @@ impl Acp {
             true => {
                 let old = std::fs::read_to_string(&path).ok();
                 let diff = file_diff(&shown, old.as_deref(), params["content"].as_str());
-                let paths = vec![path.display().to_string()];
+                let paths = names.iter().map(|name| name.display().to_string()).collect();
                 (format!("Edit {shown}?"), RequestKind::Edit { paths, diff })
             }
             false => {
@@ -1313,15 +1315,15 @@ impl Acp {
     /// The file a request is about, with links followed, so that what was checked is what
     /// gets opened.
     fn checked_path(&self, params: &Value, write: bool) -> Result<(PathBuf, Option<Effect>)> {
-        let path = params["path"]
+        let named = params["path"]
             .as_str()
             .ok_or_else(|| anyhow!("missing path"))?;
-        let path = crate::rules::resolve(&self.spec.cwd, Path::new(path));
+        let path = crate::rules::resolve(&self.spec.cwd, Path::new(named));
         if !self.spec.inside(&path) {
             bail!("{} is outside the workspace", path.display());
         }
         let effect = self.spec.rule(&match write {
-            true => Subject::Edit(vec![path.clone()]),
+            true => Subject::Edit(crate::safety::names_of(&self.spec.cwd, Path::new(named))),
             false => Subject::Read(path.clone()),
         });
         if effect == Some(Effect::Deny) {

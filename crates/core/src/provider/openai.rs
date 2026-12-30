@@ -1828,7 +1828,8 @@ impl Loop {
         let mut edit = None;
         if let Access::Write(path) = &access {
             // Before the file is read: what an edit fails with tells about its content.
-            if self.forbidden(&Subject::Edit(vec![path.clone()]))
+            let names = safety::names_of(&cwd, Path::new(args["path"].as_str().unwrap_or_default()));
+            if self.forbidden(&Subject::Edit(names))
                 || self.forbidden(&Subject::Read(path.clone()))
             {
                 card.status = ToolStatus::Declined;
@@ -2143,7 +2144,10 @@ impl Loop {
                 }
             }
             Access::Write(path) => {
-                let control = safety::is_control(path);
+                let named = card.input["path"].as_str().unwrap_or_default();
+                let names = safety::names_of(&self.spec.cwd, Path::new(named));
+                let control = names.iter().any(|name| safety::is_control(name));
+                let paths = names.iter().map(|name| name.display().to_string()).collect();
                 Need {
                     free: self.spec.inside(path)
                         && !control
@@ -2155,13 +2159,13 @@ impl Loop {
                         false => String::new(),
                     },
                     ..Need::new(
-                        Subject::Edit(vec![path.clone()]),
+                        Subject::Edit(names),
                         match card.name.as_str() {
                             "Delete" => format!("Delete {}?", card.title),
                             _ => format!("Edit {}?", card.title),
                         },
                         RequestKind::Edit {
-                            paths: vec![path.display().to_string()],
+                            paths,
                             diff: card.diff.clone(),
                         },
                     )
