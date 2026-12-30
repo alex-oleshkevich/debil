@@ -1408,7 +1408,6 @@ impl Acp {
             false => serde_json::to_string_pretty(&tool.input).unwrap_or_default(),
         };
         let raw = detail.clone();
-        let commands = commands_in(&tool.input, tool.tool);
         if matches!(tool.tool, ToolKind::Read | ToolKind::Search) && !paths.is_empty() {
             let more = besides_files(&tool.input, &paths, &Value::Null, "", &self.spec.cwd);
             if !more.is_empty() {
@@ -1492,7 +1491,9 @@ impl Acp {
         };
         // A call about files or a page that also has a command: rules about files and pages can
         // refuse it, but not allow it, and the person sees all of it.
-        let is_mixed = !matches!(tool.tool, ToolKind::Execute | ToolKind::Other) && !commands.is_empty();
+        let commands = commands_in(&tool.input);
+        let is_verb = |command: &String| EDITOR.contains(&command.as_str());
+        let is_mixed = !matches!(tool.tool, ToolKind::Execute | ToolKind::Other) && !commands.iter().all(is_verb);
         let own = Subject::of_kind(&kind).filter(|_| is_mixed);
         let kind = match kind {
             kind if !is_mixed => kind,
@@ -1519,7 +1520,7 @@ impl Acp {
             .filter(|_| matches!(tool.tool, ToolKind::Read | ToolKind::Search))
             .map(|path| self.effect(&Subject::Read(path.into())))
             .collect();
-        let commands = commands.into_iter().map(Subject::Exec);
+        let commands = commands.into_iter().filter(|_| tool.tool == ToolKind::Execute).map(Subject::Exec);
         let mut hints = hint.into_iter().chain(own).chain(commands);
         let is_denied = hints.any(|subject| self.effect(&subject) == Some(Effect::Deny));
         let ruled = if each.contains(&Some(Effect::Deny)) || is_denied {
@@ -1768,25 +1769,23 @@ fn command_text(input: &Value) -> Option<String> {
     command.as_str().or(input["cmd"].as_str()).map(String::from)
 }
 
-/// Everything that a call may run, whatever it calls itself. Only good enough to refuse it.
-fn commands_in(input: &Value, kind: ToolKind) -> Vec<String> {
-    // Editors of agents call what they do a command.
-    const EDITOR: &[&str] = &["view", "create", "str_replace", "insert", "undo_edit"];
+/// What the editors of agents do is called a command too.
+const EDITOR: &[&str] = &["view", "create", "str_replace", "insert", "undo_edit"];
+
+/// Everything that a call may run. Only good enough to refuse it.
+fn commands_in(input: &Value) -> Vec<String> {
     let mut all = Vec::new();
     for command in [&input["command"], &input["cmd"]] {
         all.extend(command.as_str().map(String::from));
         let words: Vec<&str> = command.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         // The rules know the usual shells by themselves.
-        if kind == ToolKind::Execute
-            && let [_, "-c" | "-lc", script] = words[..]
-        {
+        if let [_, "-c" | "-lc", script] = words[..] {
             all.push(script.into());
         }
         if !words.is_empty() {
             all.push(shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" ")));
         }
     }
-    all.retain(|command| kind == ToolKind::Execute || !EDITOR.contains(&command.as_str()));
     all
 }
 
@@ -1990,6 +1989,10 @@ fn merge_tool(call: &mut Call, update: &Value, cwd: &Path) {
         *result = update["rawOutput"].clone();
     }
     tell_result(call, update["content"].as_array().is_none_or(Vec::is_empty));
+    if call.tool.status != ToolStatus::Running {
+        // Pictures are large.
+        call.result = Value::Null;
+    }
 }
 
 /// Adds what the raw result says and the output does not. `is_silent` if the agent did not
@@ -2277,14 +2280,11 @@ mod tests {
             assert_eq!(command_text(&odd), None);
         }
         assert_eq!(
-            commands_in(&json!({ "command": ["xsh", "-c", "git push"], "cmd": "ls" }), ToolKind::Execute),
+            commands_in(&json!({ "command": ["xsh", "-c", "git push"], "cmd": "ls" })),
             ["git push", "xsh -c 'git push'", "ls"]
         );
         let search = json!({ "command": ["grep", "-c", "git push", "README.md"] });
-        assert_eq!(commands_in(&search, ToolKind::Execute), ["grep -c 'git push' README.md"]);
-        let search = json!({ "command": ["rg", "-c", "git push"] });
-        assert_eq!(commands_in(&search, ToolKind::Search), ["rg -c 'git push'"]);
-        assert!(commands_in(&json!({ "command": "view", "path": "a" }), ToolKind::Read).is_empty());
+        assert_eq!(commands_in(&search), ["grep -c 'git push' README.md"]);
         assert!(clipped(&"ж".repeat(301), 300).ends_with("ж… and more"));
         let command = |words: Value| command_text(&json!({ "command": words })).unwrap();
         assert_eq!(command(json!(["/bin/bash", "-lc", "git push"])), "git push");

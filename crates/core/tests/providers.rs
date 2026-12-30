@@ -918,6 +918,15 @@ fn acp_titles_allow_nothing() {
     run.allow(&request.id);
     assert_eq!(run.end(), TurnEnd::Completed);
 
+    run.prompt("search with a pattern");
+    let request = run.request();
+    assert!(
+        matches!(&request.kind, RequestKind::Other { detail, .. } if detail.contains("git pull|git push")),
+        "{request:?}"
+    );
+    run.allow(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+
     run.prompt("read with a command");
     let request = run.request();
     assert!(
@@ -940,7 +949,7 @@ fn acp_titles_allow_nothing() {
     assert_eq!(run.end(), TurnEnd::Completed);
 
     // Nobody is asked about these: a rule already says no.
-    for prompt in ["forbidden title", "forbidden script", "forbidden beside", "forbidden edit", "forbidden read", "several files"] {
+    for prompt in ["forbidden title", "forbidden script", "forbidden beside", "forbidden read", "several files"] {
         run.seen.clear();
         run.prompt(prompt);
         assert_eq!(run.end(), TurnEnd::Completed);
@@ -3618,9 +3627,9 @@ fn fake_acp(lines: Lines) {
                         json!({ "toolCallId": "s", "title": "Work", "kind": "execute",
                         "rawInput": { "command": ["/bin/ash", "-e", "-c", "git push -f"] } }),
                     ),
-                    "forbidden edit" => permission(
-                        json!({ "toolCallId": "f", "title": "Work", "kind": "delete",
-                        "rawInput": { "command": "git push -f" } }),
+                    "search with a pattern" => permission(
+                        json!({ "toolCallId": "f", "title": "Work", "kind": "search",
+                        "rawInput": { "command": ["rg", "git pull|git push"] } }),
                     ),
                     "forbidden read" => permission(
                         json!({ "toolCallId": "k", "title": "Work", "kind": "read",
