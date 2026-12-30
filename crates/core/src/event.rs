@@ -227,6 +227,9 @@ pub enum ToolStatus {
 #[serde(default)]
 pub struct Tool {
     pub name: String,
+    /// The agent gave the name, it was not made from the kind.
+    #[serde(skip)]
+    pub is_named: bool,
     /// One line for the collapsed card: a command, a path, a pattern.
     pub title: String,
     pub tool: ToolKind,

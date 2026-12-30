@@ -1657,11 +1657,16 @@ impl SessionView {
         let answers = if request.options.is_empty() {
             answers.children(buttons)
         } else {
-            // However many and long they are, the last one, which refuses, stays in sight.
-            let last = buttons.pop();
+            // However many and long they are, the one that refuses stays in sight.
+            let at = request.options.iter().rposition(|choice| !choice.allows);
+            let refusal = at.map(|n| buttons.remove(buttons.len() - request.options.len() + n));
+            let (before, after) = match at {
+                Some(0) => (refusal, None),
+                _ => (None, refusal),
+            };
             let list = h_flex().id("answers").flex_wrap().gap_2().max_w_full();
             let list = list.max_h(px(220.)).overflow_y_scroll().children(buttons);
-            answers.child(list).children(last)
+            answers.children(before).child(list).children(after)
         };
         card(cx)
             .id("request")

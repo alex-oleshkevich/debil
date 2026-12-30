@@ -1440,7 +1440,7 @@ impl Acp {
                     reason = format!("{name} did not say which files it wants to change.");
                 }
                 if tool.diff.is_empty() {
-                    let raw = besides(&tool.input, |_, _| false);
+                    let raw = whole(&tool.input);
                     reason = format!("{reason} {name} did not show the change. {raw}").trim().into();
                 }
                 RequestKind::Edit {
@@ -1739,13 +1739,22 @@ fn is_shell(program: &str) -> bool {
 
 /// What a call asks for that its question does not show otherwise.
 fn besides(input: &Value, told: impl Fn(&str, &Value) -> bool) -> String {
-    let all = input.as_object().into_iter().flatten();
-    let all = all.filter(|(key, value)| {
-        let usual = value.is_null() || **value == "" || (key.ends_with("background") && **value == false);
+    let Some(all) = input.as_object() else {
+        return whole(input);
+    };
+    let all = all.iter().filter(|(key, value)| {
+        let usual = value.is_null() || (key.ends_with("background") && **value == false);
         !usual && !told(key, value)
     });
     let all: Vec<_> = all.map(|(key, value)| format!("{key}: {value}")).collect();
     clipped(&all.join(", "), 500)
+}
+
+fn whole(input: &Value) -> String {
+    match input {
+        Value::Null => String::new(),
+        input => clipped(&input.to_string(), 500),
+    }
 }
 
 fn besides_command(input: &Value) -> String {
@@ -1771,10 +1780,7 @@ fn clipped(text: &str, most: usize) -> String {
 fn shown(tool: &Tool) -> Tool {
     let input = &tool.input;
     // A title may be what a model wrote, so a real name comes first.
-    let said = match tool.name.as_str() {
-        "" | "Tool" | "Shell" => tool.title.as_str(),
-        name => name,
-    };
+    let said = if tool.is_named { &tool.name } else { &tool.title };
     let own = matches!(tool.tool, ToolKind::Other | ToolKind::Execute) && tool.diff.is_empty();
     let name = crate::bridge::named(said).filter(|_| own);
     let only = |keys: &[&str]| input.as_object().is_some_and(|o| o.keys().all(|k| keys.contains(&k.as_str())));
@@ -1800,7 +1806,6 @@ fn shown(tool: &Tool) -> Tool {
 
 /// `tool_call_update` carries only the fields that changed.
 fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
-    let unnamed = matches!(&*tool.name, "" | "Read" | "Edit" | "Search" | "Shell" | "Fetch" | "Tool");
     if let Some(kind) = update["kind"].as_str() {
         let (kind, name) = match kind {
             "read" => (ToolKind::Read, "Read"),
@@ -1811,17 +1816,16 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
             _ => (ToolKind::Other, "Tool"),
         };
         tool.tool = kind;
-        if unnamed {
+        if !tool.is_named {
             tool.name = name.into();
         }
     }
-    if let Some(name) = update["name"].as_str() {
-        tool.name = name.into();
-    }
     // Qwen Code says it only here.
-    let meta = update["_meta"]["toolName"].as_str().filter(|_| unnamed && update["name"].is_null());
-    if let Some(name) = meta.filter(|name| crate::bridge::named(name).is_some()) {
+    let own = update["_meta"]["toolName"].as_str();
+    let own = own.filter(|name| !tool.is_named && crate::bridge::named(name).is_some());
+    if let Some(name) = update["name"].as_str().or(own) {
         tool.name = name.into();
+        tool.is_named = true;
     }
     if let Some(title) = update["title"].as_str() {
         // Commands often come as Markdown.
@@ -1895,14 +1899,13 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
         tool.status = ToolStatus::Failed;
     }
     let failed = tool.status == ToolStatus::Failed;
+    let whole = || if raw.is_null() { String::new() } else { raw.to_string() };
     if tool.output.is_empty() {
-        tool.output = raw_text(raw, failed);
+        tool.output = raw_text(raw, failed).unwrap_or_else(whole);
     } else if failed {
         // Why it failed comes after what it said on the way.
-        let why = match update["content"].as_array().is_none_or(Vec::is_empty) {
-            true => raw_text(raw, failed),
-            false => crate::process::strip_ansi(raw_error(raw).unwrap_or_default()),
-        };
+        let silent = update["content"].as_array().is_none_or(Vec::is_empty);
+        let why = raw_text(raw, failed).or_else(|| silent.then(whole)).unwrap_or_default();
         if !tool.output.contains(why.trim()) {
             tool.output = format!("{}\n{why}", tool.output);
         }
@@ -1910,11 +1913,9 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
 }
 
 /// Each agent puts the result of a call in a place of its own.
-fn raw_text(raw: &Value, failed: bool) -> String {
-    match raw {
-        Value::Null => return String::new(),
-        Value::String(text) => return crate::process::strip_ansi(text),
-        _ => {}
+fn raw_text(raw: &Value, failed: bool) -> Option<String> {
+    if let Some(text) = raw.as_str() {
+        return Some(crate::process::strip_ansi(text));
     }
     let text = [&raw["output"], &raw["stdout"], &raw["output"]["OkayOutput"]];
     let blocks = [&raw["content"], &raw["result"]["content"]];
@@ -1922,19 +1923,12 @@ fn raw_text(raw: &Value, failed: bool) -> String {
     let blocks = || blocks.into_iter().find(|b| b.is_array()).map(super::claude::content_text);
     let text = text.or_else(blocks);
     if !failed {
-        return text.unwrap_or_else(|| raw.to_string());
+        return text;
     }
-    let text = text.as_deref().filter(|text| !text.is_empty());
-    let all: Vec<_> = text.into_iter().chain(raw_error(raw)).collect();
-    match all.is_empty() {
-        true => raw.to_string(),
-        false => crate::process::strip_ansi(&all.join("\n")),
-    }
-}
-
-fn raw_error(raw: &Value) -> Option<&str> {
-    let places = [raw, &raw["error"], &raw["error"]["message"], &raw["stderr"]];
-    places.into_iter().filter_map(Value::as_str).find(|why| !why.is_empty())
+    let why = [&raw["error"], &raw["error"]["message"], &raw["stderr"]];
+    let why = why.into_iter().filter_map(Value::as_str);
+    let all: Vec<_> = text.as_deref().into_iter().chain(why).filter(|text| !text.is_empty()).collect();
+    (!all.is_empty()).then(|| crate::process::strip_ansi(&all.join("\n")))
 }
 
 #[cfg(test)]
@@ -2032,12 +2026,12 @@ mod tests {
         let args = json!({ "action": "keys", "keys": ["j"] });
         let mut tool = Tool::default();
         for update in [
-            json!({ "name": "Send", "title": "debil_terminal_app", "rawInput": args }),
+            json!({ "name": "Read", "title": "debil_terminal_app", "rawInput": args }),
             json!({ "kind": "other", "status": "completed" }),
             json!({ "_meta": { "toolName": "mcp__debil__terminal_app" } }),
         ] {
             merge_tool(&mut tool, &update, Path::new("/w"));
-            assert_eq!((&*tool.name, &*shown(&tool).title), ("Send", "debil_terminal_app"));
+            assert_eq!((&*tool.name, &*shown(&tool).title), ("Read", "debil_terminal_app"));
         }
     }
 
@@ -2060,6 +2054,8 @@ mod tests {
         assert_eq!(end("", both("It was denied")), failed("It was denied"));
         let wrong = json!({ "result": { "isError": true, "content": [{ "type": "text", "text": "no" }] } });
         assert_eq!(end("", json!({ "status": "completed", "rawOutput": wrong })), failed("no"));
+        let late = json!({ "status": "completed", "content": said("Working"), "rawOutput": wrong });
+        assert_eq!(end("", late), failed("Working\nno"));
         let done = json!({ "status": "completed", "rawOutput": { "output": "" } });
         assert_eq!(end("", done), (ToolStatus::Done, String::new()));
     }
@@ -2072,6 +2068,8 @@ mod tests {
         let odd = json!({ "command": { "run": "rm x" }, "cmd": "ls", "cwd": ["/"], "timeout": 5 });
         assert_eq!(besides_command(&odd), r#"command: {"run":"rm x"}, cwd: ["/"]"#);
         assert_eq!(command_text(&json!({ "command": ["ls", { "and": "rm x" }], "cmd": "ls" })), None);
+        assert_eq!(besides(&json!(["a", ""]), |_, _| true), r#"["a",""]"#);
+        assert_eq!(besides(&json!({ "text": "" }), |_, _| false), r#"text: """#);
         assert!(clipped(&"ж".repeat(301), 300).ends_with("ж… and more"));
         let command = |words: Value| command_text(&json!({ "command": words })).unwrap();
         assert_eq!(command(json!(["/bin/bash", "-lc", "git push"])), "git push");
