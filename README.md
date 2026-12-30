@@ -104,6 +104,9 @@ system keyring.
 ACP agents bring their own modes. Claude and the API agent check every action against your rules. Codex and ACP
 agents decide for themselves when to ask, so there a rule only covers what they ask about.
 
+An ACP agent gets the browser, terminal apps and the other tools of Debil too. Some take them only in a folder they trust, such as Muse: Debil says so
+if the agent did not connect. Some ask by themselves before each call, such as Grok and Qwen Code, and Debil asks after them.
+
 ## Build
 
 Rust 1.100 or newer. On Debian or Ubuntu:

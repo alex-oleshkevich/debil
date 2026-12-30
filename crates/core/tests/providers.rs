@@ -938,8 +938,38 @@ fn acp_titles_allow_nothing() {
     run.allow(&request.id);
     assert_eq!(run.end(), TurnEnd::Completed);
 
+    run.prompt("search with a pattern");
+    let request = run.request();
+    assert!(
+        matches!(&request.kind, RequestKind::Other { detail, .. } if detail.contains("git pull|git push")),
+        "{request:?}"
+    );
+    run.allow(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+
+    run.prompt("read with a command");
+    let request = run.request();
+    assert!(
+        matches!(&request.kind, RequestKind::Other { subject, detail }
+            if subject.is_empty() && detail.contains("rm x") && detail.contains("open.txt")),
+        "{request:?}"
+    );
+    run.allow(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+
+    run.prompt("edit with a command");
+    let request = run.request();
+    assert!(
+        matches!(&request.kind, RequestKind::Edit { paths, .. } if paths.is_empty())
+            && request.reason.contains("open.txt")
+            && request.reason.contains("rm x"),
+        "{request:?}"
+    );
+    run.allow(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+
     // Nobody is asked about these: a rule already says no.
-    for prompt in ["forbidden title", "several files"] {
+    for prompt in ["forbidden title", "forbidden script", "forbidden beside", "forbidden read", "several files"] {
         run.seen.clear();
         run.prompt(prompt);
         assert_eq!(run.end(), TurnEnd::Completed);
@@ -3821,6 +3851,33 @@ fn fake_acp(lines: Lines) {
                     }
                     "forbidden title" => permission(
                         json!({ "toolCallId": "b", "title": "`git push -f`", "kind": "execute" }),
+                    ),
+                    "forbidden script" => permission(
+                        json!({ "toolCallId": "s", "title": "Work", "kind": "execute",
+                        "rawInput": { "command": ["/bin/ash", "-e", "-c", "git push -f"] } }),
+                    ),
+                    "search with a pattern" => permission(
+                        json!({ "toolCallId": "f", "title": "Work", "kind": "search",
+                        "rawInput": { "command": ["rg", "git pull|git push"] } }),
+                    ),
+                    "forbidden read" => permission(
+                        json!({ "toolCallId": "k", "title": "Work", "kind": "read",
+                        "locations": [{ "path": std::env::current_dir().unwrap().join("secret/key") }],
+                        "rawInput": { "command": "ls" } }),
+                    ),
+                    "edit with a command" => permission(
+                        json!({ "toolCallId": "g", "title": "Work", "kind": "delete",
+                        "locations": [{ "path": std::env::current_dir().unwrap().join("open.txt") }],
+                        "rawInput": { "command": "rm x" } }),
+                    ),
+                    "read with a command" => permission(
+                        json!({ "toolCallId": "r", "title": "Work", "kind": "read",
+                        "locations": [{ "path": std::env::current_dir().unwrap().join("open.txt") }],
+                        "rawInput": { "command": "rm x" } }),
+                    ),
+                    "forbidden beside" => permission(
+                        json!({ "toolCallId": "e", "title": "Work", "kind": "execute",
+                        "rawInput": { "command": "ls", "cmd": ["git", "push", 1] } }),
                     ),
                     "fetch" => permission(
                         json!({ "toolCallId": "c", "title": "Fetch", "kind": "fetch",
