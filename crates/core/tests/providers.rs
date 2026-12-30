@@ -162,6 +162,10 @@ fn main() {
             openai_asks_the_rules_where_a_page_moved_to,
         ),
         (
+            "openai_asks_hooks_where_a_page_moved_to",
+            openai_asks_hooks_where_a_page_moved_to,
+        ),
+        (
             "openai_question_that_stood_open",
             openai_question_that_stood_open,
         ),
@@ -1957,7 +1961,8 @@ fn what_agents_delete_is_checked_as_a_link() {
     assert_eq!(run.end(), TurnEnd::Completed);
 }
 
-fn openai_asks_the_rules_where_a_page_moved_to() {
+/// A site of which some pages have moved. Tells what it was asked for.
+fn moving_site() -> (String, std::sync::mpsc::Receiver<String>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let site = format!("http://{}", listener.local_addr().unwrap());
     let (tx, asked) = std::sync::mpsc::channel();
@@ -1970,6 +1975,7 @@ fn openai_asks_the_rules_where_a_page_moved_to() {
             let to = match path.as_str() {
                 "/open" => Some("/private/key"),
                 "/moved" | "/docs/a" => Some("/new"),
+                "/docs/b" => Some("/private/key"),
                 _ => None,
             };
             let answer = match to {
@@ -1981,6 +1987,11 @@ fn openai_asks_the_rules_where_a_page_moved_to() {
             let _ = write!(stream, "HTTP/1.1 {answer}\r\nconnection: close\r\n\r\n{text}");
         }
     });
+    (site, asked)
+}
+
+fn openai_asks_the_rules_where_a_page_moved_to() {
+    let (site, asked) = moving_site();
     let fetch = |path: &str| call("fetch", &json!({ "url": format!("{site}{path}") }).to_string());
     let answers = vec![fetch("/open"), fetch("/moved"), fetch("/docs/a"), say("Done")];
     let (agent, bodies) = server(answers);
@@ -2007,6 +2018,40 @@ fn openai_asks_the_rules_where_a_page_moved_to() {
     assert!(told[0].contains("forbids"), "{told:?}");
     assert!(told[1].contains("the page"), "{told:?}");
     assert!(told[2].contains("declined"), "{told:?}");
+}
+
+fn openai_asks_hooks_where_a_page_moved_to() {
+    let allow = r#"echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#;
+    let hook = format!(
+        r#"case "$(cat)" in *"/docs/"*) {allow};; *"/private/key"*) echo hands off >&2; exit 2;; esac"#
+    );
+    for event in ["PermissionRequest", "PreToolUse"] {
+        let (site, asked) = moving_site();
+        let fetch = |path: &str| call("fetch", &json!({ "url": format!("{site}{path}") }).to_string());
+        let (agent, bodies) = server(vec![fetch("/docs/a"), fetch("/docs/b"), fetch("/open"), say("Done")]);
+        let mut run = start(agent, |spec| {
+            let hooks = json!({ event: [{ "hooks": [{ "command": hook }] }] });
+            std::fs::create_dir_all(spec.cwd.join(".debil")).unwrap();
+            std::fs::write(spec.cwd.join(".debil/hooks.v1.json"), hooks.to_string()).unwrap();
+        });
+        run.prompt("go");
+        // The hook allowed only the page that sent us there, and the person only their own one.
+        for path in ["/new", "/open"] {
+            let request = run.request();
+            assert!(
+                matches!(&request.kind, RequestKind::Other { detail, .. } if *detail == format!("{site}{path}")),
+                "{event}: {request:?}"
+            );
+            run.allow(&request.id);
+        }
+        assert_eq!(run.end(), TurnEnd::Completed);
+        let asked: Vec<String> = asked.try_iter().collect();
+        assert_eq!(asked, ["/docs/a", "/new", "/docs/b", "/open"], "{event}");
+        let all: Vec<Value> = bodies.try_iter().collect();
+        for body in &all[2..4] {
+            assert!(ends(body).1.contains("hands off"), "{event}: {}", ends(body).1);
+        }
+    }
 }
 
 fn openai_question_that_stood_open() {

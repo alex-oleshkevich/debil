@@ -415,6 +415,8 @@ struct Loop {
     following: Vec<Skill>,
     /// What a hook said about the current tool call.
     said: Option<(Effect, String)>,
+    /// The last thing that needed a yes got it from the person, and not from a rule or a hook.
+    person_agreed: bool,
     /// Servers that did not start, with the reason that was shown.
     broken: BTreeMap<String, String>,
     /// Servers a person switched on or off for this session.
@@ -501,6 +503,7 @@ pub async fn run(spec: SessionSpec, mut io: Io, first: Prompt) -> Result<()> {
         prompt_id: None,
         following: vec![],
         said: None,
+        person_agreed: false,
         broken: BTreeMap::new(),
         switched: BTreeMap::new(),
         crew: crew.clone(),
@@ -712,6 +715,8 @@ struct Need {
     subject: Subject,
     /// Runs without asking unless a rule says otherwise.
     free: bool,
+    /// The person said yes to what this goes on with. Rules and hooks still have their say.
+    agreed: bool,
     risk: Risk,
     title: String,
     /// Why this asks, if that is not plain.
@@ -725,6 +730,7 @@ impl Need {
         Self {
             subject,
             free: false,
+            agreed: false,
             risk: Risk::High,
             title,
             reason: String::new(),
@@ -1687,20 +1693,10 @@ impl Loop {
             return Ok(Step::Done(text, true));
         }
         let public = public_call(&call.name, &args).to_owned();
-        let verdict = self
-            .hooks(
-                "PreToolUse",
-                &public,
-                json!({ "tool_name": public, "tool_input": args }),
-            )
-            .await?;
+        let verdict = self.before(&public, &args).await?;
         if let Some(fields) = args.as_object_mut() {
             fields.extend(verdict.updated);
         }
-        self.said = match verdict.ask {
-            Some(reason) => Some((Effect::Ask, reason)),
-            None => (verdict.approve).then(|| (Effect::Allow, String::new())),
-        };
         let forbids = match self.skills_say(&public, None) {
             Some((Effect::Deny, skill)) => Some(format!("The skill {skill} does without it.")),
             _ => None,
@@ -1716,6 +1712,17 @@ impl Loop {
             args,
             context: verdict.context,
         })
+    }
+
+    /// Asks hooks about a call that is to happen.
+    async fn before(&mut self, public: &str, args: &Value) -> Result<Verdict, Stop> {
+        let payload = json!({ "tool_name": public, "tool_input": args });
+        let verdict = self.hooks("PreToolUse", public, payload).await?;
+        self.said = match &verdict.ask {
+            Some(reason) => Some((Effect::Ask, reason.clone())),
+            None => (verdict.approve).then(|| (Effect::Allow, String::new())),
+        };
+        Ok(verdict)
     }
 
     /// Adds what hooks have to say about a call that has happened.
@@ -2244,6 +2251,7 @@ impl Loop {
         args: &Value,
         need: Need,
     ) -> Result<Result<Option<String>, String>, Stop> {
+        self.person_agreed = false;
         let rule = self.spec.rule(&need.subject);
         // No mode and no rule for the command itself lets it out of the sandbox.
         let leaves = match &need.subject {
@@ -2291,7 +2299,7 @@ impl Loop {
             return Ok(Err(format!("Blocked by a hook: {reason}")));
         }
         // The person wants to be asked, whatever a hook thinks.
-        if verdict.approve && rule.is_none() {
+        if (verdict.approve || need.agreed) && rule.is_none() {
             return Ok(Ok(None));
         }
         let mut reason = match told.is_empty() {
@@ -2312,8 +2320,9 @@ impl Loop {
                 },
             }
         }
-        let answer = self.ask(call, need.title, reason, need.kind).await?;
-        Ok(granted(answer))
+        let answer = granted(self.ask(call, need.title, reason, need.kind).await?);
+        self.person_agreed = answer.is_ok();
+        Ok(answer)
     }
 
     /// Smart mode's second opinion. `None` if no answer came.
@@ -2617,13 +2626,32 @@ impl Loop {
                 ));
             }
         };
-        // Who said yes to a page did so for its host. A rule may be only about a part of it.
-        let by_rule = self.spec.rule(&Subject::Fetch(url.into())) == Some(Effect::Allow);
-        let (mut url, mut moves) = (url.to_owned(), 0);
+        // A person who said yes to a page did so for its host. What a rule or a hook allows may be
+        // only a part of it.
+        let mut agreed = false;
+        let (mut url, mut moves, mut context) = (url.to_owned(), 0, Vec::new());
         loop {
+            if moves > 0 {
+                let args = json!({ "url": url });
+                let public = public_call(&call.name, &args).to_owned();
+                let verdict = self.before(&public, &args).await?;
+                if let Some(reason) = verdict.block {
+                    card.status = ToolStatus::Declined;
+                    self.show(&call.id, Body::Tool(card));
+                    let told = format!("The page moved to {url}. This may not run: {reason}");
+                    return Ok((told, false));
+                }
+                if !verdict.updated.is_empty() {
+                    // What the hook wants to change is changed when the call comes again.
+                    let error = anyhow!("the page moved to {url}; fetch that address instead");
+                    return Ok((self.failed(call, card, error), false));
+                }
+                context.extend(verdict.context);
+            }
             let need = Need {
                 subject: Subject::Fetch(url.clone()),
-                free: moves > 0 && !by_rule,
+                free: false,
+                agreed,
                 risk: Risk::Unsure,
                 title: format!("Read a page from {host}?"),
                 reason: match moves {
@@ -2644,13 +2672,17 @@ impl Loop {
                 };
                 return Ok((told, false));
             }
+            agreed |= self.person_agreed;
             let work = tools::fetch(&url);
             let page = stoppable(&mut self.io, &mut self.waiting, work).await?;
             let error = match page {
-                Ok(tools::Page::Text(text)) => {
+                Ok(tools::Page::Text(mut text)) => {
                     card.status = ToolStatus::Done;
                     card.output = text.clone();
                     self.show(&call.id, Body::Tool(card));
+                    for told in context {
+                        text.push_str(&format!("\n\n[{told}]"));
+                    }
                     return Ok((text, false));
                 }
                 Ok(tools::Page::Moved(_)) if moves == 5 => anyhow!("too many redirects"),
@@ -2690,6 +2722,7 @@ impl Loop {
         let need = Need {
             subject: Subject::Tool(format!("BrowserTab {site}")),
             free: browser.is_free(&session, &action, &site),
+            agreed: false,
             risk: Risk::Unsure,
             title: crate::browser::question(&site),
             reason: String::new(),
@@ -2768,6 +2801,7 @@ impl Loop {
         let need = Need {
             subject: Subject::Tool(subject.clone()),
             free: hub.is_free(&folder, &session, args),
+            agreed: false,
             risk: Risk::Unsure,
             title: debug::QUESTION.into(),
             reason: String::new(),
@@ -2906,6 +2940,7 @@ impl Loop {
                 let need = Need {
                     subject,
                     free: wish.free,
+                    agreed: false,
                     risk: Risk::High,
                     title: wish.title.into(),
                     reason: wish.reason.into(),
@@ -2955,6 +2990,7 @@ impl Loop {
         let need = Need {
             subject: Subject::Tool(android::SUBJECT.into()),
             free: hub.is_free(&session, &self.spec.folders(), args),
+            agreed: false,
             risk: Risk::Unsure,
             title: android::QUESTION.into(),
             reason: String::new(),
@@ -3104,6 +3140,7 @@ impl Loop {
         let need = Need {
             subject: Subject::Tool(subject.clone()),
             free: false,
+            agreed: false,
             risk: Risk::Unsure,
             title: format!("Use {tool} from {server}?"),
             reason: String::new(),
