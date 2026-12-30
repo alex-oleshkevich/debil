@@ -132,7 +132,10 @@ impl Sandbox {
 
     pub fn watch(&self) -> Watch {
         let files = self.control();
+        let roots = self.repositories().into_iter().chain(self.folders.iter().cloned());
+        let roots = roots.filter_map(|dir| dir.canonicalize().ok().map(|real| (dir, real)));
         Watch {
+            roots: roots.collect(),
             places: files.keys().filter_map(|path| place_of(path)).collect(),
             files,
             within: self.within(),
@@ -267,6 +270,8 @@ pub struct Watch {
     files: BTreeMap<PathBuf, Kept>,
     /// Where these files really are.
     places: BTreeSet<PathBuf>,
+    /// The folders they were looked for in, and where those really are.
+    roots: Vec<(PathBuf, PathBuf)>,
     /// Where commands may write. Nothing else is touched to put a file back.
     within: Vec<PathBuf>,
 }
@@ -275,8 +280,8 @@ pub struct Watch {
 enum Kept {
     /// With its rights.
     File(Vec<u8>, u32),
-    /// With what it led to, if there was anything.
-    Link(PathBuf, Option<Box<Kept>>),
+    /// With where it led in the end and what was there, if there was anything.
+    Link(PathBuf, Option<PathBuf>, Option<Box<Kept>>),
     /// There, but nobody may read it. A command cannot choose the time of the last change.
     Closed(String),
     /// Where it really is.
@@ -287,7 +292,10 @@ impl Kept {
     /// What is there itself. A folder is only the files in it.
     fn of(path: &Path) -> Option<Self> {
         match std::fs::read_link(path) {
-            Ok(target) => Some(Kept::Link(target, Kept::at(path).map(Box::new))),
+            Ok(target) => {
+                let real = path.canonicalize().ok();
+                Some(Kept::Link(target, real, Kept::at(path).map(Box::new)))
+            }
             Err(_) => Kept::at(path).filter(|kept| !matches!(kept, Kept::Folder(_))),
         }
     }
@@ -316,7 +324,7 @@ impl Kept {
     fn bytes(&self) -> &[u8] {
         match self {
             Kept::File(bytes, _) => bytes,
-            Kept::Link(_, inner) => inner.as_ref().map_or(&[], |inner| inner.bytes()),
+            Kept::Link(_, _, inner) => inner.as_ref().map_or(&[], |inner| inner.bytes()),
             Kept::Closed(_) | Kept::Folder(_) => &[],
         }
     }
@@ -326,9 +334,10 @@ impl Kept {
             Kept::File(bytes, rights) => {
                 format!("(rights {rights:o})\n{}", String::from_utf8_lossy(bytes))
             }
-            Kept::Link(target, inner) => {
+            Kept::Link(target, real, inner) => {
                 let inner = inner.as_ref().map(|inner| inner.text()).unwrap_or_default();
-                format!("(a link to {})\n{inner}", target.display())
+                let real = real.as_ref().map(|real| format!(", which is {}", real.display()));
+                format!("(a link to {}{})\n{inner}", target.display(), real.unwrap_or_default())
             }
             Kept::Closed(_) => "(a file that cannot be read)\n".into(),
             Kept::Folder(place) => format!("(the folder {})\n", place.display()),
@@ -337,8 +346,10 @@ impl Kept {
 }
 
 impl Watch {
-    /// Puts back all it can. Fails if something is left.
-    pub fn restore(&self, paths: &[PathBuf]) -> Result<()> {
+    /// Puts back all it can. Fails if something is left. What is in the way is never deleted, since
+    /// a command may have moved it there. It goes to the folders that are returned.
+    pub fn restore(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let mut asides = Vec::new();
         // What is behind a new link may look as before, and goes away with it.
         let below = self.files.keys().filter(|file| paths.iter().any(|path| file.starts_with(path)));
         // In this order a link comes before what is behind it.
@@ -349,11 +360,18 @@ impl Watch {
             if failed.iter().any(|(above, _)| path.starts_with(above)) {
                 continue;
             }
-            if let Err(error) = self.put_back(path) {
+            if let Err(error) = self.put_back(path, &mut asides) {
                 failed.push((path, error));
             }
         }
-        failed.into_iter().next().map_or(Ok(()), |(_, error)| Err(error))
+        match failed.into_iter().next() {
+            None => Ok(asides),
+            Some((_, error)) if asides.is_empty() => Err(error),
+            Some((_, error)) => {
+                let kept: Vec<_> = asides.iter().map(|dir| dir.display().to_string()).collect();
+                bail!("{error:#}. What was in the way is in {}", kept.join(", "))
+            }
+        }
     }
 
     /// Opens the folder of a file, and gives the file a path that stays in that folder even if
@@ -381,7 +399,39 @@ impl Watch {
         Ok(())
     }
 
-    fn put_back(&self, path: &Path) -> Result<()> {
+    /// Moves what is there as a whole into a new folder, in which no program looks for settings.
+    fn set_aside(&self, place: &Path, asides: &mut Vec<PathBuf>) -> Result<()> {
+        if place.symlink_metadata().is_err() {
+            return Ok(());
+        }
+        let real = place_of(place).context("its folder is gone")?;
+        let roots = self.within.iter().filter(|root| real.starts_with(root) && real != **root);
+        let root = roots.max_by_key(|root| root.components().count());
+        let root: &Path = root.with_context(|| format!("{} is out of the folders", real.display()))?;
+        let known = asides.iter().find(|dir| dir.parent() == Some(root)).cloned();
+        let mut spot = match known {
+            Some(dir) => dir,
+            None => {
+                let dir = root.join(format!("undone-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&dir)?;
+                asides.push(dir.clone());
+                dir
+            }
+        };
+        for part in real.strip_prefix(root)? {
+            // `.git` and `.claude` would still be found by their names.
+            let hidden = part.as_encoded_bytes().starts_with(b".");
+            let mut name = std::ffi::OsString::from(if hidden { "dot" } else { "" });
+            name.push(part);
+            spot.push(name);
+        }
+        std::fs::create_dir_all(spot.parent().unwrap_or(root))?;
+        let (_held, spot) = self.hold(&spot)?;
+        ensure!(spot.symlink_metadata().is_err(), "there is no place to keep {}", real.display());
+        std::fs::rename(place, spot).with_context(|| format!("{} could not be moved away", real.display()))
+    }
+
+    fn put_back(&self, path: &Path, asides: &mut Vec<PathBuf>) -> Result<()> {
         let old = self.files.get(path);
         // It may have come back or gone with a link above it.
         if Kept::of(path).as_ref() == old {
@@ -394,6 +444,10 @@ impl Watch {
         // A folder on the way may be a link by now.
         let above = path.ancestors().skip(1).find_map(|dir| dir.canonicalize().ok());
         self.inside(&above.unwrap_or_default(), path)?;
+        let elsewhere = self.roots.iter().any(|(dir, real)| {
+            path != dir && path.starts_with(dir) && dir.canonicalize().is_ok_and(|now| now != *real)
+        });
+        ensure!(!elsewhere, "{} is in another folder now", path.display());
         let closed = matches!(old, Some(Kept::Closed(_)));
         ensure!(!closed, "{} could not be read before", path.display());
         if let Some(dir) = path.parent() {
@@ -404,10 +458,24 @@ impl Watch {
             }
         }
         let (_held, place) = self.hold(path)?;
-        match place.symlink_metadata() {
-            Ok(data) if data.is_dir() => std::fs::remove_dir_all(&place)?,
-            Ok(_) => std::fs::remove_file(&place)?,
-            Err(_) => {}
+        let link = std::fs::read_link(&place).ok();
+        let stays = matches!(old, Some(Kept::Link(target, ..)) if link.as_ref() == Some(target));
+        // A folder that took the place of the link to it goes back to where it was.
+        let home = match old {
+            Some(Kept::Link(_, Some(real), Some(inner)))
+                if matches!(**inner, Kept::Folder(_))
+                    && link.is_none()
+                    && place.is_dir()
+                    && real.symlink_metadata().is_err() =>
+            {
+                self.hold(real).ok()
+            }
+            _ => None,
+        };
+        match home {
+            Some((_held, home)) => std::fs::rename(&place, home)?,
+            None if stays => {}
+            None => self.set_aside(&place, asides)?,
         }
         match old {
             None | Some(Kept::Closed(_) | Kept::Folder(_)) => Ok(()),
@@ -415,8 +483,10 @@ impl Watch {
             #[cfg(not(unix))]
             Some(Kept::Link(..)) => bail!("{} was a link", path.display()),
             #[cfg(unix)]
-            Some(Kept::Link(target, inner)) => {
-                std::os::unix::fs::symlink(target, &place)?;
+            Some(Kept::Link(target, before, inner)) => {
+                if !stays {
+                    std::os::unix::fs::symlink(target, &place)?;
+                }
                 // The files that were in the folder come after this.
                 if let Some(Kept::Folder(real)) = inner.as_deref()
                     && !real.exists()
@@ -425,19 +495,24 @@ impl Watch {
                 {
                     std::fs::create_dir_all(real)?;
                 }
-                if Kept::at(&place) == inner.as_deref().cloned() {
+                if Kept::of(&place).as_ref() == old {
                     return Ok(());
                 }
                 let written = match (place.canonicalize(), inner.as_deref()) {
-                    (Ok(real), Some(Kept::File(bytes, rights))) => {
-                        let held = self.hold(&real);
-                        held.and_then(|(_held, real)| replace(&real, bytes, *rights))
+                    // Another link on the way may lead to another file now, which is not ours.
+                    (Ok(real), Some(Kept::File(bytes, rights)))
+                        if before.as_ref() == Some(&real) && !real.is_dir() =>
+                    {
+                        self.hold(&real).and_then(|(_held, real)| {
+                            self.set_aside(&real, asides)?;
+                            replace(&real, bytes, *rights)
+                        })
                     }
                     _ => Err(anyhow::anyhow!("it leads to something else now")),
                 };
                 written.or_else(|error| {
-                    std::fs::remove_file(&place)?;
-                    bail!("{} was removed: {error:#}", path.display())
+                    self.set_aside(&place, asides)?;
+                    bail!("{} was taken away: {error:#}", path.display())
                 })
             }
         }
@@ -449,8 +524,7 @@ fn place_of(path: &Path) -> Option<PathBuf> {
     Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
 }
 
-/// Puts a new file in the place of what is there, which is never opened: it may be a pipe, or
-/// another name of a file elsewhere.
+/// Puts a file where nothing is. If something came there meanwhile, that stays.
 fn replace(path: &Path, bytes: &[u8], rights: u32) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(path))?;
     std::io::Write::write_all(&mut file, bytes)?;
@@ -461,7 +535,7 @@ fn replace(path: &Path, bytes: &[u8], rights: u32) -> Result<()> {
     }
     #[cfg(not(unix))]
     let _ = rights;
-    file.persist(path)?;
+    file.persist_noclobber(path)?;
     Ok(())
 }
 
@@ -610,8 +684,9 @@ mod tests {
         let before = fence.watch();
         std::fs::remove_file(dir.join(".debil/rules/a.md")).unwrap();
         write(".debil/rules/a.md/b", "new");
-        before.restore(&fence.changed(&before).0).unwrap();
+        let asides = before.restore(&fence.changed(&before).0).unwrap();
         assert_eq!(read(".debil/rules/a.md").as_deref(), Some("old"));
+        assert_eq!(std::fs::read(asides[0].join("dot.debil/rules/a.md/b")).unwrap(), b"new");
         let before = fence.watch();
         write(".claude/worktrees/a/main.rs", "new");
         assert!(fence.changed(&before).0.is_empty());
@@ -630,6 +705,9 @@ mod tests {
         for file in ["shared/run.sh", "other/run.sh", "other/more.sh", ".vscode/tasks.json"] {
             std::fs::write(at(file), file).unwrap();
         }
+        // The snapshot does not hold this one.
+        std::fs::create_dir_all(at("shared/worktrees/a")).unwrap();
+        std::fs::write(at("shared/worktrees/a/main.rs"), "work").unwrap();
         let fence = Sandbox::new(Level::Files, std::slice::from_ref(&dir), &[]).unwrap();
         let undo = |change: &dyn Fn()| {
             let before = fence.watch();
@@ -678,6 +756,16 @@ mod tests {
             assert_eq!(std::fs::read_link(at(link)).unwrap(), Path::new("shared"));
         }
         assert_eq!(text("shared/run.sh").as_deref(), Some("shared/run.sh"));
+        assert_eq!(text("shared/worktrees/a/main.rs").as_deref(), Some("work"));
+        // The same with another folder where that one was.
+        let asides = undo(&|| {
+            remove(".claude");
+            std::fs::rename(at("shared"), at(".claude")).unwrap();
+            std::fs::create_dir(at("shared")).unwrap();
+        })
+        .unwrap();
+        assert_eq!(text("shared/run.sh").as_deref(), Some("shared/run.sh"));
+        assert_eq!(std::fs::read(asides[0].join("dot.claude/worktrees/a/main.rs")).unwrap(), b"work");
         // Now the links lead elsewhere without a change of their own.
         let done = undo(&|| {
             std::fs::rename(at("shared"), at("away")).unwrap();
@@ -685,6 +773,61 @@ mod tests {
         });
         assert!(done.is_err());
         assert_eq!(text("away/run.sh").as_deref(), Some("shared/run.sh"));
+    }
+
+    #[test]
+    fn undoing_deletes_and_overwrites_no_other_file() {
+        use std::os::unix::fs::symlink;
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().canonicalize().unwrap();
+        let at = |name: &str| dir.join(name);
+        let text = |place: PathBuf| std::fs::read_to_string(place).unwrap();
+        for folder in ["tree/.claude/hooks", "tree/shared", "gits/x", "other"] {
+            std::fs::create_dir_all(at(folder)).unwrap();
+        }
+        for (file, content) in [
+            ("tree/.git", "gitdir: ../gits/x"),
+            ("gits/x/commondir", "old"),
+            ("other/commondir", "mine"),
+            ("tree/shared/v1", "one"),
+            ("tree/shared/v2", "two"),
+            ("tree/.claude/settings.json", "old"),
+            ("tree/notes", "notes"),
+            ("tree/more", "more"),
+        ] {
+            std::fs::write(at(file), content).unwrap();
+        }
+        symlink("v1", at("tree/shared/current")).unwrap();
+        symlink("../../shared/current", at("tree/.claude/hooks/run")).unwrap();
+        let fence = Sandbox::new(Level::Files, &[at("tree")], std::slice::from_ref(&dir)).unwrap();
+
+        // Files of the person that a command moved among the settings.
+        let before = fence.watch();
+        std::fs::rename(at("tree/notes"), at("tree/.claude/settings.json")).unwrap();
+        std::fs::rename(at("tree/more"), at("tree/.claude/hooks/more")).unwrap();
+        let asides = before.restore(&fence.changed(&before).0).unwrap();
+        assert!(fence.changed(&before).0.is_empty());
+        assert_eq!(text(at("tree/.claude/settings.json")), "old");
+        assert!(!at("tree/.claude/hooks/more").exists());
+        assert_eq!(text(asides[0].join("dot.claude/settings.json")), "notes");
+        assert_eq!(text(asides[0].join("dot.claude/hooks/more")), "more");
+
+        // A link on the way leads to another file.
+        let before = fence.watch();
+        std::fs::remove_file(at("tree/shared/current")).unwrap();
+        symlink("v2", at("tree/shared/current")).unwrap();
+        assert!(before.restore(&fence.changed(&before).0).is_err());
+        assert_eq!(text(at("tree/shared/v1")), "one");
+        assert_eq!(text(at("tree/shared/v2")), "two");
+
+        // The folder of git itself is another one.
+        let before = fence.watch();
+        std::fs::rename(at("gits/x"), at("gits/y")).unwrap();
+        symlink("../other", at("gits/x")).unwrap();
+        let (paths, _) = fence.changed(&before);
+        assert!(!paths.is_empty());
+        assert!(before.restore(&paths).is_err());
+        assert_eq!(text(at("other/commondir")), "mine");
     }
 
     #[tokio::test]

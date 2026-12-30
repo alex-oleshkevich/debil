@@ -2069,7 +2069,14 @@ impl Loop {
         let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         let names = names.join(", ");
         self.io.send(match before.restore(&paths) {
-            Ok(()) => Event::notice(Level::Info, format!("Put back what a command changed: {names}")),
+            Ok(asides) => {
+                let mut text = format!("Put back what a command changed: {names}");
+                if !asides.is_empty() {
+                    let kept: Vec<_> = asides.iter().map(|dir| dir.display().to_string()).collect();
+                    text += &format!(". What was in the way is in {}", kept.join(", "));
+                }
+                Event::notice(Level::Info, text)
+            }
             Err(error) => Event::notice(
                 Level::Error,
                 format!("A command changed {names}, and this could not be undone: {error:#}. Look at them before you use git here."),
