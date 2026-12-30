@@ -1406,7 +1406,10 @@ impl Acp {
             true => tool.output.clone(),
             false => serde_json::to_string_pretty(&tool.input).unwrap_or_default(),
         };
-        if matches!(tool.tool, ToolKind::Read | ToolKind::Search) && !paths.is_empty() {
+        let commands = commands_in(&tool.input, tool.tool);
+        // It calls itself something else and has a command, so only the whole call tells what it is.
+        let is_mixed = tool.tool != ToolKind::Execute && !commands.is_empty();
+        if matches!(tool.tool, ToolKind::Read | ToolKind::Search) && !paths.is_empty() && !is_mixed {
             let more = besides_files(&tool.input, &paths, &Value::Null, "", &self.spec.cwd);
             if !more.is_empty() {
                 reason = format!("It also asks for {more}");
@@ -1441,7 +1444,7 @@ impl Acp {
                     editable: false,
                 }
             }
-            ToolKind::Edit => {
+            ToolKind::Edit if !is_mixed => {
                 let paths = std::mem::take(&mut paths);
                 let name = &self.spec.agent.name;
                 if paths.is_empty() {
@@ -1458,14 +1461,14 @@ impl Acp {
                     diff: tool.diff.clone(),
                 }
             }
-            ToolKind::Read | ToolKind::Search if paths.len() == 1 => RequestKind::Read {
+            ToolKind::Read | ToolKind::Search if paths.len() == 1 && !is_mixed => RequestKind::Read {
                 path: paths.remove(0),
             },
-            ToolKind::Read | ToolKind::Search if !paths.is_empty() => RequestKind::Other {
+            ToolKind::Read | ToolKind::Search if !paths.is_empty() && !is_mixed => RequestKind::Other {
                 subject: String::new(),
                 detail: paths.join("\n"),
             },
-            ToolKind::Fetch => {
+            ToolKind::Fetch if !is_mixed => {
                 let url = ["url", "uri"]
                     .iter()
                     .find_map(|key| tool.input[key].as_str());
@@ -1483,7 +1486,7 @@ impl Acp {
                 }
             }
             _ => RequestKind::Other {
-                subject: name.unwrap_or_default(),
+                subject: name.filter(|_| !is_mixed || tool.tool == ToolKind::Other).unwrap_or_default(),
                 detail,
             },
         };
@@ -1492,12 +1495,14 @@ impl Acp {
             .filter(|_| matches!(tool.tool, ToolKind::Read | ToolKind::Search))
             .map(|path| self.effect(&Subject::Read(path.into())))
             .collect();
-        let meant = commands_in(&tool.input).into_iter().filter(|_| tool.tool != ToolKind::Edit);
-        let mut hints = hint.into_iter().chain(meant.map(Subject::Exec));
+        let edits = (is_mixed && tool.tool == ToolKind::Edit && !paths.is_empty())
+            .then(|| Subject::Edit(paths.iter().map(PathBuf::from).collect()));
+        let commands = commands.into_iter().map(Subject::Exec);
+        let mut hints = hint.into_iter().chain(edits).chain(commands);
         let is_denied = hints.any(|subject| self.effect(&subject) == Some(Effect::Deny));
         let ruled = if each.contains(&Some(Effect::Deny)) || is_denied {
             Some(Answer::Deny { feedback: None })
-        } else if !each.is_empty() && each.iter().all(|e| *e == Some(Effect::Allow)) {
+        } else if !is_mixed && !each.is_empty() && each.iter().all(|e| *e == Some(Effect::Allow)) {
             Some(Answer::Allow { command: None })
         } else {
             None
@@ -1515,7 +1520,7 @@ impl Acp {
                 format!("Read {}?", display_path(path, &self.spec.cwd))
             }
             _ if tool.tool == ToolKind::Execute => "Run this command?".into(),
-            _ if !paths.is_empty() && tool.tool == ToolKind::Read => "Read these files?".into(),
+            _ if !paths.is_empty() && tool.tool == ToolKind::Read && !is_mixed => "Read these files?".into(),
             _ if let Some(site) = &site => format!("Read a page from {site}?"),
             _ => format!(
                 "Allow {}?",
@@ -1741,8 +1746,10 @@ fn command_text(input: &Value) -> Option<String> {
     command.as_str().or(input["cmd"].as_str()).map(String::from)
 }
 
-/// Everything that a call may run, whatever its question shows. Only good enough to refuse it.
-fn commands_in(input: &Value) -> Vec<String> {
+/// Everything that a call may run, whatever it calls itself. Only good enough to refuse it.
+fn commands_in(input: &Value, kind: ToolKind) -> Vec<String> {
+    // Editors of agents call what they do a command.
+    const EDITOR: &[&str] = &["view", "create", "str_replace", "insert", "undo_edit"];
     let mut all = Vec::new();
     for command in [&input["command"], &input["cmd"]] {
         all.extend(command.as_str().map(String::from));
@@ -1753,6 +1760,7 @@ fn commands_in(input: &Value) -> Vec<String> {
             all.push(shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" ")));
         }
     }
+    all.retain(|command| kind == ToolKind::Execute || !EDITOR.contains(&command.as_str()));
     all
 }
 
@@ -2230,9 +2238,10 @@ mod tests {
             assert_eq!(command_text(&odd), None);
         }
         assert_eq!(
-            commands_in(&json!({ "command": ["ksh", "-ec", "-x", "git push"], "cmd": "ls" })),
+            commands_in(&json!({ "command": ["ksh", "-ec", "-x", "git push"], "cmd": "ls" }), ToolKind::Read),
             ["-x", "git push", "ksh -ec -x 'git push'", "ls"]
         );
+        assert!(commands_in(&json!({ "command": "view", "path": "a" }), ToolKind::Read).is_empty());
         assert!(clipped(&"ж".repeat(301), 300).ends_with("ж… and more"));
         let command = |words: Value| command_text(&json!({ "command": words })).unwrap();
         assert_eq!(command(json!(["/bin/bash", "-lc", "git push"])), "git push");
