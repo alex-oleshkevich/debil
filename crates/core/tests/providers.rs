@@ -1983,6 +1983,15 @@ fn what_agents_delete_is_checked_as_a_link() {
         run.deny(&request.id);
         assert_eq!(run.end(), TurnEnd::Completed);
     }
+    // A rule about the link also holds when the call has a command.
+    let mut run = start(agent(Backend::Acp, "acp"), |_| {});
+    let root = run.dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one");
+    std::os::unix::fs::symlink(root.join("work/a.txt"), root.join("link")).unwrap();
+    run.rule(Effect::Deny, &format!("Edit({})", root.join("link").display()));
+    run.prompt("delete with a command");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert!(run.text().contains("picked no"), "{}", run.text());
     // A move writes a file as well, and that one is outside.
     let mut run = start(agent(Backend::Codex, "codex"), |_| {});
     run.prompt("move ../out.txt");
@@ -3908,6 +3917,11 @@ fn fake_acp(lines: Lines) {
                         json!({ "toolCallId": "g", "title": "Work", "kind": "delete",
                         "locations": [{ "path": std::env::current_dir().unwrap().join("open.txt") }],
                         "rawInput": { "command": "rm x" } }),
+                    ),
+                    "delete with a command" => permission(
+                        json!({ "toolCallId": "g", "title": "Work", "kind": "delete",
+                        "locations": [{ "path": std::env::current_dir().unwrap().join("../link") }],
+                        "rawInput": { "command": "ls" } }),
                     ),
                     "read with a command" => permission(
                         json!({ "toolCallId": "r", "title": "Work", "kind": "read",
