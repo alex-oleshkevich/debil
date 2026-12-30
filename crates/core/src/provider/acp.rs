@@ -1442,6 +1442,12 @@ impl Acp {
                 if tool.diff.is_empty() {
                     let raw = whole(&tool.input);
                     reason = format!("{reason} {name} did not show the change. {raw}").trim().into();
+                } else {
+                    // The diff tells the texts, but not that all places are meant.
+                    let more = besides(&tool.input, |_, value| *value != true && !value.is_number());
+                    if !more.is_empty() {
+                        reason = format!("{reason} It also asks for {more}").trim().into();
+                    }
                 }
                 RequestKind::Edit {
                     paths,
@@ -1535,12 +1541,7 @@ impl Acp {
             label,
             allows: !kind.starts_with("reject"),
         });
-        let mut options: Vec<_> = options.collect();
-        // Far more than anybody offers. The first ones allow and the last ones refuse.
-        if options.len() > 20 {
-            options.drain(10..options.len() - 10);
-        }
-        self.ask(reply, about, item, title, reason, kind, options);
+        self.ask(reply, about, item, title, reason, kind, options.collect());
     }
 
     fn answer(&mut self, key: &str, answer: Answer) {
@@ -1899,36 +1900,36 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
         tool.status = ToolStatus::Failed;
     }
     let failed = tool.status == ToolStatus::Failed;
-    let whole = || if raw.is_null() { String::new() } else { raw.to_string() };
-    if tool.output.is_empty() {
-        tool.output = raw_text(raw, failed).unwrap_or_else(whole);
-    } else if failed {
-        // Why it failed comes after what it said on the way.
-        let silent = update["content"].as_array().is_none_or(Vec::is_empty);
-        let why = raw_text(raw, failed).or_else(|| silent.then(whole)).unwrap_or_default();
-        if !tool.output.contains(why.trim()) {
-            tool.output = format!("{}\n{why}", tool.output);
+    if !failed && !tool.output.is_empty() {
+        return;
+    }
+    let mut said = raw_texts(raw);
+    let places = [raw, &raw["output"], &raw["stdout"], &raw["content"], &raw["result"]["content"]];
+    let is_silent = raw.is_string() || (!failed && places.iter().any(|p| p.is_string() || p.is_array()));
+    if said.is_empty() && !raw.is_null() && !is_silent {
+        said.push(raw.to_string());
+    }
+    for text in said {
+        if tool.output.is_empty() {
+            tool.output = text;
+        } else if !format!("\n{}\n", tool.output).contains(&format!("\n{}\n", text.trim())) {
+            tool.output = format!("{}\n{text}", tool.output);
         }
     }
 }
 
-/// Each agent puts the result of a call in a place of its own.
-fn raw_text(raw: &Value, failed: bool) -> Option<String> {
-    if let Some(text) = raw.as_str() {
-        return Some(crate::process::strip_ansi(text));
-    }
-    let text = [&raw["output"], &raw["stdout"], &raw["output"]["OkayOutput"]];
+/// Each agent puts the result of a call in places of its own. All of them count: what one
+/// leaves empty or uses for progress, another one may use for the error.
+fn raw_texts(raw: &Value) -> Vec<String> {
+    let text = [raw, &raw["output"], &raw["stdout"], &raw["output"]["OkayOutput"]];
     let blocks = [&raw["content"], &raw["result"]["content"]];
-    let text = text.into_iter().find_map(Value::as_str).map(crate::process::strip_ansi);
-    let blocks = || blocks.into_iter().find(|b| b.is_array()).map(super::claude::content_text);
-    let text = text.or_else(blocks);
-    if !failed {
-        return text;
-    }
     let why = [&raw["error"], &raw["error"]["message"], &raw["stderr"]];
-    let why = why.into_iter().filter_map(Value::as_str);
-    let all: Vec<_> = text.as_deref().into_iter().chain(why).filter(|text| !text.is_empty()).collect();
-    (!all.is_empty()).then(|| crate::process::strip_ansi(&all.join("\n")))
+    let words = |places: Vec<&Value>| -> Vec<String> {
+        places.into_iter().filter_map(Value::as_str).map(String::from).collect()
+    };
+    let blocks = blocks.into_iter().map(super::claude::content_text);
+    let all = words(text.into()).into_iter().chain(blocks).chain(words(why.into()));
+    all.map(|text| crate::process::strip_ansi(&text)).filter(|text| !text.trim().is_empty()).collect()
 }
 
 #[cfg(test)]
@@ -2051,11 +2052,23 @@ mod tests {
         let said = |text: &str| json!([{ "type": "content", "content": { "type": "text", "text": text } }]);
         let both = |text: &str| json!({ "status": "failed", "content": said(text), "rawOutput": { "stderr": "denied\n" } });
         assert_eq!(end("", both("Working")), failed("Working\ndenied\n"));
-        assert_eq!(end("", both("It was denied")), failed("It was denied"));
+        assert_eq!(end("", both("It was denied")), failed("It was denied\ndenied\n"));
+        assert_eq!(end("", both("It was\ndenied")), failed("It was\ndenied"));
         let wrong = json!({ "result": { "isError": true, "content": [{ "type": "text", "text": "no" }] } });
         assert_eq!(end("", json!({ "status": "completed", "rawOutput": wrong })), failed("no"));
         let late = json!({ "status": "completed", "content": said("Working"), "rawOutput": wrong });
         assert_eq!(end("", late), failed("Working\nno"));
+        let no = json!([{ "type": "text", "text": "no" }]);
+        for raw in [
+            json!({ "content": [], "result": { "isError": true, "content": no } }),
+            json!({ "output": "", "stdout": "Working", "content": no }),
+            json!({ "output": "Working", "error": { "message": "no" } }),
+            json!({ "content": no, "error": "", "stderr": "" }),
+        ] {
+            let update = json!({ "status": "failed", "content": said("Working"), "rawOutput": raw });
+            assert_eq!(end("", update), failed("Working\nno"));
+        }
+        assert_eq!(end("", raw(json!({ "reason": "no" }))), failed(r#"{"reason":"no"}"#));
         let done = json!({ "status": "completed", "rawOutput": { "output": "" } });
         assert_eq!(end("", done), (ToolStatus::Done, String::new()));
     }
