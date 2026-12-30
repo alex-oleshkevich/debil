@@ -103,6 +103,7 @@ fn main() {
         ("breakpoints_wait_for_the_connection", breakpoints_wait_for_the_connection),
         ("the_computer_of_the_person_may_be_gone", the_computer_of_the_person_may_be_gone),
         ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
+        ("a_server_keeps_its_folder_from_other_people", a_server_keeps_its_folder_from_other_people),
         ("two_windows_see_the_same", two_windows_see_the_same),
         ("a_key_is_only_sent_where_its_agent_is_used", a_key_is_only_sent_where_its_agent_is_used),
         ("a_newer_server_takes_over", a_newer_server_takes_over),
@@ -961,6 +962,35 @@ fn a_server_that_was_killed_starts_again(mut desk: Desk) {
     desk.mock.say.send("3").unwrap();
     desk.until("the answer", |d| d.said(&id).last().is_some_and(|t| t == "3"));
     assert_eq!(desk.said(&id)[..2], ["> one", "1"]);
+}
+
+fn a_server_keeps_its_folder_from_other_people(mut desk: Desk) {
+    let rights = |dir: &Path| dir.metadata().unwrap().permissions().mode() & 0o777;
+    let open = |dir: &Path| std::fs::set_permissions(dir, PermissionsExt::from_mode(0o755)).unwrap();
+    let id = desk.create("one");
+    desk.mock.say.send("1").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    let server = desk.kept.parent().unwrap().to_owned();
+    let data = server.parent().unwrap().to_owned();
+    assert_eq!((rights(&data), rights(&server)), (0o700, 0o700));
+    // An earlier version left it open. The next connection closes it.
+    open(&data);
+    desk.cut();
+    desk.back();
+    assert_eq!(rights(&data), 0o700);
+    // So does a server that starts by itself.
+    let home = desk.root.join("alone");
+    let data = home.join(".local/share/debil");
+    std::fs::create_dir_all(data.join("pictures")).unwrap();
+    open(&data);
+    let mut alone = std::process::Command::new(env!("CARGO_BIN_EXE_debil-server"));
+    let mut alone = alone.arg("daemon").env("HOME", &home).spawn().unwrap();
+    let socket = data.join("server/socket");
+    desk.until("the server", |_| socket.exists());
+    let closed = rights(&data);
+    alone.kill().unwrap();
+    alone.wait().unwrap();
+    assert_eq!(closed, 0o700);
 }
 
 /// The same computer under another name, as from somewhere else.

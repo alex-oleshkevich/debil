@@ -28,8 +28,17 @@ pub(super) fn home() -> PathBuf {
     data_dir().join("server")
 }
 
+/// The same, made and closed to other people, together with the pictures, sessions and
+/// worktrees beside it.
+pub(super) fn closed_home() -> Result<PathBuf> {
+    open_only_to_us(&data_dir())?;
+    let home = home();
+    open_only_to_us(&home)?;
+    Ok(home)
+}
+
 /// What agents read ends up in here.
-pub(super) fn open_only_to_us(dir: &Path) -> Result<()> {
+fn open_only_to_us(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::create_dir_all(dir)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
@@ -74,8 +83,7 @@ struct Daemon {
 /// Works until nobody needs it any more.
 pub fn daemon() -> Result<()> {
     AWAY.store(true, Ordering::Relaxed);
-    let home = home();
-    open_only_to_us(&home)?;
+    let home = closed_home()?;
     let lock = std::fs::File::options()
         .write(true)
         .create(true)
