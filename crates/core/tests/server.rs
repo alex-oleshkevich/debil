@@ -54,9 +54,18 @@ fn main() {
     // SAFETY: nothing else runs yet.
     unsafe {
         std::env::set_var("HOME", home.path());
-        for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
+        for name in [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "DEBIL_CONFIG_DIR",
+            "DEBIL_DATA_DIR",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+        ] {
             std::env::remove_var(name);
         }
+        // A test changes the rights of this folder.
+        assert!(debil_core::config::data_dir().starts_with(home.path()));
         let bin = home.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         std::fs::write(bin.join("ssh"), SSH).unwrap();

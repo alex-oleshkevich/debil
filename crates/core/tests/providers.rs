@@ -27,10 +27,11 @@ fn main() {
     // SAFETY: nothing else runs yet.
     unsafe {
         std::env::set_var("HOME", home.path());
-        for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "COPILOT_HOME"] {
+        for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "DEBIL_CONFIG_DIR", "DEBIL_DATA_DIR", "COPILOT_HOME"] {
             std::env::remove_var(name);
         }
     }
+    assert!(debil_core::config::data_dir().starts_with(home.path()));
     let filter = std::env::args()
         .skip(1)
         .find(|a| !a.starts_with('-'))
