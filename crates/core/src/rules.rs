@@ -627,9 +627,10 @@ pub fn can_remember(
     !files || decide_in(rules, subject, folders, project) != Some(Effect::Ask)
 }
 
-/// Absolute path with symlinks followed for the part that exists, and `..` removed.
+/// Absolute path with symlinks followed for the part that exists, and `..` removed. One with more
+/// links than the system follows comes back as it is, since nothing can be opened by it.
 pub fn resolve(base: &Path, path: &Path) -> PathBuf {
-    follow(base, path, 20)
+    follow(base, path, &mut 40).unwrap_or_else(|| base.join(path))
 }
 
 /// The same, but a link at the end is not followed: that is what goes when the path is deleted.
@@ -640,7 +641,8 @@ pub fn entry(base: &Path, path: &Path) -> PathBuf {
     link.filter(|link| link.is_symlink()).unwrap_or_else(|| resolve(base, path))
 }
 
-fn follow(base: &Path, path: &Path, hops: u8) -> PathBuf {
+/// `left` is how many more links may be followed, as the system counts them: all of a path together.
+fn follow(base: &Path, path: &Path, left: &mut u8) -> Option<PathBuf> {
     let mut full = PathBuf::new();
     for part in base.join(path).components() {
         match part {
@@ -653,16 +655,15 @@ fn follow(base: &Path, path: &Path, hops: u8) -> PathBuf {
                 // Follow links as we go, so `link/..` leaves from the link's target.
                 if let Ok(real) = full.canonicalize() {
                     full = real;
-                } else if hops > 0
-                    && let Ok(target) = full.read_link()
-                {
+                } else if let Ok(target) = full.read_link() {
                     // It leads to something that does not exist yet, but writing would create it.
-                    full = follow(full.parent().unwrap_or(base), &target, hops - 1);
+                    *left = left.checked_sub(1)?;
+                    full = follow(full.parent().unwrap_or(base), &target, left)?;
                 }
             }
         }
     }
-    full
+    Some(full)
 }
 
 pub fn inside(workspace: &Path, path: &Path) -> bool {

@@ -2,10 +2,10 @@
 //! `meta.json` (replaced atomically), `events.jsonl` (append-only), `context.json`.
 
 use crate::event::{Event, Item, Mode, Prompt, TurnEnd, Usage};
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,7 +44,7 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Writes a file of the person, on this computer. What is there stays whole until all of the new
-/// text is on the disk. Links, rights and the owner stay the same.
+/// text is on the disk. Links, rights, the owner and extended attributes stay the same.
 pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -52,59 +52,143 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let path = &crate::rules::resolve(Path::new(""), &std::path::absolute(path)?);
-    let in_place = || -> Result<()> { Ok(std::fs::write(path, bytes)?) };
     let old = match path.metadata() {
-        Ok(old) => Some(old),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    if let Some(old) = &old {
-        // A new file would part it from its other names, and a pipe or a device is no file.
-        if !old.is_file() || old.nlink() > 1 {
-            return in_place();
-        }
-        // A file that may not be written stays as it is, though its folder would let it go.
-        std::fs::OpenOptions::new().write(true).open(path)?;
-    }
-    let mut temp = tempfile::Builder::new();
-    if old.is_none() {
-        // The rights that any new file gets. Until the old ones are set, only we may read it.
-        temp.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    let mut temp = match temp.tempfile_in(path.parent().unwrap_or(path)) {
-        Ok(temp) => temp,
-        // The file may be written, but nothing may be put beside it.
-        Err(error)
-            if old.is_some()
-                && matches!(
-                    error.kind(),
-                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-                ) =>
-        {
-            return in_place();
+        Ok(old) => old,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            ensure!(!path.is_symlink(), "{} goes through too many links", path.display());
+            // The rights that any new file gets.
+            let rights = std::fs::Permissions::from_mode(0o666);
+            let folder = path.parent().unwrap_or(path);
+            let mut new = tempfile::Builder::new().permissions(rights).tempfile_in(folder)?;
+            new.write_all(bytes)?;
+            new.as_file().sync_all()?;
+            new.persist(path)?;
+            return Ok(());
         }
         Err(error) => return Err(error.into()),
     };
-    if let Some(old) = &old {
-        let new = temp.as_file().metadata()?;
-        let owner = (old.uid(), old.gid());
-        if (new.uid(), new.gid()) != owner
-            && std::os::unix::fs::fchown(temp.as_file(), Some(owner.0), Some(owner.1)).is_err()
-        {
-            return in_place();
-        }
+    // A pipe or a device has nothing to lose.
+    if !old.is_file() {
+        return Ok(std::fs::write(path, bytes)?);
     }
-    temp.write_all(bytes)?;
-    if let Some(old) = &old {
-        temp.as_file().set_permissions(old.permissions())?;
+    // A file that may not be written stays as it is, though its folder would let it go.
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    // A new file would part it from its other names.
+    if old.nlink() > 1 {
+        return write_over(path, bytes);
     }
-    temp.as_file().sync_all()?;
-    match temp.persist(path) {
+    // The file may be written, but nothing may be put beside it, or the new one would be readable
+    // by others than the old one.
+    let Ok(mut new) = twin(path, &file, &old) else {
+        return write_over(path, bytes);
+    };
+    new.write_all(bytes)?;
+    // Writing takes some of them away.
+    new.as_file().set_permissions(old.permissions())?;
+    new.as_file().sync_all()?;
+    match new.persist(path) {
         Ok(_) => Ok(()),
         // A single file that was mounted into a container cannot be replaced.
-        Err(error) if error.error.kind() == ErrorKind::ResourceBusy => in_place(),
+        Err(error) if error.error.kind() == ErrorKind::ResourceBusy => write_over(path, bytes),
         Err(error) => Err(error.error.into()),
     }
+}
+
+/// An empty file beside this one, for the same people. Until it gets the old rights, only we may
+/// read it.
+fn twin(
+    path: &Path,
+    file: &std::fs::File,
+    old: &std::fs::Metadata,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::os::unix::fs::{MetadataExt as _, fchown};
+    let twin = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(path))?;
+    let new = twin.as_file().metadata()?;
+    if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
+        fchown(twin.as_file(), Some(old.uid()), Some(old.gid()))?;
+    }
+    #[cfg(target_os = "linux")]
+    keep_attributes(file, twin.as_file())?;
+    // There a copy also takes the access list and the attributes along.
+    #[cfg(target_vendor = "apple")]
+    {
+        let _ = file;
+        std::fs::copy(path, twin.path())?;
+        twin.as_file().set_len(0)?;
+    }
+    Ok(twin)
+}
+
+/// Gives a new file the extended attributes of the old one, and only those. Access lists are among
+/// them, also the one that a folder hands down to what is new in it.
+#[cfg(target_os = "linux")]
+fn keep_attributes(old: &std::fs::File, new: &std::fs::File) -> std::io::Result<()> {
+    use rustix::fs::{XattrFlags, fremovexattr, fsetxattr};
+    let (was, is) = (attributes(old)?, attributes(new)?);
+    for name in is.keys().filter(|name| !was.contains_key(*name)) {
+        fremovexattr(new, name.as_slice())?;
+    }
+    for (name, value) in was.iter().filter(|(name, value)| is.get(*name) != Some(*value)) {
+        fsetxattr(new, name.as_slice(), value, XattrFlags::empty())?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn attributes(file: &std::fs::File) -> std::io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    use rustix::fs::{fgetxattr, flistxattr};
+    // Linux has no longer lists and values.
+    let mut space = vec![0u8; 64 * 1024];
+    let length = match flistxattr(file, space.as_mut_slice()) {
+        Err(rustix::io::Errno::NOTSUP) => 0,
+        length => length?,
+    };
+    let names = space[..length].split(|byte| *byte == 0).filter(|name| !name.is_empty());
+    let names: Vec<Vec<u8>> = names.map(<[u8]>::to_vec).collect();
+    let mut all = BTreeMap::new();
+    for name in names {
+        let length = fgetxattr(file, name.as_slice(), space.as_mut_slice())?;
+        all.insert(name, space[..length].to_vec());
+    }
+    Ok(all)
+}
+
+/// Writes over a file that cannot be replaced. A copy is kept meanwhile, from which it is put back
+/// if this fails.
+fn write_over(path: &Path, bytes: &[u8]) -> Result<()> {
+    let shown = path.display();
+    let old = std::fs::read(path)?;
+    let copy = |folder: &Path| -> std::io::Result<tempfile::NamedTempFile> {
+        std::fs::create_dir_all(folder)?;
+        let mut copy = tempfile::Builder::new().prefix(".debil-copy-").tempfile_in(folder)?;
+        copy.write_all(&old)?;
+        copy.as_file().sync_all()?;
+        Ok(copy)
+    };
+    let copy = copy(path.parent().unwrap_or(path))
+        .or_else(|_| copy(&crate::config::data_dir().join("copies")))
+        .with_context(|| {
+            format!("{shown} was not saved and is as before: there is no place for a copy of it")
+        })?;
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    // What the file takes on the disk is given back only at the end, so there is room to undo it.
+    let mut write = |bytes: &[u8]| {
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(bytes)?;
+        file.set_len(bytes.len() as u64)?;
+        file.sync_all()
+    };
+    let Err(error) = write(bytes) else {
+        return Ok(());
+    };
+    if write(&old).is_ok() {
+        return Err(error).with_context(|| format!("{shown} was not saved and is as before"));
+    }
+    let place = copy.path().to_owned();
+    let _ = copy.keep();
+    Err(error).with_context(|| {
+        format!("{shown} is damaged. What was in it before is in {}", place.display())
+    })
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -840,6 +924,94 @@ mod tests {
         let rights = |name: &str| at(name).metadata().unwrap().mode();
         assert_eq!(rights("later"), rights("plain"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 6);
+    }
+
+    /// Runs again in a program of its own, for which no file can grow beyond some kilobytes.
+    #[test]
+    fn a_file_with_two_names_survives_a_save_that_fails() {
+        const FOLDER: &str = "DEBIL_TEST_SMALL_FILES";
+        if let Some(dir) = std::env::var_os(FOLDER) {
+            let error = save(&Path::new(&dir).join("a"), &vec![b'x'; 1 << 20]).unwrap_err();
+            assert!(format!("{error:#}").contains("as before"), "{error:#}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("a"), "old").unwrap();
+        std::fs::hard_link(at("a"), at("b")).unwrap();
+        let name = "store::tests::a_file_with_two_names_survives_a_save_that_fails";
+        // Without the trap the first byte too many ends the program.
+        let done = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" --exact \"$1\""])
+            .arg(std::env::current_exe().unwrap())
+            .arg(name)
+            .env(FOLDER, dir.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stdout);
+        assert!(done.status.success() && said.contains("1 passed"), "{said}");
+        for name in ["a", "b"] {
+            assert_eq!(std::fs::read_to_string(at(name)).unwrap(), "old");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        save(&at("a"), b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(at("b")).unwrap(), "new");
+    }
+
+    /// An access list lets one more user in, up to the mask, which looks like the rights of a group.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_saved_file_is_open_to_the_same_people() {
+        use rustix::fs::{XattrFlags, getxattr, setxattr};
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("a"), "old").unwrap();
+        let me = at("a").metadata().unwrap().uid();
+        // The owner, one user by number, the group, the mask, all others.
+        let entries = [(1, 6, u32::MAX), (2, 4, me), (4, 0, u32::MAX), (16, 4, u32::MAX), (32, 0, u32::MAX)];
+        let mut list = 2u32.to_le_bytes().to_vec();
+        for (who, may, id) in entries {
+            list.extend(u16::to_le_bytes(who));
+            list.extend(u16::to_le_bytes(may));
+            list.extend(u32::to_le_bytes(id));
+        }
+        const ACCESS: &str = "system.posix_acl_access";
+        setxattr(at("a"), ACCESS, &list, XattrFlags::empty()).unwrap();
+        setxattr(at("a"), "user.note", b"mine", XattrFlags::empty()).unwrap();
+        let get = |file: &str, name: &str| {
+            let mut value = vec![0u8; 1000];
+            let length = getxattr(at(file), name, value.as_mut_slice()).ok()?;
+            value.truncate(length);
+            Some(value)
+        };
+        let before = at("a").metadata().unwrap();
+        save(&at("a"), b"new").unwrap();
+        let after = at("a").metadata().unwrap();
+        assert_ne!(before.ino(), after.ino(), "it is replaced all the same");
+        assert_eq!(before.mode(), after.mode());
+        assert_eq!(get("a", ACCESS), Some(list.clone()));
+        assert_eq!(get("a", "user.note").as_deref(), Some(&b"mine"[..]));
+        // What the folder hands down to new files does not come to an old one.
+        std::fs::write(at("plain"), "old").unwrap();
+        setxattr(dir.path(), "system.posix_acl_default", &list, XattrFlags::empty()).unwrap();
+        save(&at("plain"), b"new").unwrap();
+        assert_eq!(get("plain", ACCESS), None);
+    }
+
+    #[test]
+    fn a_long_chain_of_links_stays_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // To a file that is not there yet. The system follows 32 or 40 links, and not 50.
+        for (count, works) in [(21, true), (50, false)] {
+            let at = |n: usize| dir.path().join(format!("{count}-{n}"));
+            for n in 0..count {
+                std::os::unix::fs::symlink(at(n + 1), at(n)).unwrap();
+            }
+            assert_eq!(save(&at(0), b"x").is_ok(), works);
+            assert!((0..count).all(|n| at(n).is_symlink()));
+            assert_eq!(at(count).exists(), works);
+        }
     }
 
     #[test]
