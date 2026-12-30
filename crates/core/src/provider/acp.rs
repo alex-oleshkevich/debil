@@ -1492,7 +1492,7 @@ impl Acp {
             .filter(|_| matches!(tool.tool, ToolKind::Read | ToolKind::Search))
             .map(|path| self.effect(&Subject::Read(path.into())))
             .collect();
-        let meant = commands_in(&tool.input).into_iter().filter(|_| !matches!(tool.tool, ToolKind::Edit | ToolKind::Read | ToolKind::Search));
+        let meant = commands_in(&tool.input).into_iter().filter(|_| tool.tool != ToolKind::Edit);
         let mut hints = hint.into_iter().chain(meant.map(Subject::Exec));
         let is_denied = hints.any(|subject| self.effect(&subject) == Some(Effect::Deny));
         let ruled = if each.contains(&Some(Effect::Deny)) || is_denied {

@@ -343,7 +343,7 @@ pub fn programs(command: &str) -> Vec<Vec<&str>> {
                 }
             }
             let starts = match name {
-                "sudo" | "doas" => {
+                "sudo" | "doas" | "busybox" => {
                     // Itself worth a look.
                     found.push(words.clone());
                     true
@@ -352,6 +352,10 @@ pub fn programs(command: &str) -> Vec<Vec<&str>> {
                     let line =
                         |w: &&str| w.starts_with('-') && !w.starts_with("--") && w.ends_with('c');
                     let at = words.iter().take(6).position(line);
+                    if at.is_some() && matches!(name, "ash" | "ksh" | "mksh") {
+                        // A rule may name these.
+                        found.push(words.clone());
+                    }
                     next = at.map_or(0, |at| at + 1);
                     at.is_some()
                 }

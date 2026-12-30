@@ -910,6 +910,14 @@ mod tests {
             }
         }
         assert!(one(Effect::Deny, "Exec(rm)", "cd x && rm -rf y"));
+        for (rule, command) in [
+            ("Exec(busybox)", "/bin/busybox wget x"),
+            ("Exec(wget)", "/bin/busybox wget x"),
+            ("Exec(ksh)", "cd x && ksh -c 'ls'"),
+            ("Exec(git push*)", "ash -c 'git push'"),
+        ] {
+            assert!(one(Effect::Deny, rule, command), "{rule} {command}");
+        }
         // "This exact command" may end in a star, which then is no wildcard.
         let saved = exec("rm -rf dist/*").patterns(w);
         assert!(one(Effect::Allow, &saved[0], "rm -rf dist/*"));
