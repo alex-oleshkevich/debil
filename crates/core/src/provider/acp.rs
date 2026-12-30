@@ -688,6 +688,7 @@ impl Acp {
             reason,
             kind,
             options,
+            must_ask: false,
         }));
         let picked = loop {
             match self.io.commands.recv().await {
@@ -1260,6 +1261,7 @@ impl Acp {
             reason,
             kind,
             options,
+            must_ask: false,
         }));
     }
 

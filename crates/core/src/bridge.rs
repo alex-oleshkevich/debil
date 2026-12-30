@@ -497,6 +497,7 @@ impl Bridge {
             reason,
             kind,
             options: vec![],
+            must_ask: false,
         }));
         self.asking = Some((id, call, again));
     }

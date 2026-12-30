@@ -86,6 +86,7 @@ fn main() {
         ("a_conversation_and_what_is_left_of_it", a_conversation_and_what_is_left_of_it),
         ("the_queue_goes_on_without_a_window", the_queue_goes_on_without_a_window),
         ("a_question_is_answered_by_the_copy", a_question_is_answered_by_the_copy),
+        ("a_hook_asks_in_spite_of_a_yes_for_the_session", a_hook_asks_in_spite_of_a_yes_for_the_session),
         ("copies_side_chats_and_the_end_of_them", copies_side_chats_and_the_end_of_them),
         ("a_worktree_comes_and_goes", a_worktree_comes_and_goes),
         ("what_cannot_be_sent_comes_back", what_cannot_be_sent_comes_back),
@@ -204,6 +205,7 @@ fn talk(mut stream: TcpStream, says: &Mutex<Receiver<&str>>, tell: &Sender<Strin
     // A command, or what to do with the terminal app.
     let call = match answer.split_once(' ') {
         Some(("$", command)) => Some(("bash", serde_json::json!({"command": command}).to_string())),
+        Some(("fetch", url)) => Some(("fetch", serde_json::json!({"url": url}).to_string())),
         Some(("app", args)) => Some((tui::NAME, args.to_owned())),
         Some(("computer", args)) => Some((computer::NAME, args.to_owned())),
         _ => None,
@@ -718,6 +720,48 @@ fn a_question_is_answered_by_the_copy(mut desk: Desk) {
         if text == "1 file was put back." && undo.len() == 1);
     desk.until("the way back", |d| d.news.iter().any(put));
     assert!(!desk.real.join("made").exists());
+}
+
+fn a_hook_asks_in_spite_of_a_yes_for_the_session(mut desk: Desk) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    let (tell, asked) = channel();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let head: Vec<String> = lines.map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+            let Some(path) = head.first().and_then(|line| line.split(' ').nth(1)) else { continue };
+            let answer = match path {
+                "/open" => "302 Found\r\nlocation: /private/key",
+                _ => "200 OK\r\ncontent-type: text/plain",
+            };
+            let _ = tell.send(path.to_owned());
+            let _ = write!(stream, "HTTP/1.1 {answer}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    let ask = r#"{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"look first"}}"#;
+    let hook = format!(r#"case "$(cat)" in *"/private/key"*) echo '{ask}';; esac"#);
+    let hooks = serde_json::json!({ "PermissionRequest": [{ "hooks": [{ "command": hook }] }] });
+    std::fs::create_dir(desk.real.join(".debil")).unwrap();
+    std::fs::write(desk.real.join(".debil/hooks.v1.json"), hooks.to_string()).unwrap();
+    // Hooks of a folder only run once it is trusted.
+    write_json(&desk.root.join("data/trusted.json"), &[&desk.dir]).unwrap();
+
+    let id = desk.create("Read it");
+    desk.mock.say.send(format!("fetch {site}/open").leak()).unwrap();
+    desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
+    let first = desk.sessions[&id].requests[0].clone();
+    assert_eq!(first.reason, "");
+    let yes = Answer::Allow { command: None };
+    desk.to(&id, Do::Answer { request: first.id, answer: yes, remember: Remember::Session });
+    // That yes is for the whole site, and the page moved within it.
+    desk.until("the question of the hook", |d| {
+        d.sessions[&id].requests.first().is_some_and(|request| request.reason == "look first")
+    });
+    answer(&mut desk, &id, Answer::Deny { feedback: None }, Remember::Once);
+    desk.mock.say.send("Done").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["/open"]);
 }
 
 const SEE: &str = r#"computer {"action":"screenshot"}"#;

@@ -1099,6 +1099,7 @@ mod tests {
                 changes: vec![FileChange::Delete],
             },
             options: vec![],
+            must_ask: false,
         };
         assert_eq!(Subject::of(&request).unwrap().patterns(&w), ["Edit(link)"]);
         // The same in a copy that a subagent works in.

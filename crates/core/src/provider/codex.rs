@@ -1083,6 +1083,7 @@ impl Codex {
             reason,
             kind,
             options: vec![],
+            must_ask: false,
         };
         // Asked only for the sake of the rules, see `policy`.
         if self.spec.mode == Mode::Bypass
