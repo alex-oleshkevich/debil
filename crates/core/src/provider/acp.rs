@@ -1396,10 +1396,7 @@ impl Acp {
             false => serde_json::to_string_pretty(&tool.input).unwrap_or_default(),
         };
         if matches!(tool.tool, ToolKind::Read | ToolKind::Search) && !paths.is_empty() {
-            let known = |value: &Value| paths.iter().any(|path| *value == **path);
-            let more = besides(&tool.input, |_, value| {
-                known(value) || value.as_array().is_some_and(|all| all.iter().all(known))
-            });
+            let more = besides_files(&tool.input, &paths, &Value::Null, "", &self.spec.cwd);
             if !more.is_empty() {
                 reason = format!("It also asks for {more}");
             }
@@ -1439,7 +1436,7 @@ impl Acp {
                 if paths.is_empty() {
                     reason = format!("{name} did not say which files it wants to change.");
                 }
-                let more = besides_diff(&tool.input, &paths, &call["content"], &tool.diff, &self.spec.cwd);
+                let more = besides_files(&tool.input, &paths, &call["content"], &tool.diff, &self.spec.cwd);
                 if tool.diff.is_empty() {
                     reason = format!("{reason} {name} did not show the change. {more}").trim().into();
                 } else if !more.is_empty() {
@@ -1734,22 +1731,13 @@ fn is_shell(program: &str) -> bool {
     matches!(name, "sh" | "bash" | "zsh" | "dash" | "fish")
 }
 
-/// What a call asks for that its question does not show otherwise.
-fn besides(input: &Value, told: impl Fn(&str, &Value) -> bool) -> String {
-    let Some(all) = input.as_object() else {
-        return listed([(String::new(), input)].into_iter().filter(|_| !input.is_null()));
-    };
-    let all = all.iter().filter(|(key, value)| !is_usual(key, value) && !told(key, value));
-    listed(all.map(|(key, value)| (key.clone(), value)))
-}
-
 /// What says nothing, though agents often send it.
 fn is_usual(key: &str, value: &Value) -> bool {
     value.is_null() || (*value == false && (key.ends_with("background") || key.ends_with("replace_all")))
 }
 
-/// What an edit asks for that neither its files nor its diff show, however deep it is.
-fn besides_diff(input: &Value, paths: &[String], content: &Value, diff: &str, cwd: &Path) -> String {
+/// What a call asks for that neither its files nor its diff show, however deep it is.
+fn besides_files(input: &Value, paths: &[String], content: &Value, diff: &str, cwd: &Path) -> String {
     fn leaves<'a>(name: String, value: &'a Value, all: &mut Vec<(String, &'a Value)>) {
         match value {
             Value::Object(fields) => {
@@ -1763,23 +1751,28 @@ fn besides_diff(input: &Value, paths: &[String], content: &Value, diff: &str, cw
             _ => all.push((name, value)),
         }
     }
-    let parts = content.as_array().into_iter().flatten();
-    let texts: Vec<_> = parts.flat_map(|part| [&part["oldText"], &part["newText"]]).collect();
-    let lines: HashSet<&str> = diff.lines().filter_map(|line| line.get(1..)).collect();
+    let side = |mark: char, other: char| {
+        let lines = diff.lines().filter(|line| !line.starts_with(other));
+        let lines = lines.flat_map(|line| [line.strip_prefix([mark, ' ']).unwrap_or("\0"), "\n"]);
+        std::iter::once("\n").chain(lines).collect::<String>()
+    };
+    let (old, new) = (side('-', '+'), side('+', '-'));
     // Only fields that are known to hold these. Any other one may have the same words by chance.
     let told = |name: &str, value: &Value| {
         let Some(text) = value.as_str() else { return false };
-        let field = name.rsplit('.').next().unwrap_or_default().replace('_', "").to_lowercase();
-        match &*field {
-            "path" | "file" | "filepath" | "filename" | "absolutepath" | "targetfile" => {
-                paths.iter().any(|path| cwd.join(path) == cwd.join(text))
+        let field = name.rsplit('.').next().and_then(|name| name.split('[').next());
+        let field = field.unwrap_or_default().replace('_', "").to_lowercase();
+        let (side, key) = match &*field {
+            "path" | "paths" | "file" | "files" | "filepath" | "filename" | "absolutepath" | "targetfile" => {
+                return paths.iter().any(|path| cwd.join(path) == cwd.join(text));
             }
-            "old" | "oldstr" | "oldstring" | "oldtext" | "new" | "newstr" | "newstring" | "newtext" | "content"
-            | "text" | "filetext" => {
-                texts.contains(&value) || (!text.is_empty() && text.lines().all(|line| lines.contains(line)))
-            }
-            _ => false,
-        }
+            "old" | "oldstr" | "oldstring" | "oldtext" => (&old, "oldText"),
+            "new" | "newstr" | "newstring" | "newtext" | "content" | "text" | "filetext" => (&new, "newText"),
+            _ => return false,
+        };
+        let lines = format!("\n{}\n", text.strip_suffix('\n').unwrap_or(text));
+        content.as_array().is_some_and(|parts| parts.iter().any(|part| part[key] == *value))
+            || (!text.is_empty() && side.contains(&lines))
     };
     let mut all = Vec::new();
     leaves(String::new(), input, &mut all);
@@ -1795,15 +1788,19 @@ fn listed<'a>(all: impl Iterator<Item = (String, &'a Value)>) -> String {
     clipped(&all.join(", "), 1000)
 }
 
+/// What a command asks for beside itself.
 fn besides_command(input: &Value) -> String {
     let command = &input["command"];
     let used = if command.is_string() || command.is_array() { "command" } else { "cmd" };
-    besides(input, |key, value| match key {
+    let told = |key: &str, value: &Value| match key {
         "command" | "cmd" => key == used,
         "cwd" | "description" => value.is_string(),
         "timeout" => value.is_number(),
         _ => false,
-    })
+    };
+    let all = input.as_object().into_iter().flatten();
+    let all = all.filter(|(key, value)| !is_usual(key, value) && !told(key, value));
+    listed(all.map(|(key, value)| (key.clone(), value)))
 }
 
 fn clipped(text: &str, most: usize) -> String {
@@ -1905,16 +1902,7 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
         for part in content {
             match part["type"].as_str() {
                 Some("content") => {
-                    let block = &part["content"];
-                    output.push(
-                        match block["text"]
-                            .as_str()
-                            .or(block["resource"]["text"].as_str())
-                        {
-                            Some(text) => crate::process::strip_ansi(text),
-                            None => format!("[{}]", block["type"].as_str().unwrap_or("content")),
-                        },
-                    );
+                    output.push(crate::process::strip_ansi(&block_text(&part["content"])));
                 }
                 Some("diff") => {
                     let path = display_path(part["path"].as_str().unwrap_or("file"), cwd);
@@ -1940,9 +1928,12 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
     if !failed && !tool.output.is_empty() {
         return;
     }
-    let mut said = raw_texts(raw);
+    let is_silent = update["content"].as_array().is_none_or(Vec::is_empty);
+    let (mut said, rest) = raw_texts(raw);
     if said.is_empty() && !is_blank(raw) {
         said.push(raw.to_string());
+    } else if failed && is_silent && !is_blank(&rest) {
+        said.push(rest.to_string());
     }
     for text in said {
         if tool.output.is_empty() {
@@ -1966,17 +1957,39 @@ fn is_blank(value: &Value) -> bool {
 }
 
 /// Each agent puts the result of a call in places of its own. All of them count: what one
-/// leaves empty or uses for progress, another one may use for the error.
-fn raw_texts(raw: &Value) -> Vec<String> {
-    let text = [raw, &raw["output"], &raw["stdout"], &raw["output"]["OkayOutput"]];
-    let blocks = [&raw["content"], &raw["result"]["content"]];
-    let why = [&raw["error"], &raw["error"]["message"], &raw["stderr"]];
-    let words = |places: Vec<&Value>| -> Vec<String> {
-        places.into_iter().filter_map(Value::as_str).map(String::from).collect()
-    };
-    let blocks = blocks.into_iter().map(super::claude::content_text);
-    let all = words(text.into()).into_iter().chain(blocks).chain(words(why.into()));
-    all.map(|text| crate::process::strip_ansi(&text)).filter(|text| !text.trim().is_empty()).collect()
+/// leaves empty or uses for progress, another one may use for the error. Also returns the rest.
+fn raw_texts(raw: &Value) -> (Vec<String>, Value) {
+    let (mut said, mut rest) = (Vec::new(), raw.clone());
+    let places = ["", "/output", "/output/OkayOutput", "/stdout", "/content", "/result/content"];
+    for place in places.into_iter().chain(["/error", "/error/message", "/stderr"]) {
+        let Some(value) = rest.pointer_mut(place) else { continue };
+        let text = match value {
+            Value::String(text) => std::mem::take(text),
+            Value::Array(blocks) if place.ends_with("content") => {
+                let texts: Vec<_> = blocks.iter().map(block_text).collect();
+                texts.join("\n")
+            }
+            _ => continue,
+        };
+        *value = Value::Null;
+        said.push(crate::process::strip_ansi(&text));
+    }
+    for flag in ["/isError", "/result/isError"] {
+        if let Some(value) = rest.pointer_mut(flag) {
+            *value = Value::Null;
+        }
+    }
+    said.retain(|text| !text.trim().is_empty());
+    (said, rest)
+}
+
+fn block_text(block: &Value) -> String {
+    let is_data = block["data"].is_string() || block["resource"]["blob"].is_string();
+    match block["text"].as_str().or(block["resource"]["text"].as_str()) {
+        Some(text) => text.into(),
+        None if is_data => format!("[{}]", block["type"].as_str().unwrap_or("content")),
+        None => block.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -2116,6 +2129,11 @@ mod tests {
             assert_eq!(end("", update), failed("Working\nno"));
         }
         assert_eq!(end("", raw(json!({ "reason": "no" }))), failed(r#"{"reason":"no"}"#));
+        let partly = raw(json!({ "reason": "no", "stdout": "Working" }));
+        assert_eq!(end("", partly), failed("Working\n{\"reason\":\"no\",\"stdout\":null}"));
+        let link = json!({ "type": "resource_link", "uri": "file:///report" });
+        let done = json!({ "status": "completed", "rawOutput": { "content": [link] } });
+        assert_eq!(end("", done).1, link.to_string());
         let log = json!([{ "type": "resource", "resource": { "uri": "file:///log", "text": "denied" } }]);
         assert_eq!(end("", raw(json!({ "content": log }))), failed("denied"));
         for (raw, text) in [
@@ -2132,12 +2150,16 @@ mod tests {
     fn a_question_tells_what_the_diff_of_an_edit_does_not() {
         let content = json!([{ "type": "diff", "path": "a", "oldText": "one", "newText": "two" }]);
         let paths = ["/w/a".to_owned()];
-        let more = |input: Value| besides_diff(&input, &paths, &content, "-one\n+two\n same\n", Path::new("/w"));
+        let more = |input: Value| besides_files(&input, &paths, &content, "-one\n+two\n same\n", Path::new("/w"));
         let plain = json!({ "file_path": "a", "old": "one", "new": "two\nsame", "replace_all": false });
         assert_eq!(more(plain), "");
         let odd = json!({ "path": "/w/a", "edits": [{ "old": "one", "new": "two", "replace_all": true }] });
         assert_eq!(more(odd), "edits[0].replace_all: true");
         assert_eq!(more(json!({ "path": "/etc/b" })), r#"path: "/etc/b""#);
+        assert_eq!(more(json!({ "new": "two\ntwo" })), r#"new: "two\ntwo""#);
+        assert_eq!(more(json!({ "old": "two" })), r#"old: "two""#);
+        let search = json!({ "paths": ["src"], "query": "src" });
+        assert_eq!(besides_files(&search, &["src".into()], &Value::Null, "", Path::new("/w")), r#"query: "src""#);
         assert_eq!(more(json!({ "mode": "two", "path": "two" })), r#"mode: "two", path: "two""#);
         assert_eq!(more(json!({ "new": "" })), r#"new: """#);
         let long = more(json!({ "a": "x".repeat(900), "b": "y".repeat(900), "c": "z".repeat(900), "replace_all": true }));
@@ -2152,8 +2174,6 @@ mod tests {
         let odd = json!({ "command": { "run": "rm x" }, "cmd": "ls", "cwd": ["/"], "timeout": 5 });
         assert_eq!(besides_command(&odd), r#"command: {"run":"rm x"}, cwd: ["/"]"#);
         assert_eq!(command_text(&json!({ "command": ["ls", { "and": "rm x" }], "cmd": "ls" })), None);
-        assert_eq!(besides(&json!(["a", ""]), |_, _| true), r#"["a",""]"#);
-        assert_eq!(besides(&json!({ "text": "" }), |_, _| false), r#"text: """#);
         assert!(clipped(&"ж".repeat(301), 300).ends_with("ж… and more"));
         let command = |words: Value| command_text(&json!({ "command": words })).unwrap();
         assert_eq!(command(json!(["/bin/bash", "-lc", "git push"])), "git push");
