@@ -1439,14 +1439,11 @@ impl Acp {
                 if paths.is_empty() {
                     reason = format!("{name} did not say which files it wants to change.");
                 }
+                let more = besides_diff(&tool.input, &paths, &call["content"], &tool.diff, &self.spec.cwd);
                 if tool.diff.is_empty() {
-                    let raw = whole(&tool.input);
-                    reason = format!("{reason} {name} did not show the change. {raw}").trim().into();
-                } else {
-                    let more = besides_diff(&tool.input, &paths, &call["content"], &tool.diff, &self.spec.cwd);
-                    if !more.is_empty() {
-                        reason = format!("{reason} It also asks for {more}").trim().into();
-                    }
+                    reason = format!("{reason} {name} did not show the change. {more}").trim().into();
+                } else if !more.is_empty() {
+                    reason = format!("{reason} It also asks for {more}").trim().into();
                 }
                 RequestKind::Edit {
                     paths,
@@ -1740,13 +1737,10 @@ fn is_shell(program: &str) -> bool {
 /// What a call asks for that its question does not show otherwise.
 fn besides(input: &Value, told: impl Fn(&str, &Value) -> bool) -> String {
     let Some(all) = input.as_object() else {
-        return whole(input);
+        return listed([(String::new(), input)].into_iter().filter(|_| !input.is_null()));
     };
-    let all = all.iter().filter(|(key, value)| {
-        !is_usual(key, value) && !told(key, value)
-    });
-    let all: Vec<_> = all.map(|(key, value)| format!("{key}: {value}")).collect();
-    clipped(&all.join(", "), 500)
+    let all = all.iter().filter(|(key, value)| !is_usual(key, value) && !told(key, value));
+    listed(all.map(|(key, value)| (key.clone(), value)))
 }
 
 /// What says nothing, though agents often send it.
@@ -1776,20 +1770,20 @@ fn besides_diff(input: &Value, paths: &[String], content: &Value, diff: &str, cw
         let Some(text) = value.as_str() else { return false };
         paths.iter().any(|path| cwd.join(path) == cwd.join(text))
             || texts.contains(&value)
-            || text.lines().all(|line| lines.contains(line))
+            || (!text.is_empty() && text.lines().all(|line| lines.contains(line)))
     };
     let mut all = Vec::new();
     leaves(String::new(), input, &mut all);
-    let all = all.into_iter().filter(|(name, value)| !is_usual(name, value) && !told(value));
-    let all: Vec<_> = all.map(|(name, value)| format!("{name}: {value}")).collect();
-    clipped(&all.join(", "), 500)
+    listed(all.into_iter().filter(|(name, value)| !is_usual(name, value) && !told(value)))
 }
 
-fn whole(input: &Value) -> String {
-    match input {
-        Value::Null => String::new(),
-        input => clipped(&input.to_string(), 500),
-    }
+/// A long text comes last and is cut, so that it hides no flag beside it.
+fn listed<'a>(all: impl Iterator<Item = (String, &'a Value)>) -> String {
+    let all = all.map(|(name, value)| if name.is_empty() { value.to_string() } else { format!("{name}: {value}") });
+    let mut all: Vec<_> = all.map(|text| (text.len() > 100, clipped(&text, 300))).collect();
+    all.sort_by_key(|(is_long, _)| *is_long);
+    let all: Vec<_> = all.into_iter().map(|(_, text)| text).collect();
+    clipped(&all.join(", "), 1000)
 }
 
 fn besides_command(input: &Value) -> String {
@@ -2118,6 +2112,9 @@ mod tests {
         assert_eq!(more(odd), "edits[0].replace_all: true");
         assert_eq!(more(json!({ "path": "/etc/b" })), r#"path: "/etc/b""#);
         assert_eq!(more(json!({ "mode": "everywhere" })), r#"mode: "everywhere""#);
+        assert_eq!(more(json!({ "new": "" })), r#"new: """#);
+        let long = more(json!({ "a": "x".repeat(900), "b": "y".repeat(900), "c": "z".repeat(900), "replace_all": true }));
+        assert!(long.starts_with("replace_all: true, a: ") && long.ends_with("… and more"), "{long}");
     }
 
     #[test]
