@@ -803,6 +803,10 @@ impl Loop {
 
     /// A subagent in the background has finished while there was nothing to do.
     async fn report_turn(&mut self) -> Result<(), Stop> {
+        // The report may bring changes along, which are not those of a person.
+        let notes = crate::runtime::note_files(&self.spec, true);
+        let events = stoppable(&mut self.io, &mut self.waiting, notes).await?;
+        events.into_iter().for_each(|event| self.io.send(event));
         self.prompt_id = Some(uuid::Uuid::new_v4().to_string());
         self.following.clear();
         self.hear().await;

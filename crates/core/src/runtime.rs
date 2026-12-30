@@ -26,12 +26,12 @@ const EXIT_GRACE: Duration = Duration::from_millis(3500);
 const SNAPSHOT: Duration = Duration::from_secs(20);
 
 /// What was noted about the files, once that is done.
-type Notes = Pin<Box<dyn Future<Output = Vec<Event>>>>;
+pub(crate) type Notes = Pin<Box<dyn Future<Output = Vec<Event>> + Send>>;
 
 /// How the folders are now, for going back to it later and for telling what the agent does from
 /// what others did. Says why if it could not be noted. `alone` means that the agent goes on
-/// without a message.
-fn note_files(spec: &SessionSpec, alone: bool) -> Notes {
+/// without a message; then it calls this itself, and changes nothing until it is done.
+pub(crate) fn note_files(spec: &SessionSpec, alone: bool) -> Notes {
     let folders = std::iter::once(&spec.cwd).chain(&spec.extra);
     Box::pin(note_folders(folders.cloned().collect(), spec.session.clone(), alone))
 }
@@ -56,21 +56,12 @@ async fn note_folders(folders: Vec<PathBuf>, owner: String, alone: bool) -> Vec<
         };
         let dir = dir.display();
         let text = match alone {
-            true => format!("The files in {dir} were not noted when the agent went on by itself, so Reject may also take back what you changed before that: {error}"),
+            true => format!("The files in {dir} were not noted when the agent went on by itself, so its changes cannot be told from yours and Reject will refuse them: {error}"),
             false => format!("The files in {dir} were not noted before this message, so they cannot be put back later: {error}"),
         };
         events.push(Event::notice(Level::Warning, text));
     }
     events
-}
-
-/// Waits for what is being noted, if anything is, and passes it on.
-async fn finish(notes: &mut Option<Notes>, events: &UnboundedSender<Event>) {
-    if let Some(notes) = notes.take() {
-        for event in notes.await {
-            let _ = events.send(event);
-        }
-    }
 }
 
 type Job = Box<dyn FnOnce(watch::Receiver<bool>) -> Pin<Box<dyn Future<Output = ()>>> + Send>;
@@ -261,10 +252,6 @@ async fn supervise(
     // While the files are noted, the message waits, and what is sent after it.
     let mut notes: Option<Notes> = None;
     let mut held: Vec<Command> = Vec::new();
-    // An agent that goes on by itself does not wait for it.
-    // ponytail: what it changes in the first moment counts as the work of others, and a Reject
-    // leaves it. Hold its tools back if that ever matters.
-    let mut woken: Option<Notes> = None;
     loop {
         tokio::select! {
             biased;
@@ -277,33 +264,17 @@ async fn supervise(
                     let _ = inner_tx.send(command);
                 }
             }
-            found = async { woken.as_mut().expect("there are some").await }, if woken.is_some() => {
-                woken = None;
-                for event in found {
-                    let _ = events.send(event);
-                }
-            }
             event = event_rx.recv() => match event {
                 Some(Event::Stopped { error }) => {
-                    if !ending {
-                        finish(&mut woken, &events).await;
-                    }
                     let error = if ending { None } else { error };
                     let _ = events.send(Event::Stopped { error });
                     return;
                 }
                 Some(event) => {
                     if matches!(event, Event::TurnStarted) {
-                        if !working && !spec.short {
-                            woken = Some(note_files(&spec, true));
-                        }
                         working = true;
                     }
                     if matches!(event, Event::TurnEnded { .. }) {
-                        // They belong to this turn and not to the next one.
-                        if !ending {
-                            finish(&mut woken, &events).await;
-                        }
                         working = false;
                         if !ending {
                             deadline = None;
@@ -373,8 +344,6 @@ async fn supervise(
                     if matches!(command, Command::Prompt(_)) && !spec.short && notes.is_none() {
                         // Before the agent can change anything.
                         notes = Some(note_files(&spec, false));
-                        // The message came before anybody knew that the agent went on.
-                        woken = None;
                     }
                     if notes.is_some() {
                         held.push(command);

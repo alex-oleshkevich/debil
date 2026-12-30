@@ -100,6 +100,10 @@ fn main() {
             "claude_keeps_requests_of_background_agents",
             claude_keeps_requests_of_background_agents,
         ),
+        (
+            "claude_waits_with_its_tools_until_the_files_are_noted",
+            claude_waits_with_its_tools_until_the_files_are_noted,
+        ),
         ("one_subagent_can_be_stopped", one_subagent_can_be_stopped),
         (
             "codex_subagent_edits_and_network_keep_to_the_rules",
@@ -617,6 +621,41 @@ fn claude_keeps_requests_of_background_agents() {
     while !run.text().contains("late allow") {
         run.next();
     }
+}
+
+fn claude_waits_with_its_tools_until_the_files_are_noted() {
+    let mut run = start(agent(Backend::Claude, "claude"), |_| {});
+    let work = make_repo(&run);
+    // Git reads the file `slow` only once `.git/hold` is gone, and `z.txt` after it. Only the
+    // person's own configuration can do that.
+    git(&work, &["config", "--global", "filter.hold.clean", "while [ -e .git/hold ]; do sleep 0.05; done; cat"]);
+    std::fs::write(work.join(".gitattributes"), "slow filter=hold\n").unwrap();
+    std::fs::write(work.join("slow"), "x").unwrap();
+    run.prompt("wake");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    std::fs::write(work.join(".git/hold"), "").unwrap();
+    std::fs::write(work.join("z.txt"), "person\n").unwrap();
+    std::fs::write(work.join(".git/wake"), "").unwrap();
+    while !matches!(run.next(), Event::TurnStarted) {}
+    let start = Instant::now();
+    while !work.join(".git/asked").exists() {
+        assert!(start.elapsed() < Duration::from_secs(15), "it did not ask");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Time enough to write, if nothing held it back.
+    std::thread::sleep(Duration::from_millis(500));
+    let early = std::fs::read_to_string(work.join("z.txt")).unwrap();
+    std::fs::remove_file(work.join(".git/hold")).unwrap();
+    assert_eq!(early, "person\n");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(std::fs::read_to_string(work.join("z.txt")).unwrap(), "agent\n");
+    let trees = run.seen.iter().filter_map(|event| match event {
+        Event::Snapshot { tree, .. } => Some(tree.clone()),
+        _ => None,
+    });
+    let trees: Vec<String> = trees.collect();
+    assert_eq!(trees.len(), 2);
+    assert_eq!(git(&work, &["show", &format!("{}:z.txt", trees[1])]), "person\n");
 }
 
 fn claude_starts_over_when_the_session_is_gone() {
@@ -2654,8 +2693,10 @@ fn openai_a_subagent_reports_from_the_background() {
         Event::Snapshot { tree, .. } => Some(git(&work, &["ls-tree", "--name-only", tree])),
         _ => None,
     });
-    let mine: Vec<bool> = trees.map(|files| files.contains("mine.txt")).collect();
+    let trees: Vec<String> = trees.collect();
+    let mine: Vec<bool> = trees.iter().map(|files| files.contains("mine.txt")).collect();
     assert_eq!(mine, [false, true], "what the person did is noted before the agent goes on");
+    assert!(!trees[1].contains("made.txt"), "what the subagent did is not the person's");
     assert_eq!(std::fs::read_to_string(work.join("made.txt")).unwrap(), "from\n");
     let all: Vec<_> = bodies.try_iter().collect();
     let report = heard(&all, "go");
@@ -3130,6 +3171,12 @@ fn fake_claude(lines: Lines) {
             { "type": "content_block_delta", "index": 0, "delta": { "text": text } } }),
         );
     };
+    let done = || {
+        out(
+            json!({ "type": "result", "subtype": "success", "is_error": false, "total_cost_usd": 0.5,
+            "usage": { "input_tokens": 3, "output_tokens": 4 }, "modelUsage": { "x": { "contextWindow": 1000 } } }),
+        )
+    };
     let mode =
         std::env::args().find_map(|a| Some(a.strip_prefix("--permission-mode=")?.to_owned()));
     while let Some(frame) = lines.next() {
@@ -3296,12 +3343,25 @@ fn fake_claude(lines: Lines) {
                     std::thread::sleep(Duration::from_secs(60));
                 }
             }
+            // The turn ends, and later it goes on by itself.
+            "wake" => {
+                delta("asleep");
+                done();
+                while !Path::new(".git/wake").exists() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                delta("awake");
+                out(
+                    json!({ "type": "control_request", "request_id": "w", "request": { "subtype": "hook_callback",
+                    "callback_id": "rules", "input": { "tool_name": "Write", "tool_input": { "file_path": "z.txt", "content": "" } } } }),
+                );
+                std::fs::write(".git/asked", "").unwrap();
+                lines.next().unwrap();
+                std::fs::write("z.txt", "agent\n").unwrap();
+            }
             _ => delta("hello"),
         }
-        out(
-            json!({ "type": "result", "subtype": "success", "is_error": false, "total_cost_usd": 0.5,
-            "usage": { "input_tokens": 3, "output_tokens": 4 }, "modelUsage": { "x": { "contextWindow": 1000 } } }),
-        );
+        done();
     }
 }
 
