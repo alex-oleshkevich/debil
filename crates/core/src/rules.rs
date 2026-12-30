@@ -54,7 +54,11 @@ pub enum Subject {
 
 impl Subject {
     pub fn of(request: &Request) -> Option<Self> {
-        Some(match &request.kind {
+        Self::of_kind(&request.kind)
+    }
+
+    pub fn of_kind(kind: &RequestKind) -> Option<Self> {
+        Some(match kind {
             RequestKind::Command { command, .. } => Subject::Exec(command.clone()),
             RequestKind::Edit { paths, changes, .. } if !paths.is_empty() => {
                 Subject::change(paths, changes)
@@ -648,6 +652,15 @@ pub fn entry(base: &Path, path: &Path) -> PathBuf {
     link.filter(|link| link.is_symlink()).unwrap_or_else(|| resolve(base, path))
 }
 
+/// An error if there is something at the place that `resolve` found, but the system does not get to
+/// it by this path. Without a folder `missing`, nothing is at `missing/../notes.txt`.
+pub fn reaches(base: &Path, path: &Path, place: &Path) -> std::io::Result<()> {
+    if place.symlink_metadata().is_ok() {
+        base.join(path).metadata()?;
+    }
+    Ok(())
+}
+
 /// `left` is how many more links may be followed, as the system counts them: all of a path together.
 fn follow(base: &Path, path: &Path, left: &mut u8) -> Option<PathBuf> {
     let mut full = PathBuf::new();
@@ -980,6 +993,14 @@ mod tests {
             }
         }
         assert!(one(Effect::Deny, "Exec(rm)", "cd x && rm -rf y"));
+        for (rule, command) in [
+            ("Exec(busybox)", "/bin/busybox wget x"),
+            ("Exec(wget)", "/bin/busybox wget x"),
+            ("Exec(ksh)", "cd x && ksh -c 'ls'"),
+            ("Exec(git push*)", "ash -c 'git push'"),
+        ] {
+            assert!(one(Effect::Deny, rule, command), "{rule} {command}");
+        }
         // "This exact command" may end in a star, which then is no wildcard.
         let saved = exec("rm -rf dist/*").patterns(w);
         assert!(one(Effect::Allow, &saved[0], "rm -rf dist/*"));

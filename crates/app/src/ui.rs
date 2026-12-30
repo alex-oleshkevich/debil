@@ -367,7 +367,8 @@ pub fn is_small(window: &Window) -> bool {
 pub fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        let hidden = matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{00ad}');
+        let hidden = matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{00ad}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{3164}' | '\u{ffa0}' | '\u{e0000}'..='\u{e007f}');
         if hidden || (c.is_control() && c != '\n' && c != '\t') {
             out.push_str(&format!("⟨U+{:04X}⟩", c as u32));
         } else {
@@ -709,6 +710,7 @@ mod tests {
     fn hidden_characters_are_spelled_out() {
         assert_eq!(visible("ls\u{202e}x\n"), "ls⟨U+202E⟩x\n");
         assert_eq!(visible("a\rb\u{1b}[0m"), "a⟨U+000D⟩b⟨U+001B⟩[0m");
+        assert_eq!(visible("a\u{61c}b\u{2028}\u{e0041}"), "a⟨U+061C⟩b⟨U+2028⟩⟨U+E0041⟩");
     }
 
     #[::core::prelude::v1::test]

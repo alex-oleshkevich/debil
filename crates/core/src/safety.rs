@@ -317,6 +317,7 @@ const STARTERS: &[(&str, &[&str])] = &[
     ("timeout", &["-k", "-s", "--kill-after", "--signal"]),
     ("stdbuf", &["-i", "-o", "-e"]),
     ("setsid", &[]),
+    ("busybox", &[]),
     ("time", &["-f", "-o"]),
     (
         "sudo",
@@ -379,15 +380,19 @@ pub fn programs(command: &str) -> Vec<Vec<&str>> {
                 }
             }
             let starts = match name {
-                "sudo" | "doas" => {
+                "sudo" | "doas" | "busybox" => {
                     // Itself worth a look.
                     found.push(words.clone());
                     true
                 }
-                "sh" | "bash" | "zsh" | "dash" | "fish" => {
+                "sh" | "bash" | "zsh" | "dash" | "fish" | "ash" | "ksh" | "mksh" => {
                     let line =
                         |w: &&str| w.starts_with('-') && !w.starts_with("--") && w.ends_with('c');
                     let at = words.iter().take(6).position(line);
+                    if at.is_some() && matches!(name, "ash" | "ksh" | "mksh") {
+                        // A rule may name these.
+                        found.push(words.clone());
+                    }
                     next = at.map_or(0, |at| at + 1);
                     at.is_some()
                 }
@@ -483,7 +488,8 @@ fn sets_variable(command: &str) -> bool {
         })
     };
     const SETTERS: &[&str] = &[
-        "export", "declare", "typeset", "local", "readonly", "sh", "bash", "zsh", "dash", "fish",
+        "export", "declare", "typeset", "local", "readonly", "sh", "bash", "zsh", "dash", "fish", "ash",
+        "ksh", "mksh",
     ];
     parts(command).iter().any(|words| {
         let starts = |word: &&str| {
@@ -799,6 +805,8 @@ mod tests {
             "env -i FOO=1 rm -rf /",
             "ls | xargs -0 rm",
             "bash -lc 'rm x'",
+            "/bin/ash -c 'rm x'",
+            "busybox sh -c 'rm x'",
             "bash -o pipefail -c 'rm x'",
             "if true; then sudo rm -rf x; fi",
             "for f in *; do rm \"$f\"; done",

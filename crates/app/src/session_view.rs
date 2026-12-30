@@ -1652,7 +1652,22 @@ impl SessionView {
                     .into_any_element(),
             ),
         };
-        let buttons = self.request_buttons(&request, editing.is_some(), cx);
+        let mut buttons = self.request_buttons(&request, editing.is_some(), cx);
+        let answers = h_flex().flex_wrap().gap_2();
+        let answers = if request.options.is_empty() {
+            answers.children(buttons)
+        } else {
+            // However many and long they are, the one that refuses stays in sight.
+            let at = request.options.iter().rposition(|choice| !choice.allows);
+            let refusal = at.map(|n| buttons.remove(buttons.len() - request.options.len() + n));
+            let (before, after) = match at {
+                Some(0) => (refusal, None),
+                _ => (None, refusal),
+            };
+            let list = h_flex().id("answers").flex_wrap().gap_2().max_w_full();
+            let list = list.max_h(px(220.)).overflow_y_scroll().children(buttons);
+            answers.children(before).child(list).children(after)
+        };
         card(cx)
             .id("request")
             .role(Role::Group)
@@ -1688,7 +1703,7 @@ impl SessionView {
                 this.child(div().text_color(p.soft).child(visible(&request.reason)))
             })
             .child(body)
-            .child(h_flex().flex_wrap().gap_2().children(buttons))
+            .child(answers)
             .into_any_element()
     }
 
@@ -1743,9 +1758,16 @@ impl SessionView {
             } else {
                 Button::new(name).small().outline()
             };
+            // The agent words these, and in a narrow chat all of it has to be read.
+            let label = visible(&choice.label);
             buttons.push(
                 button
-                    .label(choice.label.clone())
+                    .h_auto()
+                    .min_h(px(24.))
+                    .max_w_full()
+                    .py_0p5()
+                    .accessibility_label(label.clone())
+                    .child(div().min_w_0().whitespace_normal().child(label))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let answer = Answer::Option(option.clone());
                         this.answer(&id, answer, Remember::Once, window, cx)

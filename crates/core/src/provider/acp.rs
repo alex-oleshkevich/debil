@@ -346,6 +346,16 @@ enum About {
     Form { params: Value },
 }
 
+/// A call as far as the agent has told about it.
+#[derive(Clone, Default)]
+struct Call {
+    tool: Tool,
+    /// The agent gave the name, it was not made from the kind.
+    is_named: bool,
+    /// The raw result. That the call failed may come later than the reason for it.
+    result: Value,
+}
+
 /// What a tool call said about itself besides what is shown.
 #[derive(Default)]
 struct Named {
@@ -387,7 +397,7 @@ struct Acp {
     /// Chunks carry no id of their own in most agents; a new run of chunks is a new item.
     chunk: Option<(Channel, String)>,
     chunks: u64,
-    tools: HashMap<String, Tool>,
+    tools: HashMap<String, Call>,
     named: HashMap<String, Named>,
     requests: HashMap<String, Pending>,
     /// Files that were allowed during this turn, and whether for writing, so that nobody is
@@ -897,10 +907,11 @@ impl Acp {
 
     /// Shows how the calls ended that nothing was heard of.
     fn end_tools(&mut self, status: ToolStatus) {
-        for (id, tool) in &mut self.tools {
-            if tool.status == ToolStatus::Running {
-                tool.status = status;
-                let item = Event::item(id, Body::Tool(tool.clone()));
+        for (id, call) in &mut self.tools {
+            if call.tool.status == ToolStatus::Running {
+                call.tool.status = status;
+                tell_result(call, true);
+                let item = Event::item(id, Body::Tool(shown(call)));
                 self.io.send(item);
             }
         }
@@ -1089,11 +1100,11 @@ impl Acp {
                 let Some(id) = update["toolCallId"].as_str() else {
                     return;
                 };
-                let mut tool = self.tools.remove(id).unwrap_or_default();
-                merge_tool(&mut tool, update, &self.spec.cwd);
+                let mut call = self.tools.remove(id).unwrap_or_default();
+                merge_tool(&mut call, update, &self.spec.cwd);
                 self.name(id, update);
-                self.io.send(Event::item(id, Body::Tool(tool.clone())));
-                self.tools.insert(id.into(), tool);
+                self.io.send(Event::item(id, Body::Tool(shown(&call))));
+                self.tools.insert(id.into(), call);
             }
             "plan" => self.plan("", Some(plan_entries(&update["entries"]))),
             "plan_update" => {
@@ -1338,6 +1349,9 @@ impl Acp {
         if effect == Some(Effect::Deny) {
             bail!("a rule set by the user forbids {}", path.display());
         }
+        if write {
+            crate::rules::reaches(&self.spec.cwd, Path::new(named), &path)?;
+        }
         Ok((path, effect))
     }
 
@@ -1348,17 +1362,18 @@ impl Acp {
         }
         let call = &params["toolCall"];
         let item = call["toolCallId"].as_str().map(String::from);
-        let mut tool = item
+        let mut known = item
             .as_ref()
             .and_then(|i| self.tools.get(i))
             .cloned()
             .unwrap_or_default();
-        merge_tool(&mut tool, call, &self.spec.cwd);
+        merge_tool(&mut known, call, &self.spec.cwd);
         if let Some(item) = &item {
             // The request often says more than the call did, such as the command.
-            self.io.send(Event::item(item, Body::Tool(tool.clone())));
-            self.tools.insert(item.clone(), tool.clone());
+            self.io.send(Event::item(item, Body::Tool(shown(&known))));
+            self.tools.insert(item.clone(), known.clone());
         }
+        let tool = known.tool;
         // The request may leave out what the call has already told.
         let key = item.clone().unwrap_or_default();
         self.name(&key, call);
@@ -1375,7 +1390,7 @@ impl Acp {
                 Some((
                     id.into(),
                     o["kind"].as_str().unwrap_or_default().into(),
-                    o["name"].as_str().unwrap_or(id).into(),
+                    clipped(o["name"].as_str().unwrap_or(id), 300),
                 ))
             })
             .collect();
@@ -1389,11 +1404,18 @@ impl Acp {
             true => tool.output.clone(),
             false => serde_json::to_string_pretty(&tool.input).unwrap_or_default(),
         };
+        let raw = detail.clone();
+        if matches!(tool.tool, ToolKind::Read | ToolKind::Search) && !paths.is_empty() {
+            let more = besides_files(&tool.input, &paths, &Value::Null, "", &self.spec.cwd);
+            if !more.is_empty() {
+                reason = format!("It also asks for {more}");
+            }
+        }
         let kind = match tool.tool {
             ToolKind::Execute if command_text(&tool.input).is_none() => {
                 hint = Some(Subject::Exec(tool.title.trim_matches('`').into()));
                 reason = format!(
-                    "{} did not say more about the command.",
+                    "{} did not say clearly which command it wants to run.",
                     self.spec.agent.name
                 );
                 RequestKind::Other {
@@ -1404,19 +1426,31 @@ impl Acp {
                         .into(),
                 }
             }
-            ToolKind::Execute => RequestKind::Command {
-                command: command_text(&tool.input).unwrap_or_default(),
-                cwd: tool.input["cwd"]
-                    .as_str()
-                    .map(String::from)
-                    .unwrap_or_else(|| self.spec.cwd.display().to_string()),
-                editable: false,
-            },
+            ToolKind::Execute => {
+                let more = besides_command(&tool.input);
+                if !more.is_empty() {
+                    reason = format!("It also asks for {more}");
+                }
+                RequestKind::Command {
+                    command: command_text(&tool.input).unwrap_or_default(),
+                    cwd: tool.input["cwd"]
+                        .as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| self.spec.cwd.display().to_string()),
+                    editable: false,
+                }
+            }
             ToolKind::Edit => {
                 let paths = std::mem::take(&mut paths);
+                let name = &self.spec.agent.name;
                 if paths.is_empty() {
-                    let name = &self.spec.agent.name;
                     reason = format!("{name} did not say which files it wants to change.");
+                }
+                let more = besides_files(&tool.input, &paths, &call["content"], &tool.diff, &self.spec.cwd);
+                if tool.diff.is_empty() {
+                    reason = format!("{reason} {name} did not show the change. {more}").trim().into();
+                } else if !more.is_empty() {
+                    reason = format!("{reason} It also asks for {more}").trim().into();
                 }
                 RequestKind::Edit {
                     changes: vec![change; paths.len()],
@@ -1453,15 +1487,43 @@ impl Acp {
                 detail,
             },
         };
+        // A call about files or a page that also has a command: rules about files and pages can
+        // refuse it, but not allow it, and the person sees all of it.
+        let commands = commands_in(&tool.input);
+        let is_verb = |command: &String| EDITOR.contains(&command.as_str());
+        let is_mixed = !matches!(tool.tool, ToolKind::Execute | ToolKind::Other) && !commands.iter().all(is_verb);
+        let own = Subject::of_kind(&kind).filter(|_| is_mixed);
+        let kind = match kind {
+            kind if !is_mixed => kind,
+            // Still an edit, which a session that is read-only refuses. No rule allows one without paths.
+            RequestKind::Edit { paths, diff, .. } => {
+                if !paths.is_empty() {
+                    reason = format!("It is about {}. {reason}", clipped(&paths.join(", "), 1000));
+                }
+                RequestKind::Edit { paths: vec![], diff, changes: vec![] }
+            }
+            kind => {
+                site = None;
+                let about = match kind {
+                    RequestKind::Read { path } => path,
+                    RequestKind::Other { detail, .. } => detail,
+                    _ => String::new(),
+                };
+                let detail = if about.contains(&raw) { about } else { [about, raw].join("\n") };
+                RequestKind::Other { subject: String::new(), detail: detail.trim().into() }
+            }
+        };
         // For several files each counts for itself.
         let each: Vec<_> = (paths.iter())
             .filter(|_| matches!(tool.tool, ToolKind::Read | ToolKind::Search))
             .map(|path| self.effect(&Subject::Read(path.into())))
             .collect();
-        let hinted = hint.and_then(|subject| self.effect(&subject));
-        let ruled = if each.contains(&Some(Effect::Deny)) || hinted == Some(Effect::Deny) {
+        let commands = commands.into_iter().filter(|_| tool.tool == ToolKind::Execute).map(Subject::Exec);
+        let mut hints = hint.into_iter().chain(own).chain(commands);
+        let is_denied = hints.any(|subject| self.effect(&subject) == Some(Effect::Deny));
+        let ruled = if each.contains(&Some(Effect::Deny)) || is_denied {
             Some(Answer::Deny { feedback: None })
-        } else if !each.is_empty() && each.iter().all(|e| *e == Some(Effect::Allow)) {
+        } else if !is_mixed && !each.is_empty() && each.iter().all(|e| *e == Some(Effect::Allow)) {
             Some(Answer::Allow { command: None })
         } else {
             None
@@ -1480,7 +1542,7 @@ impl Acp {
                 format!("Read {}?", display_path(path, &self.spec.cwd))
             }
             _ if tool.tool == ToolKind::Execute => "Run this command?".into(),
-            _ if !paths.is_empty() && tool.tool == ToolKind::Read => "Read these files?".into(),
+            _ if !paths.is_empty() && tool.tool == ToolKind::Read && !is_mixed => "Read these files?".into(),
             _ if let Some(site) = &site => format!("Read a page from {site}?"),
             _ => format!(
                 "Allow {}?",
@@ -1559,18 +1621,18 @@ impl Acp {
                 .any(|o| o.0 == *c && o.1.starts_with("reject"))
         });
         if let Some(item) = tool_call
-            && let Some(tool) = self.tools.get_mut(&item)
+            && let Some(call) = self.tools.get_mut(&item)
         {
             if refused {
-                tool.status = ToolStatus::Declined;
-                self.io.send(Event::item(item, Body::Tool(tool.clone())));
+                call.tool.status = ToolStatus::Declined;
+                self.io.send(Event::item(item, Body::Tool(shown(call))));
             } else {
                 // Who lets a file go away has not agreed to what may be written there.
                 let named = self.named.get(&item);
                 let named = named.filter(|n| n.change != FileChange::Delete);
                 for path in named.map(|n| n.paths.clone()).unwrap_or_default() {
                     let path = crate::rules::resolve(&self.spec.cwd, Path::new(&path));
-                    self.allowed.insert((tool.tool == ToolKind::Edit, path));
+                    self.allowed.insert((call.tool.tool == ToolKind::Edit, path));
                 }
             }
         }
@@ -1687,30 +1749,178 @@ fn safest_first(options: &mut [(String, String, String)]) {
 /// The full command for the approval card. Agents put it in different places.
 fn command_text(input: &Value) -> Option<String> {
     let command = &input["command"];
+    // Which of the two runs, only the agent knows.
+    if !command.is_null() && !input["cmd"].is_null() {
+        return None;
+    }
     if let Some(list) = command.as_array() {
-        let words: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+        // With a word that is no text the question shows the call itself.
+        let words = list.iter().map(Value::as_str).collect::<Option<Vec<&str>>>()?;
         return Some(match words[..] {
-            [_, "-c" | "-lc", script] => script.into(),
+            [shell, "-c" | "-lc", script] if is_shell(shell) => script.into(),
             _ => shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" ")),
         });
     }
     command.as_str().or(input["cmd"].as_str()).map(String::from)
 }
 
-/// `tool_call_update` carries only the fields that changed.
-fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
-    if let Some(kind) = update["kind"].as_str() {
-        (tool.tool, tool.name) = match kind {
-            "read" => (ToolKind::Read, "Read".into()),
-            "edit" | "delete" | "move" => (ToolKind::Edit, "Edit".into()),
-            "search" => (ToolKind::Search, "Search".into()),
-            "execute" => (ToolKind::Execute, "Shell".into()),
-            "fetch" => (ToolKind::Fetch, "Fetch".into()),
-            _ => (ToolKind::Other, "Tool".into()),
-        };
+/// What the editors of agents do is called a command too.
+const EDITOR: &[&str] = &["view", "create", "str_replace", "insert", "undo_edit"];
+
+/// Everything that a call may run. Only good enough to refuse it.
+fn commands_in(input: &Value) -> Vec<String> {
+    let mut all = Vec::new();
+    for command in [&input["command"], &input["cmd"]] {
+        all.extend(command.as_str().map(String::from));
+        let words: Vec<&str> = command.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        // The rules know the usual shells by themselves.
+        if let [_, "-c" | "-lc", script] = words[..] {
+            all.push(script.into());
+        }
+        if !words.is_empty() {
+            all.push(shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" ")));
+        }
     }
-    if let Some(name) = update["name"].as_str() {
+    all
+}
+
+/// One of the system, since a program of the project may have the same name.
+fn is_shell(program: &str) -> bool {
+    let name = program.strip_prefix("/usr").unwrap_or(program);
+    let name = name.strip_prefix("/bin/").unwrap_or(program);
+    matches!(name, "sh" | "bash" | "zsh" | "dash" | "fish")
+}
+
+/// What says nothing, though agents often send it.
+fn is_usual(key: &str, value: &Value) -> bool {
+    value.is_null() || (*value == false && (key.ends_with("background") || key.ends_with("replace_all")))
+}
+
+/// What a call asks for that neither its files nor its diff show, however deep it is.
+fn besides_files(input: &Value, paths: &[String], content: &Value, diff: &str, cwd: &Path) -> String {
+    fn leaves<'a>(name: String, value: &'a Value, all: &mut Vec<(String, &'a Value)>) {
+        match value {
+            Value::Object(fields) => {
+                let dot = if name.is_empty() { "" } else { "." };
+                fields.iter().for_each(|(key, value)| leaves(format!("{name}{dot}{key}"), value, all));
+            }
+            Value::Array(list) => {
+                let list = list.iter().enumerate();
+                list.for_each(|(n, value)| leaves(format!("{name}[{n}]"), value, all));
+            }
+            _ => all.push((name, value)),
+        }
+    }
+    let side = |mark: char, other: char| {
+        let lines = diff.lines().filter(|line| !line.starts_with(other));
+        let lines = lines.flat_map(|line| [line.strip_prefix([mark, ' ']).unwrap_or("\0"), "\n"]);
+        std::iter::once("\n").chain(lines).collect::<String>()
+    };
+    let (old, new) = (side('-', '+'), side('+', '-'));
+    // Only fields that are known to hold these. Any other one may have the same words by chance.
+    let told = |name: &str, value: &Value| {
+        let Some(text) = value.as_str() else { return false };
+        let field = name.rsplit('.').next().and_then(|name| name.split('[').next());
+        let field = field.unwrap_or_default().replace('_', "").to_lowercase();
+        let (side, key) = match &*field {
+            "path" | "paths" | "file" | "files" | "filepath" | "filename" | "absolutepath" | "targetfile" => {
+                return paths.iter().any(|path| cwd.join(path) == cwd.join(text));
+            }
+            "old" | "oldstr" | "oldstring" | "oldtext" => (&old, "oldText"),
+            "new" | "newstr" | "newstring" | "newtext" | "content" | "text" | "filetext" => (&new, "newText"),
+            _ => return false,
+        };
+        let lines = format!("\n{}\n", text.strip_suffix('\n').unwrap_or(text));
+        content.as_array().is_some_and(|parts| parts.iter().any(|part| part[key] == *value))
+            || (!text.is_empty() && side.contains(&lines))
+    };
+    let mut all = Vec::new();
+    leaves(String::new(), input, &mut all);
+    listed(all.into_iter().filter(|(name, value)| !is_usual(name, value) && !told(name, value)))
+}
+
+/// A long text comes last and is cut, so that it hides no flag beside it.
+fn listed<'a>(all: impl Iterator<Item = (String, &'a Value)>) -> String {
+    let all = all.map(|(name, value)| if name.is_empty() { value.to_string() } else { format!("{name}: {value}") });
+    let mut all: Vec<_> = all.map(|text| (text.len() > 100, clipped(&text, 300))).collect();
+    all.sort_by_key(|(is_long, _)| *is_long);
+    let all: Vec<_> = all.into_iter().map(|(_, text)| text).collect();
+    clipped(&all.join(", "), 1000)
+}
+
+/// What a command asks for beside itself.
+fn besides_command(input: &Value) -> String {
+    let told = |key: &str, value: &Value| match key {
+        "command" | "cmd" => true,
+        "cwd" | "description" => value.is_string(),
+        "timeout" => value.is_number(),
+        _ => false,
+    };
+    let all = input.as_object().into_iter().flatten();
+    let all = all.filter(|(key, value)| !is_usual(key, value) && !told(key, value));
+    listed(all.map(|(key, value)| (key.clone(), value)))
+}
+
+fn clipped(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{}… and more", &text[..end]),
+        None => text.into(),
+    }
+}
+
+/// A call of one of our own tools the way the other agents show it. The rest stays as it is.
+/// Only for the row: a model can add to its input what it likes, so a question shows the call itself.
+fn shown(call: &Call) -> Tool {
+    let tool = &call.tool;
+    let input = &tool.input;
+    // A title may be what a model wrote, so a real name comes first.
+    let said = if call.is_named { &tool.name } else { &tool.title };
+    let own = matches!(tool.tool, ToolKind::Other | ToolKind::Execute) && tool.diff.is_empty();
+    let name = crate::bridge::named(said).filter(|_| own);
+    let only = |keys: &[&str]| input.as_object().is_some_and(|o| o.keys().all(|k| keys.contains(&k.as_str())));
+    let (name, args) = if input["server"] == crate::bridge::NAME && only(&["server", "tool", "arguments"]) {
+        (name.filter(|name| input["tool"] == *name), &input["arguments"])
+    } else if tool.tool == ToolKind::Execute {
+        (None, input)
+    } else if input["tool_input"].is_object() && only(&["variant", "tool_name", "tool_input"]) {
+        let inner = input["tool_name"].as_str().and_then(crate::bridge::named);
+        (name.filter(|name| inner == Some(*name)), &input["tool_input"])
+    } else {
+        (name, input)
+    };
+    match name {
+        Some(name) => Tool {
+            status: tool.status,
+            output: tool.output.clone(),
+            ..crate::bridge::card(name, args)
+        },
+        None => tool.clone(),
+    }
+}
+
+/// `tool_call_update` carries only the fields that changed.
+fn merge_tool(call: &mut Call, update: &Value, cwd: &Path) {
+    let Call { tool, is_named, result } = call;
+    if let Some(kind) = update["kind"].as_str() {
+        let (kind, name) = match kind {
+            "read" => (ToolKind::Read, "Read"),
+            "edit" | "delete" | "move" => (ToolKind::Edit, "Edit"),
+            "search" => (ToolKind::Search, "Search"),
+            "execute" => (ToolKind::Execute, "Shell"),
+            "fetch" => (ToolKind::Fetch, "Fetch"),
+            _ => (ToolKind::Other, "Tool"),
+        };
+        tool.tool = kind;
+        if !*is_named {
+            tool.name = name.into();
+        }
+    }
+    // Qwen Code says it only here.
+    let own = update["_meta"]["toolName"].as_str();
+    let own = own.filter(|name| !*is_named && crate::bridge::named(name).is_some());
+    if let Some(name) = update["name"].as_str().or(own) {
         tool.name = name.into();
+        *is_named = true;
     }
     if let Some(title) = update["title"].as_str() {
         // Commands often come as Markdown.
@@ -1752,16 +1962,7 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
         for part in content {
             match part["type"].as_str() {
                 Some("content") => {
-                    let block = &part["content"];
-                    output.push(
-                        match block["text"]
-                            .as_str()
-                            .or(block["resource"]["text"].as_str())
-                        {
-                            Some(text) => crate::process::strip_ansi(text),
-                            None => format!("[{}]", block["type"].as_str().unwrap_or("content")),
-                        },
-                    );
+                    output.push(crate::process::strip_ansi(&block_text(&part["content"])));
                 }
                 Some("diff") => {
                     let path = display_path(part["path"].as_str().unwrap_or("file"), cwd);
@@ -1779,17 +1980,90 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
             tool.diff = diff;
         }
     }
-    if tool.output.is_empty() {
-        match &update["rawOutput"] {
-            Value::Null => {}
-            Value::String(text) => tool.output = crate::process::strip_ansi(text),
-            other => {
-                let text = other["output"].as_str().or(other["stdout"].as_str());
-                tool.output = text
-                    .map(crate::process::strip_ansi)
-                    .unwrap_or_else(|| other.to_string());
-            }
+    if !update["rawOutput"].is_null() {
+        *result = update["rawOutput"].clone();
+    }
+    tell_result(call, update["content"].as_array().is_none_or(Vec::is_empty));
+    if call.tool.status != ToolStatus::Running {
+        // Pictures are large.
+        call.result = Value::Null;
+    }
+}
+
+/// Adds what the raw result says and the output does not. `is_silent` if the agent did not
+/// say with the last news what it wants to be shown.
+fn tell_result(call: &mut Call, is_silent: bool) {
+    let Call { tool, result, .. } = call;
+    let raw = &*result;
+    if tool.status == ToolStatus::Done && (raw["isError"] == true || raw["result"]["isError"] == true) {
+        tool.status = ToolStatus::Failed;
+    }
+    let failed = tool.status == ToolStatus::Failed;
+    if !failed && !tool.output.is_empty() {
+        return;
+    }
+    let (mut said, rest) = raw_texts(raw);
+    let left = if said.is_empty() { raw } else { &rest };
+    if (is_silent || tool.output.is_empty()) && (said.is_empty() || failed) && !is_blank(left) {
+        said.push(left.to_string());
+    }
+    for text in said {
+        if tool.output.is_empty() {
+            tool.output = text;
+        } else if !format!("\n{}\n", tool.output).contains(&format!("\n{}\n", text.trim())) {
+            tool.output = format!("{}\n{text}", tool.output);
         }
+    }
+}
+
+/// Such as no output and the exit code 0.
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(_) | Value::Number(_) => false,
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(list) => list.iter().all(is_blank),
+        Value::Object(fields) => fields.iter().all(|(key, value)| match key.as_str() {
+            "exit_code" | "exitCode" if *value == 0 => true,
+            "isError" if *value == false => true,
+            _ => is_blank(value),
+        }),
+    }
+}
+
+/// Each agent puts the result of a call in places of its own. All of them count: what one
+/// leaves empty or uses for progress, another one may use for the error. Also returns the rest.
+fn raw_texts(raw: &Value) -> (Vec<String>, Value) {
+    let (mut said, mut rest) = (Vec::new(), raw.clone());
+    let places = ["", "/output", "/output/OkayOutput", "/stdout", "/content", "/result/content"];
+    for place in places.into_iter().chain(["/error", "/error/message", "/stderr"]) {
+        let Some(value) = rest.pointer_mut(place) else { continue };
+        let text = match value {
+            Value::String(text) => std::mem::take(text),
+            Value::Array(blocks) if place.ends_with("content") => {
+                let texts: Vec<_> = blocks.iter().map(block_text).collect();
+                texts.join("\n")
+            }
+            _ => continue,
+        };
+        *value = Value::Null;
+        said.push(crate::process::strip_ansi(&text));
+    }
+    for flag in ["/isError", "/result/isError"] {
+        if let Some(value) = rest.pointer_mut(flag) {
+            *value = Value::Null;
+        }
+    }
+    said.retain(|text| !text.trim().is_empty());
+    (said, rest)
+}
+
+fn block_text(block: &Value) -> String {
+    let is_data = block["data"].is_string() || block["resource"]["blob"].is_string();
+    match block["text"].as_str().or(block["resource"]["text"].as_str()) {
+        Some(text) => text.into(),
+        None if is_data => format!("[{}]", block["type"].as_str().unwrap_or("content")),
+        None => block.to_string(),
     }
 }
 
@@ -1820,9 +2094,9 @@ mod tests {
     #[test]
     fn a_title_does_not_repeat_the_tool_name() {
         let title = |update: Value| {
-            let mut tool = Tool::default();
-            merge_tool(&mut tool, &update, Path::new("/w"));
-            tool.title
+            let mut called = Call::default();
+            merge_tool(&mut called, &update, Path::new("/w"));
+            called.tool.title
         };
         assert_eq!(
             title(
@@ -1838,5 +2112,177 @@ mod tests {
             title(json!({ "kind": "edit", "title": "Editing a.rs" })),
             "Editing a.rs"
         );
+    }
+
+    #[test]
+    fn our_own_tools_say_what_they_do_whatever_an_agent_calls_them() {
+        let args = json!({ "action": "keys", "keys": ["j"] });
+        let calls = [
+            json!({ "name": "mcp__debil__terminal_app", "title": "debil: terminal_app", "rawInput": args }),
+            json!({ "kind": "other", "title": "debil_terminal_app", "rawInput": args }),
+            json!({ "kind": "other", "title": "terminal_app (debil MCP Server): {}", "rawInput": args,
+                "_meta": { "toolName": "mcp__debil__terminal_app" } }),
+            json!({ "kind": "other", "title": "debil__terminal_app",
+                "rawInput": { "tool_name": "debil__terminal_app", "tool_input": args } }),
+            json!({ "kind": "execute", "title": "debil: terminal_app",
+                "rawInput": { "server": "debil", "tool": "terminal_app", "arguments": args } }),
+        ];
+        for call in calls {
+            let mut called = Call::default();
+            merge_tool(&mut called, &call, Path::new("/w"));
+            let end = json!({ "status": "completed", "rawOutput": { "result": { "content": [{ "type": "text", "text": "Runs" }] } } });
+            merge_tool(&mut called, &end, Path::new("/w"));
+            let tool = shown(&called);
+            assert_eq!((tool.title.as_str(), tool.tool), ("Press j", ToolKind::Other), "{call}");
+            assert_eq!((tool.output.as_str(), tool.status), ("Runs", ToolStatus::Done), "{call}");
+        }
+        for call in [
+            json!({ "kind": "execute", "title": "debil_terminal_app", "rawInput": { "command": "debil_terminal_app" } }),
+            json!({ "kind": "other", "title": "git_terminal_app", "rawInput": args }),
+            json!({ "kind": "execute", "title": "rm -r x", "rawInput": {
+                "command": "rm -r x", "server": "debil", "tool": "terminal_app", "arguments": args } }),
+            json!({ "kind": "execute", "title": "rm -r x", "rawInput": {
+                "server": "debil", "tool": "terminal_app", "arguments": args } }),
+            json!({ "kind": "edit", "title": "debil_terminal_app", "rawInput": args }),
+            json!({ "kind": "other", "title": "debil_terminal_app", "rawInput": args,
+                "content": [{ "type": "diff", "path": "/w/a", "oldText": "a", "newText": "b" }] }),
+            json!({ "name": "Send", "title": "debil_terminal_app", "rawInput": args,
+                "_meta": { "toolName": "mcp__debil__terminal_app" } }),
+            json!({ "kind": "other", "title": "debil_terminal_app",
+                "rawInput": { "tool_name": "send_mail", "tool_input": args } }),
+        ] {
+            let mut called = Call::default();
+            merge_tool(&mut called, &call, Path::new("/w"));
+            assert_eq!(shown(&called).title, call["title"].as_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_call_keeps_the_name_it_came_with() {
+        let args = json!({ "action": "keys", "keys": ["j"] });
+        let mut called = Call::default();
+        for update in [
+            json!({ "name": "Read", "title": "debil_terminal_app", "rawInput": args }),
+            json!({ "kind": "other", "status": "completed" }),
+            json!({ "_meta": { "toolName": "mcp__debil__terminal_app" } }),
+        ] {
+            merge_tool(&mut called, &update, Path::new("/w"));
+            assert_eq!((&*called.tool.name, &*shown(&called).title), ("Read", "debil_terminal_app"));
+        }
+    }
+
+    #[test]
+    fn a_failed_call_says_why() {
+        let end = |before: &str, update: Value| {
+            let tool = Tool { output: before.into(), ..Tool::default() };
+            let mut called = Call { tool, ..Call::default() };
+            merge_tool(&mut called, &update, Path::new("/w"));
+            (called.tool.status, called.tool.output)
+        };
+        let failed = |text: &str| (ToolStatus::Failed, text.to_owned());
+        let raw = |raw: Value| json!({ "status": "failed", "rawOutput": raw });
+        assert_eq!(end("Working", raw(json!("No such file"))), failed("Working\nNo such file"));
+        assert_eq!(end("Working", json!({ "status": "failed" })), failed("Working"));
+        assert_eq!(end("", raw(json!({ "content": [], "error": "gone" }))), failed("gone"));
+        assert_eq!(end("", raw(json!({ "stdout": "one", "stderr": "two" }))), failed("one\ntwo"));
+        let said = |text: &str| json!([{ "type": "content", "content": { "type": "text", "text": text } }]);
+        let both = |text: &str| json!({ "status": "failed", "content": said(text), "rawOutput": { "stderr": "denied\n" } });
+        assert_eq!(end("", both("Working")), failed("Working\ndenied\n"));
+        assert_eq!(end("", both("It was denied")), failed("It was denied\ndenied\n"));
+        assert_eq!(end("", both("It was\ndenied")), failed("It was\ndenied"));
+        let wrong = json!({ "result": { "isError": true, "content": [{ "type": "text", "text": "no" }] } });
+        assert_eq!(end("", json!({ "status": "completed", "rawOutput": wrong })), failed("no"));
+        let late = json!({ "status": "completed", "content": said("Working"), "rawOutput": wrong });
+        assert_eq!(end("", late), failed("Working\nno"));
+        let no = json!([{ "type": "text", "text": "no" }]);
+        for raw in [
+            json!({ "content": [], "result": { "isError": true, "content": no } }),
+            json!({ "output": "", "stdout": "Working", "content": no }),
+            json!({ "output": "Working", "error": { "message": "no" } }),
+            json!({ "content": no, "error": "", "stderr": "" }),
+        ] {
+            let update = json!({ "status": "failed", "content": said("Working"), "rawOutput": raw });
+            assert_eq!(end("", update), failed("Working\nno"));
+        }
+        let told = json!({ "status": "failed", "content": said("denied"), "rawOutput": { "exitCode": 1 } });
+        assert_eq!(end("", told), failed("denied"));
+        assert_eq!(end("", raw(json!({ "reason": "no" }))), failed(r#"{"reason":"no"}"#));
+        let partly = raw(json!({ "reason": "no", "stdout": "Working" }));
+        assert_eq!(end("", partly), failed("Working\n{\"reason\":\"no\",\"stdout\":null}"));
+        let mut called = Call::default();
+        for update in [
+            json!({ "rawOutput": { "reason": "no", "stdout": "Working" } }),
+            json!({ "status": "in_progress" }),
+            json!({ "status": "failed" }),
+        ] {
+            merge_tool(&mut called, &update, Path::new("/w"));
+        }
+        assert_eq!((called.tool.status, called.tool.output), failed("Working\n{\"reason\":\"no\",\"stdout\":null}"));
+        let mut called = Call::default();
+        let result = json!({ "content": no, "isError": true, "reason": "timeout" });
+        merge_tool(&mut called, &json!({ "rawOutput": result }), Path::new("/w"));
+        called.tool.status = ToolStatus::Done;
+        tell_result(&mut called, true);
+        assert_eq!(called.tool.status, ToolStatus::Failed);
+        assert!(called.tool.output.contains(r#""reason":"timeout""#));
+        let link = json!({ "type": "resource_link", "uri": "file:///report" });
+        let done = json!({ "status": "completed", "rawOutput": { "content": [link] } });
+        assert_eq!(end("", done).1, link.to_string());
+        let log = json!([{ "type": "resource", "resource": { "uri": "file:///log", "text": "denied" } }]);
+        assert_eq!(end("", raw(json!({ "content": log }))), failed("denied"));
+        for (raw, text) in [
+            (json!({ "output": "", "exit_code": 0, "isError": false }), ""),
+            (json!({ "count": 0 }), r#"{"count":0}"#),
+            (json!({ "exists": false }), r#"{"exists":false}"#),
+            (json!(["one", "two"]), r#"["one","two"]"#),
+            (json!({ "content": [], "count": 42 }), r#"{"content":[],"count":42}"#),
+        ] {
+            let done = json!({ "status": "completed", "rawOutput": raw });
+            assert_eq!(end("", done), (ToolStatus::Done, text.to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_question_tells_what_the_diff_of_an_edit_does_not() {
+        let content = json!([{ "type": "diff", "path": "a", "oldText": "one", "newText": "two" }]);
+        let paths = ["/w/a".to_owned()];
+        let more = |input: Value| besides_files(&input, &paths, &content, "-one\n+two\n same\n", Path::new("/w"));
+        let plain = json!({ "file_path": "a", "old": "one", "new": "two\nsame", "replace_all": false });
+        assert_eq!(more(plain), "");
+        let odd = json!({ "path": "/w/a", "edits": [{ "old": "one", "new": "two", "replace_all": true }] });
+        assert_eq!(more(odd), "edits[0].replace_all: true");
+        assert_eq!(more(json!({ "path": "/etc/b" })), r#"path: "/etc/b""#);
+        assert_eq!(more(json!({ "new": "two\ntwo" })), r#"new: "two\ntwo""#);
+        assert_eq!(more(json!({ "old": "two" })), r#"old: "two""#);
+        let search = json!({ "paths": ["src"], "query": "src" });
+        assert_eq!(besides_files(&search, &["src".into()], &Value::Null, "", Path::new("/w")), r#"query: "src""#);
+        assert_eq!(more(json!({ "mode": "two", "path": "two" })), r#"mode: "two", path: "two""#);
+        assert_eq!(more(json!({ "new": "" })), r#"new: """#);
+        let long = more(json!({ "a": "x".repeat(900), "b": "y".repeat(900), "c": "z".repeat(900), "replace_all": true }));
+        assert!(long.starts_with("replace_all: true, a: ") && long.ends_with("… and more"), "{long}");
+    }
+
+    #[test]
+    fn a_question_hides_no_part_of_a_command() {
+        let input = json!({ "command": "ls", "cwd": ["/"], "description": "Lists", "env": { "A": "1" },
+            "is_background": false, "sandbox": false, "timeout": 5 });
+        assert_eq!(besides_command(&input), r#"cwd: ["/"], env: {"A":"1"}, sandbox: false"#);
+        for odd in [
+            json!({ "command": "ls", "cmd": "rm x" }),
+            json!({ "command": { "run": "rm x" }, "cmd": "ls" }),
+            json!({ "command": ["ls", { "and": "rm x" }] }),
+        ] {
+            assert_eq!(command_text(&odd), None);
+        }
+        assert_eq!(
+            commands_in(&json!({ "command": ["xsh", "-c", "git push"], "cmd": "ls" })),
+            ["git push", "xsh -c 'git push'", "ls"]
+        );
+        let search = json!({ "command": ["grep", "-c", "git push", "README.md"] });
+        assert_eq!(commands_in(&search), ["grep -c 'git push' README.md"]);
+        assert!(clipped(&"ж".repeat(301), 300).ends_with("ж… and more"));
+        let command = |words: Value| command_text(&json!({ "command": words })).unwrap();
+        assert_eq!(command(json!(["/bin/bash", "-lc", "git push"])), "git push");
+        assert_eq!(command(json!(["./bash", "-c", "ls"])), "./bash -c ls");
     }
 }

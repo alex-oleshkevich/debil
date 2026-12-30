@@ -110,16 +110,23 @@ pub fn definition() -> Value {
 /// The card for one call of the tool.
 pub fn card(args: &Value) -> Tool {
     let action = args["action"].as_str().unwrap_or_default();
-    let about = match (
-        args["text"].as_str().or(args["key"].as_str()),
-        &args["x"],
-        &args["y"],
-    ) {
-        (Some(text), ..) => text.to_owned(),
-        (None, Value::Number(x), Value::Number(y)) => format!("{x}, {y}"),
-        _ => args["program"].as_str().unwrap_or_default().to_owned(),
+    let word = |key: &str| args[key].as_str().unwrap_or_default().to_owned();
+    let place = |x: &str, y: &str| match (&args[x], &args[y]) {
+        (Value::Number(x), Value::Number(y)) => format!("{x}, {y}"),
+        _ => String::new(),
     };
-    let about = match args["element"].as_u64() {
+    // Only what the action uses: a question that names something else would lie.
+    let about = match action {
+        // A line break presses Enter.
+        "type" => format!("“{}”", word("text").replace(['\n', '\r'], "⏎").replace('\t', "⇥")),
+        "press" => word("key"),
+        "click" | "move" | "scroll" => place("x", "y"),
+        "drag" => format!("{} to {}", place("x", "y"), place("to_x", "to_y")),
+        "read" => word("program"),
+        _ => String::new(),
+    };
+    let element = args["element"].as_u64().filter(|_| matches!(action, "click" | "type" | "scroll"));
+    let about = match element {
         Some(element) => format!("element {element} {about}"),
         None => about,
     };
@@ -402,6 +409,21 @@ mod tests {
         let title = |args| card(&args).title;
         assert_eq!(title(json!({ "action": "click", "element": 3 })), "click element 3");
         assert_eq!(title(json!({ "action": "read", "program": "gedit" })), "read gedit");
+    }
+
+    #[test]
+    fn a_card_tells_what_is_done_and_nothing_else() {
+        let title = |args| card(&args).title;
+        let all = |action: &str| {
+            title(json!({ "action": action, "text": "Escape", "key": "Enter", "program": "gedit",
+                "x": 1, "y": 2, "to_x": 3, "to_y": 4 }))
+        };
+        assert_eq!(all("press"), "press Enter");
+        assert_eq!(all("type"), "type “Escape”");
+        assert_eq!(all("screenshot"), "screenshot");
+        assert_eq!(title(json!({ "action": "type", "text": "ls \n" })), "type “ls ⏎”");
+        assert_eq!(all("click"), "click 1, 2");
+        assert_eq!(all("drag"), "drag 1, 2 to 3, 4");
     }
 
     #[tokio::test]

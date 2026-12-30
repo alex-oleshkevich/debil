@@ -184,6 +184,10 @@ fn main() {
             openai_asks_hooks_where_a_page_moved_to,
         ),
         (
+            "openai_asks_the_person_when_a_hook_wants_that",
+            openai_asks_the_person_when_a_hook_wants_that,
+        ),
+        (
             "openai_question_that_stood_open",
             openai_question_that_stood_open,
         ),
@@ -1020,8 +1024,38 @@ fn acp_titles_allow_nothing() {
     run.allow(&request.id);
     assert_eq!(run.end(), TurnEnd::Completed);
 
+    run.prompt("search with a pattern");
+    let request = run.request();
+    assert!(
+        matches!(&request.kind, RequestKind::Other { detail, .. } if detail.contains("git pull|git push")),
+        "{request:?}"
+    );
+    run.allow(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+
+    run.prompt("read with a command");
+    let request = run.request();
+    assert!(
+        matches!(&request.kind, RequestKind::Other { subject, detail }
+            if subject.is_empty() && detail.contains("rm x") && detail.contains("open.txt")),
+        "{request:?}"
+    );
+    run.allow(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+
+    run.prompt("edit with a command");
+    let request = run.request();
+    assert!(
+        matches!(&request.kind, RequestKind::Edit { paths, .. } if paths.is_empty())
+            && request.reason.contains("open.txt")
+            && request.reason.contains("rm x"),
+        "{request:?}"
+    );
+    run.allow(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+
     // Nobody is asked about these: a rule already says no.
-    for prompt in ["forbidden title", "several files"] {
+    for prompt in ["forbidden title", "forbidden script", "forbidden beside", "forbidden read", "several files"] {
         run.seen.clear();
         run.prompt(prompt);
         assert_eq!(run.end(), TurnEnd::Completed);
@@ -1153,6 +1187,15 @@ fn acp_files_ask_first() {
     run.prompt("read missing.txt");
     assert_eq!(run.end(), TurnEnd::Completed);
     assert!(run.text().ends_with("-32002 -32002 "), "{}", run.text());
+    // What the system does not find is not another file either.
+    write(run.dir.path(), "notes.txt", "mine");
+    let link = run.dir.path().join("work/link");
+    std::os::unix::fs::symlink("missing/../notes.txt", link).unwrap();
+    run.prompt("write link");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(run.text().matches("-32002 ").count(), 4, "{}", run.text());
+    let notes = std::fs::read_to_string(run.dir.path().join("work/notes.txt"));
+    assert_eq!(notes.unwrap(), "mine");
 }
 
 fn acp_sign_in_in_the_middle() {
@@ -2127,6 +2170,15 @@ fn what_agents_delete_is_checked_as_a_link() {
         run.deny(&request.id);
         assert_eq!(run.end(), TurnEnd::Completed);
     }
+    // A rule about the link also holds when the call has a command.
+    let mut run = start(agent(Backend::Acp, "acp"), |_| {});
+    let root = run.dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one");
+    std::os::unix::fs::symlink(root.join("work/a.txt"), root.join("link")).unwrap();
+    run.rule(Effect::Deny, &format!("Edit({})", root.join("link").display()));
+    run.prompt("delete with a command");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert!(run.text().contains("picked no"), "{}", run.text());
     // A move writes a file as well, and that one is outside.
     let mut run = start(agent(Backend::Codex, "codex"), |_| {});
     run.prompt("move ../out.txt");
@@ -2230,6 +2282,41 @@ fn openai_asks_hooks_where_a_page_moved_to() {
             assert!(ends(body).1.contains("hands off"), "{event}: {}", ends(body).1);
         }
     }
+}
+
+fn openai_asks_the_person_when_a_hook_wants_that() {
+    let ask = r#"{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"look first"}}"#;
+    let hook = format!(r#"case "$(cat)" in *"/private/key"*) echo '{ask}';; esac"#);
+    let allow = r#"echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#;
+    let (site, asked) = moving_site();
+    let url = json!({ "url": format!("{site}/open") }).to_string();
+    let (agent, _bodies) = server(vec![call("fetch", &url), say("Done")]);
+    let mut run = start(agent, |spec| {
+        let hooks = json!({ "PermissionRequest": [{ "hooks": [{ "command": hook }] }] });
+        write(spec.cwd.parent().unwrap(), ".debil/hooks.v1.json", &hooks.to_string());
+    });
+    run.prompt("go");
+    let request = run.request();
+    assert_eq!(request.reason, "");
+    run.allow(&request.id);
+    // That yes was for the whole site, but the hook wants another one.
+    let request = run.request();
+    assert_eq!(request.reason, "look first");
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["/open"]);
+
+    // A hook that wants a question goes before one that allows.
+    let (agent, _bodies) = server(vec![call("fetch", &format!(r#"{{"url":"{site}/private/key"}}"#)), say("Done")]);
+    let mut run = start(agent, |spec| {
+        let hooks = json!({ "PermissionRequest": [{ "hooks": [{ "command": allow }, { "command": hook }] }] });
+        write(spec.cwd.parent().unwrap(), ".debil/hooks.v1.json", &hooks.to_string());
+    });
+    run.prompt("go");
+    let request = run.request();
+    assert_eq!(request.reason, "look first");
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
 }
 
 fn openai_question_that_stood_open() {
@@ -4027,6 +4114,38 @@ fn fake_acp(lines: Lines) {
                     }
                     "forbidden title" => permission(
                         json!({ "toolCallId": "b", "title": "`git push -f`", "kind": "execute" }),
+                    ),
+                    "forbidden script" => permission(
+                        json!({ "toolCallId": "s", "title": "Work", "kind": "execute",
+                        "rawInput": { "command": ["/bin/ash", "-e", "-c", "git push -f"] } }),
+                    ),
+                    "search with a pattern" => permission(
+                        json!({ "toolCallId": "f", "title": "Work", "kind": "search",
+                        "rawInput": { "command": ["rg", "git pull|git push"] } }),
+                    ),
+                    "forbidden read" => permission(
+                        json!({ "toolCallId": "k", "title": "Work", "kind": "read",
+                        "locations": [{ "path": std::env::current_dir().unwrap().join("secret/key") }],
+                        "rawInput": { "command": "ls" } }),
+                    ),
+                    "edit with a command" => permission(
+                        json!({ "toolCallId": "g", "title": "Work", "kind": "delete",
+                        "locations": [{ "path": std::env::current_dir().unwrap().join("open.txt") }],
+                        "rawInput": { "command": "rm x" } }),
+                    ),
+                    "delete with a command" => permission(
+                        json!({ "toolCallId": "g", "title": "Work", "kind": "delete",
+                        "locations": [{ "path": std::env::current_dir().unwrap().join("../link") }],
+                        "rawInput": { "command": "ls" } }),
+                    ),
+                    "read with a command" => permission(
+                        json!({ "toolCallId": "r", "title": "Work", "kind": "read",
+                        "locations": [{ "path": std::env::current_dir().unwrap().join("open.txt") }],
+                        "rawInput": { "command": "rm x" } }),
+                    ),
+                    "forbidden beside" => permission(
+                        json!({ "toolCallId": "e", "title": "Work", "kind": "execute",
+                        "rawInput": { "command": "ls", "cmd": ["git", "push", 1] } }),
                     ),
                     "fetch" => permission(
                         json!({ "toolCallId": "c", "title": "Fetch", "kind": "fetch",
