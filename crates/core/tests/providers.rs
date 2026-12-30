@@ -166,6 +166,10 @@ fn main() {
             openai_asks_hooks_where_a_page_moved_to,
         ),
         (
+            "openai_asks_the_person_when_a_hook_wants_that",
+            openai_asks_the_person_when_a_hook_wants_that,
+        ),
+        (
             "openai_question_that_stood_open",
             openai_question_that_stood_open,
         ),
@@ -2082,6 +2086,41 @@ fn openai_asks_hooks_where_a_page_moved_to() {
             assert!(ends(body).1.contains("hands off"), "{event}: {}", ends(body).1);
         }
     }
+}
+
+fn openai_asks_the_person_when_a_hook_wants_that() {
+    let ask = r#"{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"look first"}}"#;
+    let hook = format!(r#"case "$(cat)" in *"/private/key"*) echo '{ask}';; esac"#);
+    let allow = r#"echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#;
+    let (site, asked) = moving_site();
+    let url = json!({ "url": format!("{site}/open") }).to_string();
+    let (agent, _bodies) = server(vec![call("fetch", &url), say("Done")]);
+    let mut run = start(agent, |spec| {
+        let hooks = json!({ "PermissionRequest": [{ "hooks": [{ "command": hook }] }] });
+        write(spec.cwd.parent().unwrap(), ".debil/hooks.v1.json", &hooks.to_string());
+    });
+    run.prompt("go");
+    let request = run.request();
+    assert_eq!(request.reason, "");
+    run.allow(&request.id);
+    // That yes was for the whole site, but the hook wants another one.
+    let request = run.request();
+    assert_eq!(request.reason, "look first");
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["/open"]);
+
+    // A hook that wants a question goes before one that allows.
+    let (agent, _bodies) = server(vec![call("fetch", &format!(r#"{{"url":"{site}/private/key"}}"#)), say("Done")]);
+    let mut run = start(agent, |spec| {
+        let hooks = json!({ "PermissionRequest": [{ "hooks": [{ "command": allow }, { "command": hook }] }] });
+        write(spec.cwd.parent().unwrap(), ".debil/hooks.v1.json", &hooks.to_string());
+    });
+    run.prompt("go");
+    let request = run.request();
+    assert_eq!(request.reason, "look first");
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
 }
 
 fn openai_question_that_stood_open() {

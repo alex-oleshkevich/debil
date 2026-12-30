@@ -2298,6 +2298,10 @@ impl Loop {
         if let Some(reason) = verdict.block {
             return Ok(Err(format!("Blocked by a hook: {reason}")));
         }
+        // This goes before all that could let it pass without a question.
+        if let Some(why) = verdict.ask {
+            (rule, told) = (Some(Effect::Ask), why);
+        }
         // The person wants to be asked, whatever a hook thinks.
         if (verdict.approve || need.agreed) && rule.is_none() {
             return Ok(Ok(None));
