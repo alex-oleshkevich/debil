@@ -2309,6 +2309,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn who_puts_files_back_waits_for_the_one_before() {
+        use crate::diff::{parts, split_files};
+        let dir = repo();
+        let p = dir.path();
+        write(p, "a.txt", "old\n");
+        commit_all(p, "first").unwrap();
+        let base = snapshot(p, "test").unwrap();
+        write(p, "a.txt", "new\n");
+        let part = parts(&split_files(&changes(p, None).unwrap())[0].1).remove(0);
+        let put = restore(p, None, None).unwrap();
+        let paths = ["a.txt".to_owned()];
+        let check = |before: &str, after: &str, work: &(dyn Fn() -> Result<Put> + Sync)| {
+            write(p, "a.txt", before);
+            let turn = in_turn(&root(p).unwrap());
+            let held = turn.lock().unwrap();
+            std::thread::scope(|scope| {
+                let other = scope.spawn(move || work().unwrap().count);
+                // The third one who knows of the turn is the other one, once it waits for it.
+                while Arc::strong_count(&turn) < 3 && !other.is_finished() {
+                    std::thread::yield_now();
+                }
+                assert!(!other.is_finished(), "it did not wait");
+                assert_eq!(read(p, "a.txt"), before);
+                drop(held);
+                assert_eq!(other.join().unwrap(), 1);
+            });
+            assert_eq!(read(p, "a.txt"), after);
+        };
+        check("new\n", "old\n", &|| undo_part(p, &part));
+        check("new\n", "old\n", &|| reject(p, Some(&base), &[], &paths));
+        check("new\n", "old\n", &|| restore(p, None, None));
+        check("old\n", "new\n", &|| undo(p, &put.undo));
+    }
+
+    #[test]
     fn parts_that_are_put_back_at_once_all_go() {
         use crate::diff::{parts, split_files};
         let dir = repo();
