@@ -4,7 +4,7 @@ A desktop command center for coding agents, written in Rust with [GPUI](https://
 agents side by side, shows which ones wait for you, and lets you look at what they changed.
 
 It is an independent project.
-What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [docs/GRILLING.md](docs/GRILLING.md).
+What was studied and decided is in [docs/RESEARCH.md](docs/RESEARCH.md) and [docs/history/GRILLING.md](docs/history/GRILLING.md).
 
 ![A session with the agent's changes beside it](docs/screenshots/changes.png)
 
@@ -85,9 +85,7 @@ More pictures: [new session](docs/screenshots/home.png), [a file and the tests](
 | ACP | Agent Client Protocol version 1 over standard input and output | Any ACP agent, from the public registry or your own list |
 | OpenAI-compatible API | `/chat/completions` with streaming and tool calls, and a built-in agent loop | A base URL, a model, and a key if the server wants one |
 
-The request behind this project said "openapi like apis". That was read as OpenAI-compatible APIs, such as
-OpenAI, OpenRouter, Ollama, llama.cpp, vLLM and LM Studio. If OpenAPI documents were meant, see
-[docs/issues/openapi-specs-as-tools.md](docs/issues/openapi-specs-as-tools.md).
+OpenAI-compatible are OpenAI, OpenRouter, Ollama, llama.cpp, vLLM, LM Studio and many more.
 
 The app never downloads agent programs, and signing in is left to each agent: in its own program, or for ACP on its request. Registry agents that come as npm or Python
 packages are started with `npx` or `uvx`, which fetch them. API keys are read from the environment or kept in the
@@ -98,7 +96,7 @@ system keyring.
 | Mode | Claude | Codex | OpenAI-compatible API |
 |---|---|---|---|
 | Code | Edits freely in the folder, asks before most commands | Edits freely in the folder, asks before commands it does not trust | Edits freely in the folder, asks before every command |
-| Smart | Claude's auto mode decides | A second model decides | A small model decides |
+| Smart | Claude's auto mode decides | A second model decides | Commands that only read run, dangerous ones ask you, a small model decides on the rest |
 | Ask | Reads only | Reads only | Reads only |
 | Plan | Reads, then proposes a plan | Reads, then proposes a plan | Reads, then proposes a plan |
 | Bypass | Never asks | Never asks, no sandbox | Asks only to leave the sandbox |
@@ -131,7 +129,7 @@ cargo test                                  # unit tests and all four protocols 
 cargo clippy --all-targets -- -D warnings
 ```
 
-GitHub does both for every change, on Linux (x86_64) and macOS (Apple silicon).
+GitHub does both for every change, on Linux (x86_64).
 
 ## Releases
 
@@ -244,13 +242,13 @@ A new kind of agent is one file in `crates/core/src/provider`, which turns its p
 
 ## Known gaps
 
-What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs/LIVE-TEST.md). Open work is in
-[docs/issues](docs/issues).
+What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs/LIVE-TEST.md). Open work is tracked in Denrei, [docs/issues](docs/issues) keeps older notes, and finished plans are in
+[docs/history](docs/history).
 
 **Not proven**
 
-- Codex with a real model. The test account is out of quota until 27 December 2026, so Codex ran against a mock model server.
-- macOS. GitHub builds it and runs the tests there, but nobody has used the window. See
+- Codex with a real model. It ran against a mock model server.
+- macOS. GitHub builds it for a release, but runs no tests there, and nobody has used the window. See
   [what is known](docs/issues/macos-windows.md). Nothing was compiled for Windows.
 - Remote servers far away or on a slow line, a laptop that sleeps, and arm64. A container on the same computer was used.
 - On Wayland: a click on a notification, dropping files, input methods.
@@ -282,3 +280,7 @@ What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs
   [docs/issues/claude-terms.md](docs/issues/claude-terms.md).
 
 What the original has and this does not is in [docs/issues/left-out-of-the-clone.md](docs/issues/left-out-of-the-clone.md).
+
+## Licence
+
+[BSD 3-Clause](LICENSE).

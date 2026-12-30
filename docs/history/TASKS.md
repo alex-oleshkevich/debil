@@ -17,11 +17,11 @@ was seen working in the real window; tests alone are not enough.
 | 10 | Arena: one task, several agents, keep one result | M | done |
 | 11 | Sandbox for the commands of the API agent | M | done; Linux only |
 | 12 | Tab suggests edits away from the cursor | M | done; with a scripted model |
-| 13 | [Remote servers over ssh](REMOTE.md), first version | L | done; a container and a stand-in, no far server |
+| 13 | [Remote servers over ssh](../REMOTE.md), first version | L | done; a container and a stand-in, no far server |
 | 14 | Language servers in the editor: errors, completions, go to definition, uses, rename, format, quick fixes | L | done; tried with Python, TypeScript 7 and Rust, here and in the container |
 | 15 | Mermaid diagrams and PDF files | M | done |
 | 16 | Dev containers, on top of 13 | M | done; the program `devcontainer` has to be installed |
-| 17 | Computer use | L | done; [Linux](issues/computer-use.md), with a scripted model |
+| 17 | Computer use | L | done; [Linux](../issues/computer-use.md), with a scripted model |
 | 18 | Voice input | M | done; Whisper on this computer, tried in English and Russian with a virtual microphone |
 | 19 | Ready libraries instead of own protocol code | M | done; see below |
 | 20 | [Second plan](PLAN-2.md): prices of models, a limit for the cost | S | done |

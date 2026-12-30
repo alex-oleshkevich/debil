@@ -13,7 +13,10 @@ dependencies:
 
     # Work
     - multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines#2c606141936f1eeef17fa3043a72095b4765b9c2
-    - alex-oleshkevich/skills/plan-precision#255de540f0ab6a59a15b8894f490aad1ea6335a7
+    - alex-oleshkevich/skills/planning#c39c467babfd8a6555f38a8d538396c759506dd5
+    - alex-oleshkevich/skills/spec-precision#c39c467babfd8a6555f38a8d538396c759506dd5
+    - alex-oleshkevich/skills/adversarial-review#c39c467babfd8a6555f38a8d538396c759506dd5
+    - alex-oleshkevich/skills/epic-orchestrator#c39c467babfd8a6555f38a8d538396c759506dd5
 
     # Rust
     - apollographql/skills/skills/rust-best-practices#9dda1397730370aeb8df4ff8f2015c34c86b5003

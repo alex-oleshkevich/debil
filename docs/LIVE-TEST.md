@@ -27,6 +27,22 @@ Grok, Qwen Code, Muse, Codex and Claude ask by themselves before debil asks, so 
 **Not tried:** the new build with real models; OpenCode, which hangs by itself; Antigravity beyond its sign-in; a finished sign-in of an agent; an
 agent over ACP on a server; the window on macOS, where only the tests ran.
 
+## Smart and "Always allow", 29 December 2026
+
+The debug build of GitHub for the common branch, in a container with Ubuntu 24.04 under Xvfb, injected mouse and keyboard, a scripted model that
+also plays the reviewer of Smart, and a small agent over ACP. The folder had a program named `ls` that leaves a file behind when it runs.
+
+| Part | Tried and working | Ways to fail that were tried |
+|---|---|---|
+| Smart | `git status` runs unasked, `./ls` goes to the reviewer and runs only after its "SAFE" | the reviewer cannot be understood or says "ASK": the person is asked |
+| A variable in front | `PATH=bin ls` always asks the person and never the reviewer | rejected: the trap did not run |
+| A page at `[::1]` | "Always allow" is saved, and the next page there is not asked about | the app started again: the rules can be read. Another address still asks |
+| The whole folder | "Always allow" is saved as `Read(**)`, and a file in it is not asked about | `/etc/passwd` still asks |
+
+Found and fixed: the question about the folder itself was "Read ?", and its menu spoke of "this file".
+
+**Not tried in the window:** Smart with a real model, rules for a folder on a server, macOS.
+
 ## The tools on a server, 29 December 2026
 
 Step 4 of [PLAN-3.md](PLAN-3.md). The real window under Xvfb, debug build, injected mouse and keyboard, a scripted model, a real Chromium, and a
@@ -166,7 +182,7 @@ The button "+" beside a line of the diff covers about 5 pixels of the code. It i
 
 ## Second plan, 26 December 2026
 
-The six stages of [PLAN-2.md](PLAN-2.md): the normal way and the ways each can fail, in the real window with screenshots. X11 (Xvfb with a software
+The six stages of [PLAN-2.md](history/PLAN-2.md): the normal way and the ways each can fail, in the real window with screenshots. X11 (Xvfb with a software
 renderer), debug builds; computer use also on GNOME Shell 48 under Wayland, in a container without a graphics card. **The agents were scripted
 models**: this tests the program, not how well a model works. Two other models read the whole change twice before.
 
@@ -342,7 +358,7 @@ list of Quick Review was empty until the model picker had been opened once.
 
 Linux, X11 (Xvfb with a software renderer), release build. Everything went through the real window
 with injected mouse and keyboard input, against a small git repository. The numbered steps are those agreed in
-[GRILLING.md](GRILLING.md).
+[GRILLING.md](history/GRILLING.md).
 
 The app was rebuilt many times on the way, because the test found bugs. At the end the steps were repeated on the last
 two builds, which differ only in when transcript rows are saved and in the label "Stopped". Two parts were seen only on

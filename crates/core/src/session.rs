@@ -842,16 +842,17 @@ impl Session {
         let allowed = allowed(&request, &answer);
         let lasting = remember != Remember::Once;
         for rule in made {
-            match &place {
-                None => self.session_rules.push(rule),
-                Some(place) => {
-                    if let Err(error) = rules.add(place, rule) {
-                        self.push(Event::notice(
-                            Level::Warning,
-                            format!("The rule could not be saved: {error:#}"),
-                        ));
-                    }
-                }
+            let kept = match &place {
+                None => Rule::parse(rule.effect, &rule.pattern)
+                    .map(|rule| self.session_rules.push(rule))
+                    .map_err(anyhow::Error::msg),
+                Some(place) => rules.add(place, rule),
+            };
+            if let Err(error) = kept {
+                self.push(Event::notice(
+                    Level::Warning,
+                    format!("The rule could not be saved: {error:#}"),
+                ));
             }
         }
         if self.commands.is_none() && !self.meta.in_turn {
@@ -2111,6 +2112,27 @@ mod tests {
             &f.rules,
         );
         assert_eq!(f.rules.for_project(&origin).len(), 2);
+    }
+
+    #[test]
+    fn allowing_the_folder_itself_does_not_allow_the_whole_disk() {
+        for remember in [Remember::Session, Remember::Always] {
+            let mut f = fixture();
+            let folder = f.session.meta.cwd.clone();
+            let read = |f: &mut Fixture, id: &str, path: PathBuf| {
+                let Event::Request(mut request) = command(id, "") else {
+                    unreachable!()
+                };
+                let path = path.display().to_string();
+                request.kind = RequestKind::Read { path };
+                f.apply(Event::Request(request))
+            };
+            assert!(read(&mut f, "1", folder.clone()));
+            let allow = Answer::Allow { command: None };
+            f.session.answer("1", allow, remember, &f.store, &f.rules);
+            assert!(!read(&mut f, "2", folder.join("a")));
+            assert!(read(&mut f, "3", "/etc/passwd".into()));
+        }
     }
 
     #[test]
