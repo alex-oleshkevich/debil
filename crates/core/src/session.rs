@@ -130,6 +130,8 @@ pub struct Session {
     granted: Vec<Rule>,
     /// The message the current turn began with, unless the agent began it by itself.
     turn_item: Option<String>,
+    /// What is sent now follows the end of a turn at once.
+    pub(crate) at_once: bool,
     commands: Option<UnboundedSender<Command>>,
     /// In a copy: whether the original has an agent.
     live: bool,
@@ -195,6 +197,7 @@ impl Session {
             plan_written: None,
             granted: vec![],
             turn_item: None,
+            at_once: false,
             commands: None,
             live: false,
             untold: Default::default(),
@@ -530,7 +533,7 @@ impl Session {
         self.begin_turn();
         self.meta.last_end = None;
         self.meta.updated = now();
-        self.meta.begin_turn();
+        self.meta.begin_turn(self.at_once);
         self.interrupting = false;
         self.asks_plan = agent.backend == Backend::Claude;
         self.flush(store);
@@ -1103,7 +1106,7 @@ impl Session {
                 if !self.meta.in_turn {
                     self.meta.in_turn = true;
                     // What a person did since the last turn is not the work of the agent.
-                    self.meta.begin_turn();
+                    self.meta.begin_turn(false);
                     self.turn_item = None;
                     self.begin_turn();
                     self.meta.last_end = None;
@@ -2105,7 +2108,7 @@ mod tests {
         f.session.meta.base = git::head(dir);
         f.session.push(user_item(&"hi".into()));
         f.session.turn_item = Some(f.session.items[0].id.clone());
-        f.session.meta.begin_turn();
+        f.session.meta.begin_turn(false);
         f.apply(noted());
         let first = f.session.meta.snapshots.clone();
         write("agent\n2\n3\n4\n5\n6\n7\n8\n9\n");
@@ -2121,9 +2124,39 @@ mod tests {
         assert_eq!(f.session.meta.turns.list.len(), 2);
         assert_eq!(f.session.meta.snapshots, first, "the message goes back to the same files");
         let base = f.session.meta.base.clone();
-        let others = f.session.meta.others(dir, base.clone());
+        let others = f.session.meta.others(dir, base.clone()).unwrap();
         git::reject(dir, base.as_deref(), &others, &["a.txt".into()]).unwrap();
         assert_eq!(read(), "1\n2\n3\n4\nperson\n6\n7\n8\n9\n");
+    }
+
+    #[test]
+    fn nothing_is_rejected_if_a_moment_between_turns_was_not_noted() {
+        // The first one is what the files were at the end, the second how the agent woke up.
+        for (ended, woke) in [(true, true), (false, true), (true, false)] {
+            let mut f = fixture();
+            let dir = f.session.meta.cwd.clone();
+            let noted = |tree: &str| Event::Snapshot {
+                dir: dir.clone(),
+                tree: tree.into(),
+            };
+            let end = || Event::TurnEnded {
+                end: TurnEnd::Completed,
+            };
+            f.session.meta.begin_turn(false);
+            f.apply(noted("before 1"));
+            f.apply(end());
+            if ended {
+                f.session.meta.end_turn(&dir, "after 1".into());
+            }
+            f.apply(Event::TurnStarted);
+            if woke {
+                f.apply(noted("before 2"));
+            }
+            f.apply(end());
+            f.session.meta.end_turn(&dir, "after 2".into());
+            let others = f.session.meta.others(&dir, Some("base".into()));
+            assert_eq!(others.is_some(), ended && woke, "{ended} {woke}");
+        }
     }
 
     #[test]

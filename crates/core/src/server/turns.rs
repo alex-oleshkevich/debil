@@ -326,7 +326,12 @@ impl Server {
             self.count(id);
         }
         match next {
-            Some(prompt) => self.submit_queued(id, prompt),
+            Some(prompt) => {
+                // Its end is not noted any more, but nobody can have done anything since.
+                self.with(id, |s, _| s.at_once = ended);
+                self.submit_queued(id, prompt);
+                self.with(id, |s, _| s.at_once = false);
+            }
             None if ended => self.say(News::Ended(id.into())),
             None => {}
         }

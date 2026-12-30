@@ -159,18 +159,22 @@ impl ReviewBar {
             return;
         };
         let model = self.model.read(cx);
+        let Some(session) = model.session(&self.id) else {
+            return;
+        };
+        let others = session.meta.others(&file.dir, file.base.clone());
         let problem = match file.base {
             None => Some("It is not known how this folder was when the session began. The Changes tab can go back to the last commit.".to_owned()),
-            Some(_) => model.busy(&self.id, std::slice::from_ref(&file.dir)),
+            Some(_) => {
+                let busy = model.busy(&self.id, std::slice::from_ref(&file.dir));
+                busy.or_else(|| others.is_none().then(|| crate::changes::UNKNOWN.to_owned()))
+            }
         };
         if let Some(text) = problem {
             let text = format!("Nothing was rejected. {text}");
             return (self.model).update(cx, |model, cx| model.message(Level::Warning, text, cx));
         }
-        let Some(session) = model.session(&self.id) else {
-            return;
-        };
-        let others = session.meta.others(&file.dir, file.base.clone());
+        let others = others.unwrap_or_default();
         let name = &file.names[0];
         let mut text = match others.is_empty() {
             true => format!(

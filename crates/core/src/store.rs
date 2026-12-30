@@ -136,6 +136,8 @@ pub struct Turns {
 pub struct Turn {
     pub before: Option<String>,
     pub after: Option<String>,
+    /// It began at the moment the one before it ended, so nobody else did anything in between.
+    pub at_once: bool,
 }
 
 /// Pairs of trees, from one to the other or until now.
@@ -163,23 +165,26 @@ impl Turns {
     }
 
     /// The files before and after everything others did since `base`, the last time until now.
-    fn others(&self, base: Option<String>) -> Spans {
+    /// `None` if that is not known for each time between two turns.
+    fn others(&self, base: Option<String>) -> Option<Spans> {
         let (skip, mut from) = match &self.seen {
             Some((count, tree)) if base.as_ref() == Some(tree) => (*count, base),
             _ => (0, base),
         };
         let mut others = Vec::new();
         if self.list.is_empty() {
-            return others;
+            return Some(others);
         }
         for turn in self.list.iter().skip(skip) {
-            if let (Some(from), Some(to)) = (from.take(), &turn.before) {
-                others.push((from, Some(to.clone())));
+            match (from, &turn.before) {
+                (Some(from), Some(to)) => others.push((from, Some(to.clone()))),
+                _ if turn.at_once => {}
+                _ => return None,
             }
             from = turn.after.clone();
         }
-        others.extend(from.map(|from| (from, None)));
-        others
+        others.push((from?, None));
+        Some(others)
     }
 }
 
@@ -325,8 +330,9 @@ impl SessionMeta {
     }
 
     /// What others changed in a folder while the agent was not at work, since one of the
-    /// trees that changes are compared with.
-    pub fn others(&self, dir: &Path, base: Option<String>) -> Spans {
+    /// trees that changes are compared with. `None` if that is not known, and then nobody can
+    /// tell their changes from those of the agent.
+    pub fn others(&self, dir: &Path, base: Option<String>) -> Option<Spans> {
         match self.extra(dir) {
             Some(extra) => extra.turns.others(base),
             None => self.turns.others(base),
@@ -349,13 +355,17 @@ impl SessionMeta {
         }
     }
 
-    pub fn begin_turn(&mut self) {
+    /// `at_once` if the turn before this one has ended just now.
+    pub fn begin_turn(&mut self, at_once: bool) {
         for dir in self.folders() {
             let (turns, older) = self.turns_mut(&dir);
             if turns.list.is_empty() && older {
                 turns.list.push(Turn::default());
             }
-            turns.list.push(Turn::default());
+            turns.list.push(Turn {
+                at_once,
+                ..Turn::default()
+            });
         }
     }
 
@@ -396,10 +406,11 @@ impl SessionMeta {
         }
     }
 
-    /// The files of a folder before the last turn.
+    /// The files of a folder before the last turn. What is noted first counts, since the agent
+    /// can be at work by the time of a second one.
     pub fn note_before(&mut self, dir: &Path, tree: String) {
         if let Some(turn) = self.turns_mut(dir).0.list.last_mut() {
-            turn.before = Some(tree);
+            turn.before.get_or_insert(tree);
         }
     }
 
@@ -409,7 +420,7 @@ impl SessionMeta {
             Some(extra) => &mut extra.snapshots,
             None => &mut self.snapshots,
         };
-        map.insert(item.into(), tree);
+        map.entry(item.into()).or_insert(tree);
     }
 
     /// How every folder was before a message was sent.
@@ -750,9 +761,9 @@ mod tests {
             base: tree("base"),
             ..SessionMeta::default()
         };
-        assert_eq!(meta.others(dir, tree("base")), []);
+        assert_eq!(meta.others(dir, tree("base")), Some(vec![]));
         for n in 1..4 {
-            meta.begin_turn();
+            meta.begin_turn(false);
             // The second one was not noted.
             if n != 2 {
                 meta.add_snapshot(dir, &n.to_string(), format!("before {n}"));
@@ -760,21 +771,35 @@ mod tests {
             meta.end_turn(dir, format!("after {n}"));
         }
         let others = |meta: &SessionMeta, base: &str| -> Vec<String> {
-            let list = meta.others(dir, tree(base)).into_iter();
+            let list = meta.others(dir, tree(base)).unwrap().into_iter();
             list.map(|(from, to)| format!("{from} - {}", to.unwrap_or("now".into())))
                 .collect()
         };
+        assert_eq!(meta.others(dir, tree("base")), None);
+        let mut whole = meta.clone();
+        whole.turns.list[1].before = tree("before 2");
         assert_eq!(
-            others(&meta, "base"),
+            others(&whole, "base"),
+            ["base - before 1", "after 1 - before 2", "after 2 - before 3", "after 3 - now"]
+        );
+        // The end of the first one was not noted either.
+        whole.turns.list[0].after = None;
+        assert_eq!(whole.others(dir, tree("base")), None);
+        // But if the second one followed at once, nobody can have done anything.
+        whole.turns.list[1].at_once = true;
+        assert_eq!(
+            others(&whole, "base"),
             ["base - before 1", "after 2 - before 3", "after 3 - now"]
         );
+        whole.turns.list[2].after = None;
+        assert_eq!(whole.others(dir, tree("base")), None, "the last end is not noted yet");
         // For the second one it is not known what the agent did.
         assert_eq!(meta.own(dir, tree("base").as_ref()), None);
         meta.seen_all(dir, "seen".into());
         assert_eq!(meta.unseen_base(dir), tree("seen"));
         assert_eq!(meta.own(dir, tree("seen").as_ref()), Some(vec![]));
         let mut later = meta.clone();
-        later.begin_turn();
+        later.begin_turn(false);
         later.add_snapshot(dir, "4", "before 4".into());
         let own = |end: Option<String>| Some(vec![("before 4".to_owned(), end)]);
         assert_eq!(later.own(dir, tree("seen").as_ref()), own(None));
@@ -798,12 +823,13 @@ mod tests {
             (meta.cwd.as_path(), meta.unseen_base(Path::new("/origin"))),
             (Path::new("/origin"), tree("new"))
         );
-        assert!(meta.before("1").is_empty() && meta.others(dir, tree("new")).is_empty());
+        assert!(meta.before("1").is_empty());
+        assert_eq!(meta.others(dir, tree("new")), Some(vec![]));
         // An older version did not note anything, so nobody knows who did what before.
         meta.snapshots.insert("0".into(), "old".into());
-        meta.begin_turn();
+        meta.begin_turn(false);
         meta.end_turn(Path::new("/origin"), "after".into());
-        assert_eq!(others(&meta, "new"), ["after - now"]);
+        assert_eq!(meta.others(Path::new("/origin"), tree("new")), None);
     }
 
     #[test]

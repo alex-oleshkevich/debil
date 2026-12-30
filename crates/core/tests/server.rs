@@ -701,6 +701,11 @@ fn the_queue_goes_on_without_a_window(mut desk: Desk) {
     desk.mock.say.send("3").unwrap();
     desk.until("the end", |d| d.ended(&id) == 1);
     assert_eq!(desk.said(&id), ["> one", "1", "> two", "2", "> 4", "3"]);
+    // Nobody could do anything between those turns, so a Reject still knows whose changes are whose.
+    desk.until("the note of the files", |d| {
+        let meta = &d.sessions[&id].meta;
+        meta.turns.list.len() == 3 && meta.others(&d.dir, meta.base.clone()).is_some()
+    });
     // One is stopped, and the rest waits.
     desk.submit(&id, "five", When::Next);
     desk.submit(&id, "six", When::Next);
