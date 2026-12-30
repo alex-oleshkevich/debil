@@ -346,6 +346,16 @@ enum About {
     Form { params: Value },
 }
 
+/// A call as far as the agent has told about it.
+#[derive(Clone, Default)]
+struct Call {
+    tool: Tool,
+    /// The agent gave the name, it was not made from the kind.
+    is_named: bool,
+    /// The raw result. That the call failed may come later than the reason for it.
+    result: Value,
+}
+
 /// What a tool call said about itself besides what is shown.
 #[derive(Default)]
 struct Named {
@@ -385,7 +395,7 @@ struct Acp {
     /// Chunks carry no id of their own in most agents; a new run of chunks is a new item.
     chunk: Option<(Channel, String)>,
     chunks: u64,
-    tools: HashMap<String, Tool>,
+    tools: HashMap<String, Call>,
     named: HashMap<String, Named>,
     requests: HashMap<String, Pending>,
     /// Files that were allowed during this turn, and whether for writing, so that nobody is
@@ -895,10 +905,10 @@ impl Acp {
 
     /// Shows how the calls ended that nothing was heard of.
     fn end_tools(&mut self, status: ToolStatus) {
-        for (id, tool) in &mut self.tools {
-            if tool.status == ToolStatus::Running {
-                tool.status = status;
-                let item = Event::item(id, Body::Tool(shown(tool)));
+        for (id, call) in &mut self.tools {
+            if call.tool.status == ToolStatus::Running {
+                call.tool.status = status;
+                let item = Event::item(id, Body::Tool(shown(call)));
                 self.io.send(item);
             }
         }
@@ -1087,11 +1097,11 @@ impl Acp {
                 let Some(id) = update["toolCallId"].as_str() else {
                     return;
                 };
-                let mut tool = self.tools.remove(id).unwrap_or_default();
-                merge_tool(&mut tool, update, &self.spec.cwd);
+                let mut call = self.tools.remove(id).unwrap_or_default();
+                merge_tool(&mut call, update, &self.spec.cwd);
                 self.name(id, update);
-                self.io.send(Event::item(id, Body::Tool(shown(&tool))));
-                self.tools.insert(id.into(), tool);
+                self.io.send(Event::item(id, Body::Tool(shown(&call))));
+                self.tools.insert(id.into(), call);
             }
             "plan" => self.plan("", Some(plan_entries(&update["entries"]))),
             "plan_update" => {
@@ -1355,17 +1365,18 @@ impl Acp {
         }
         let call = &params["toolCall"];
         let item = call["toolCallId"].as_str().map(String::from);
-        let mut tool = item
+        let mut known = item
             .as_ref()
             .and_then(|i| self.tools.get(i))
             .cloned()
             .unwrap_or_default();
-        merge_tool(&mut tool, call, &self.spec.cwd);
+        merge_tool(&mut known, call, &self.spec.cwd);
         if let Some(item) = &item {
             // The request often says more than the call did, such as the command.
-            self.io.send(Event::item(item, Body::Tool(shown(&tool))));
-            self.tools.insert(item.clone(), tool.clone());
+            self.io.send(Event::item(item, Body::Tool(shown(&known))));
+            self.tools.insert(item.clone(), known.clone());
         }
+        let tool = known.tool;
         // The request may leave out what the call has already told.
         let key = item.clone().unwrap_or_default();
         self.name(&key, call);
@@ -1581,16 +1592,16 @@ impl Acp {
                 .any(|o| o.0 == *c && o.1.starts_with("reject"))
         });
         if let Some(item) = tool_call
-            && let Some(tool) = self.tools.get_mut(&item)
+            && let Some(call) = self.tools.get_mut(&item)
         {
             if refused {
-                tool.status = ToolStatus::Declined;
-                self.io.send(Event::item(item, Body::Tool(shown(tool))));
+                call.tool.status = ToolStatus::Declined;
+                self.io.send(Event::item(item, Body::Tool(shown(call))));
             } else {
                 let paths = self.named.get(&item).map(|n| n.paths.clone());
                 for path in paths.unwrap_or_default() {
                     let path = crate::rules::resolve(&self.spec.cwd, Path::new(&path));
-                    self.allowed.insert((tool.tool == ToolKind::Edit, path));
+                    self.allowed.insert((call.tool.tool == ToolKind::Edit, path));
                 }
             }
         }
@@ -1812,10 +1823,11 @@ fn clipped(text: &str, most: usize) -> String {
 
 /// A call of one of our own tools the way the other agents show it. The rest stays as it is.
 /// Only for the row: a model can add to its input what it likes, so a question shows the call itself.
-fn shown(tool: &Tool) -> Tool {
+fn shown(call: &Call) -> Tool {
+    let tool = &call.tool;
     let input = &tool.input;
     // A title may be what a model wrote, so a real name comes first.
-    let said = if tool.is_named { &tool.name } else { &tool.title };
+    let said = if call.is_named { &tool.name } else { &tool.title };
     let own = matches!(tool.tool, ToolKind::Other | ToolKind::Execute) && tool.diff.is_empty();
     let name = crate::bridge::named(said).filter(|_| own);
     let only = |keys: &[&str]| input.as_object().is_some_and(|o| o.keys().all(|k| keys.contains(&k.as_str())));
@@ -1835,12 +1847,13 @@ fn shown(tool: &Tool) -> Tool {
             output: tool.output.clone(),
             ..crate::bridge::card(name, args)
         },
-        None => Tool { result: Value::Null, ..tool.clone() },
+        None => tool.clone(),
     }
 }
 
 /// `tool_call_update` carries only the fields that changed.
-fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
+fn merge_tool(call: &mut Call, update: &Value, cwd: &Path) {
+    let Call { tool, is_named, result } = call;
     if let Some(kind) = update["kind"].as_str() {
         let (kind, name) = match kind {
             "read" => (ToolKind::Read, "Read"),
@@ -1851,16 +1864,16 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
             _ => (ToolKind::Other, "Tool"),
         };
         tool.tool = kind;
-        if !tool.is_named {
+        if !*is_named {
             tool.name = name.into();
         }
     }
     // Qwen Code says it only here.
     let own = update["_meta"]["toolName"].as_str();
-    let own = own.filter(|name| !tool.is_named && crate::bridge::named(name).is_some());
+    let own = own.filter(|name| !*is_named && crate::bridge::named(name).is_some());
     if let Some(name) = update["name"].as_str().or(own) {
         tool.name = name.into();
-        tool.is_named = true;
+        *is_named = true;
     }
     if let Some(title) = update["title"].as_str() {
         // Commands often come as Markdown.
@@ -1921,9 +1934,9 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
         }
     }
     if !update["rawOutput"].is_null() {
-        tool.result = update["rawOutput"].clone();
+        *result = update["rawOutput"].clone();
     }
-    let raw = &tool.result;
+    let raw = &*result;
     if tool.status == ToolStatus::Done && (raw["isError"] == true || raw["result"]["isError"] == true) {
         tool.status = ToolStatus::Failed;
     }
@@ -2025,9 +2038,9 @@ mod tests {
     #[test]
     fn a_title_does_not_repeat_the_tool_name() {
         let title = |update: Value| {
-            let mut tool = Tool::default();
-            merge_tool(&mut tool, &update, Path::new("/w"));
-            tool.title
+            let mut called = Call::default();
+            merge_tool(&mut called, &update, Path::new("/w"));
+            called.tool.title
         };
         assert_eq!(
             title(
@@ -2059,11 +2072,11 @@ mod tests {
                 "rawInput": { "server": "debil", "tool": "terminal_app", "arguments": args } }),
         ];
         for call in calls {
-            let mut tool = Tool::default();
-            merge_tool(&mut tool, &call, Path::new("/w"));
+            let mut called = Call::default();
+            merge_tool(&mut called, &call, Path::new("/w"));
             let end = json!({ "status": "completed", "rawOutput": { "result": { "content": [{ "type": "text", "text": "Runs" }] } } });
-            merge_tool(&mut tool, &end, Path::new("/w"));
-            let tool = shown(&tool);
+            merge_tool(&mut called, &end, Path::new("/w"));
+            let tool = shown(&called);
             assert_eq!((tool.title.as_str(), tool.tool), ("Press j", ToolKind::Other), "{call}");
             assert_eq!((tool.output.as_str(), tool.status), ("Runs", ToolStatus::Done), "{call}");
         }
@@ -2082,32 +2095,33 @@ mod tests {
             json!({ "kind": "other", "title": "debil_terminal_app",
                 "rawInput": { "tool_name": "send_mail", "tool_input": args } }),
         ] {
-            let mut tool = Tool::default();
-            merge_tool(&mut tool, &call, Path::new("/w"));
-            assert_eq!(shown(&tool).title, call["title"].as_str().unwrap());
+            let mut called = Call::default();
+            merge_tool(&mut called, &call, Path::new("/w"));
+            assert_eq!(shown(&called).title, call["title"].as_str().unwrap());
         }
     }
 
     #[test]
     fn a_call_keeps_the_name_it_came_with() {
         let args = json!({ "action": "keys", "keys": ["j"] });
-        let mut tool = Tool::default();
+        let mut called = Call::default();
         for update in [
             json!({ "name": "Read", "title": "debil_terminal_app", "rawInput": args }),
             json!({ "kind": "other", "status": "completed" }),
             json!({ "_meta": { "toolName": "mcp__debil__terminal_app" } }),
         ] {
-            merge_tool(&mut tool, &update, Path::new("/w"));
-            assert_eq!((&*tool.name, &*shown(&tool).title), ("Read", "debil_terminal_app"));
+            merge_tool(&mut called, &update, Path::new("/w"));
+            assert_eq!((&*called.tool.name, &*shown(&called).title), ("Read", "debil_terminal_app"));
         }
     }
 
     #[test]
     fn a_failed_call_says_why() {
         let end = |before: &str, update: Value| {
-            let mut tool = Tool { output: before.into(), ..Tool::default() };
-            merge_tool(&mut tool, &update, Path::new("/w"));
-            (tool.status, tool.output)
+            let tool = Tool { output: before.into(), ..Tool::default() };
+            let mut called = Call { tool, ..Call::default() };
+            merge_tool(&mut called, &update, Path::new("/w"));
+            (called.tool.status, called.tool.output)
         };
         let failed = |text: &str| (ToolStatus::Failed, text.to_owned());
         let raw = |raw: Value| json!({ "status": "failed", "rawOutput": raw });
@@ -2137,15 +2151,15 @@ mod tests {
         assert_eq!(end("", raw(json!({ "reason": "no" }))), failed(r#"{"reason":"no"}"#));
         let partly = raw(json!({ "reason": "no", "stdout": "Working" }));
         assert_eq!(end("", partly), failed("Working\n{\"reason\":\"no\",\"stdout\":null}"));
-        let mut tool = Tool::default();
+        let mut called = Call::default();
         for update in [
             json!({ "rawOutput": { "reason": "no", "stdout": "Working" } }),
             json!({ "status": "in_progress" }),
             json!({ "status": "failed" }),
         ] {
-            merge_tool(&mut tool, &update, Path::new("/w"));
+            merge_tool(&mut called, &update, Path::new("/w"));
         }
-        assert_eq!((tool.status, tool.output), failed("Working\n{\"reason\":\"no\",\"stdout\":null}"));
+        assert_eq!((called.tool.status, called.tool.output), failed("Working\n{\"reason\":\"no\",\"stdout\":null}"));
         let link = json!({ "type": "resource_link", "uri": "file:///report" });
         let done = json!({ "status": "completed", "rawOutput": { "content": [link] } });
         assert_eq!(end("", done).1, link.to_string());
