@@ -2643,11 +2643,19 @@ fn openai_a_subagent_reports_from_the_background() {
         }
     }
     let request = request.unwrap();
+    // The person works on between the turns.
+    std::fs::write(work.join("mine.txt"), "mine\n").unwrap();
     assert!(request.reason.contains("general (“CHECK”)"), "{request:?}");
     assert!(!work.join("made.txt").exists());
     run.allow(&request.id);
     assert_eq!(run.end(), TurnEnd::Completed, "it goes on by itself");
     assert!(run.text().ends_with("It says fine"));
+    let trees = run.seen.iter().filter_map(|event| match event {
+        Event::Snapshot { tree, .. } => Some(git(&work, &["ls-tree", "--name-only", tree])),
+        _ => None,
+    });
+    let mine: Vec<bool> = trees.map(|files| files.contains("mine.txt")).collect();
+    assert_eq!(mine, [false, true], "what the person did is noted before the agent goes on");
     assert_eq!(std::fs::read_to_string(work.join("made.txt")).unwrap(), "from\n");
     let all: Vec<_> = bodies.try_iter().collect();
     let report = heard(&all, "go");

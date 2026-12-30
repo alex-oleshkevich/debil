@@ -128,7 +128,7 @@ pub struct Session {
     plan_written: Option<String>,
     /// Allowed for one request, after the process that asked first was gone.
     granted: Vec<Rule>,
-    /// The message the current turn began with.
+    /// The message the current turn began with, unless the agent began it by itself.
     turn_item: Option<String>,
     commands: Option<UnboundedSender<Command>>,
     /// In a copy: whether the original has an agent.
@@ -1102,6 +1102,9 @@ impl Session {
             Event::TurnStarted => {
                 if !self.meta.in_turn {
                     self.meta.in_turn = true;
+                    // What a person did since the last turn is not the work of the agent.
+                    self.meta.begin_turn();
+                    self.turn_item = None;
                     self.begin_turn();
                     self.meta.last_end = None;
                     self.save_meta(store);
@@ -1114,10 +1117,11 @@ impl Session {
             }
             Event::Snapshot { dir, tree } => {
                 // Not to a message that came in while it was taken.
-                if let Some(item) = self.turn_item.clone() {
-                    self.meta.add_snapshot(&dir, &item, tree);
-                    self.save_meta(store);
+                match self.turn_item.clone() {
+                    Some(item) => self.meta.add_snapshot(&dir, &item, tree),
+                    None => self.meta.note_before(&dir, tree),
                 }
+                self.save_meta(store);
             }
             Event::Request(request) => {
                 if let RequestKind::Plan { text } = &request.kind {
@@ -2077,6 +2081,49 @@ mod tests {
         };
         f.apply(Event::Request(request));
         assert_eq!(f.session.plan_text().unwrap(), "# Plan\n1. a\n");
+    }
+
+    #[test]
+    fn what_a_person_did_before_the_agent_woke_up_survives_a_reject() {
+        use crate::git;
+        let mut f = fixture();
+        let repo = git::tests::repo();
+        let dir = repo.path();
+        let write = |text: &str| std::fs::write(dir.join("a.txt"), text).unwrap();
+        let read = || std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        let tree = || git::snapshot(dir, "s").unwrap();
+        let noted = || Event::Snapshot {
+            dir: dir.into(),
+            tree: tree(),
+        };
+        let end = || Event::TurnEnded {
+            end: TurnEnd::Completed,
+        };
+        write("1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+        git::commit_all(dir, "first").unwrap();
+        f.session.meta.cwd = dir.into();
+        f.session.meta.base = git::head(dir);
+        f.session.push(user_item(&"hi".into()));
+        f.session.turn_item = Some(f.session.items[0].id.clone());
+        f.session.meta.begin_turn();
+        f.apply(noted());
+        let first = f.session.meta.snapshots.clone();
+        write("agent\n2\n3\n4\n5\n6\n7\n8\n9\n");
+        f.apply(end());
+        f.session.meta.end_turn(dir, tree());
+        write("agent\n2\n3\n4\nperson\n6\n7\n8\n9\n");
+        // A command in the background is done, and the agent goes on by itself.
+        f.apply(Event::TurnStarted);
+        f.apply(noted());
+        write("agent\n2\n3\n4\nperson\n6\n7\n8\nagent\n");
+        f.apply(end());
+        f.session.meta.end_turn(dir, tree());
+        assert_eq!(f.session.meta.turns.list.len(), 2);
+        assert_eq!(f.session.meta.snapshots, first, "the message goes back to the same files");
+        let base = f.session.meta.base.clone();
+        let others = f.session.meta.others(dir, base.clone());
+        git::reject(dir, base.as_deref(), &others, &["a.txt".into()]).unwrap();
+        assert_eq!(read(), "1\n2\n3\n4\nperson\n6\n7\n8\n9\n");
     }
 
     #[test]

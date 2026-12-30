@@ -396,10 +396,15 @@ impl SessionMeta {
         }
     }
 
-    pub fn add_snapshot(&mut self, dir: &Path, item: &str, tree: String) {
+    /// The files of a folder before the last turn.
+    pub fn note_before(&mut self, dir: &Path, tree: String) {
         if let Some(turn) = self.turns_mut(dir).0.list.last_mut() {
-            turn.before = Some(tree.clone());
+            turn.before = Some(tree);
         }
+    }
+
+    pub fn add_snapshot(&mut self, dir: &Path, item: &str, tree: String) {
+        self.note_before(dir, tree.clone());
         let map = match self.extra.iter_mut().find(|e| e.dir == dir) {
             Some(extra) => &mut extra.snapshots,
             None => &mut self.snapshots,
