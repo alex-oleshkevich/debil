@@ -14,6 +14,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,8 +26,8 @@ pub struct TuiView {
     model: Entity<Model>,
     to_chat: ToChat,
     command: Entity<InputState>,
-    /// The command of an agent, which was put into the field and not run by the person yet.
-    agents: Option<String>,
+    /// What agents have started here and the person has not agreed to run, whatever is in the field.
+    agents: HashSet<String>,
     look: Option<Look>,
     terminal: Option<Entity<Terminal>>,
     /// For the next start.
@@ -106,7 +107,7 @@ impl TuiView {
             model,
             to_chat,
             command,
-            agents: None,
+            agents: HashSet::new(),
             look: None,
             terminal: None,
             size: Cells::default(),
@@ -164,12 +165,20 @@ impl TuiView {
         }
         if new {
             self.failed = None;
+            match look.agent {
+                true => self.agents.insert(look.command.clone()),
+                false => self.agents.remove(&look.command),
+            };
             // Not under the hands of somebody who writes the next one.
             let empty = self.command.read(cx).value().trim().is_empty();
             if empty || !self.command.focus_handle(cx).is_focused(window) {
                 let command = look.command.clone();
                 self.command.update(cx, |input, cx| input.set_value(command, window, cx));
-                self.agents = look.agent.then(|| self.typed(cx));
+                if look.agent {
+                    // The field may show it a little differently.
+                    let shown = self.typed(cx);
+                    self.agents.insert(shown);
+                }
             }
         }
         match &self.terminal {
@@ -213,7 +222,7 @@ impl TuiView {
         if command.is_empty() {
             return self.command.focus_handle(cx).focus(window, cx);
         }
-        if self.agents.as_ref() != Some(&command) {
+        if !self.agents.contains(&command) {
             return self.run(command, window, cx);
         }
         let text = format!(
@@ -223,7 +232,7 @@ impl TuiView {
         let view = cx.weak_entity();
         confirm("Run the command of the agent?", text, "Run it", window, cx, move |window, cx| {
             let _ = view.update(cx, |this, cx| {
-                this.agents = None;
+                this.agents.remove(&command);
                 this.run(command.clone(), window, cx);
             });
         });
@@ -554,7 +563,8 @@ impl Render for TuiView {
     }
 }
 
-#[cfg(test)]
+/// The panel in a window without a screen. Run with `cargo test -p debil --features driver`.
+#[cfg(all(test, feature = "driver"))]
 mod tests {
     use super::*;
     use debil_core::store::{SessionMeta, Store};
@@ -655,6 +665,20 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_command_that_the_agent_ran_too_needs_a_question(cx: &mut TestAppContext) {
+        let mut bench = bench(cx);
+        bench.ended(1, "echo same >>ran", false);
+        // The person is in the field, so it is left alone when the agent starts the same.
+        bench.view.update_in(bench.cx, |view, window, cx| {
+            view.command.focus_handle(cx).focus(window, cx)
+        });
+        bench.settle();
+        bench.ended(2, "echo same >>ran", true);
+        bench.press("enter");
+        assert!(bench.asks());
     }
 
     #[gpui_kit::test]
