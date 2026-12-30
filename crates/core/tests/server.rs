@@ -87,6 +87,7 @@ fn main() {
         ("the_queue_goes_on_without_a_window", the_queue_goes_on_without_a_window),
         ("a_question_is_answered_by_the_copy", a_question_is_answered_by_the_copy),
         ("copies_side_chats_and_the_end_of_them", copies_side_chats_and_the_end_of_them),
+        ("what_a_full_disk_refused_is_saved_later", what_a_full_disk_refused_is_saved_later),
         ("a_worktree_comes_and_goes", a_worktree_comes_and_goes),
         ("what_cannot_be_sent_comes_back", what_cannot_be_sent_comes_back),
         ("tests_run_where_the_folder_is", tests_run_where_the_folder_is),
@@ -656,6 +657,27 @@ fn a_conversation_and_what_is_left_of_it(mut desk: Desk) {
     desk.to(&id, Do::Open);
     desk.until("the transcript", |d| d.said(&id).len() == 4);
     assert_eq!(desk.sessions[&id].title(), "Greetings");
+}
+
+fn what_a_full_disk_refused_is_saved_later(mut desk: Desk) {
+    let id = desk.create("Say hello");
+    desk.mock.asked.recv_timeout(PATIENCE).unwrap();
+    // A folder in place of the file fails like a disk that is full.
+    let file = desk.kept.join(&id).join("events.jsonl");
+    let aside = file.with_extension("aside");
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    desk.mock.say.send("Hello to all of you").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    let warned = |n: &News| matches!(n, News::Message(Level::Warning, text) if text.contains("could not be saved"));
+    desk.until("the warning", |d| d.news.iter().any(warned));
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    // Nobody does anything, and it is saved.
+    desk.until("the good news", |d| d.messages().iter().any(|text| text.contains("saved again")));
+    let saved = desk.file(&id);
+    assert!(saved.contains("Say hello") && saved.contains("Hello to all of you"), "{saved}");
+    assert_eq!(desk.news.iter().filter(|n| warned(n)).count(), 1, "it is said once");
 }
 
 fn the_queue_goes_on_without_a_window(mut desk: Desk) {

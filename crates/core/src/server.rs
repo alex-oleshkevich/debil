@@ -463,6 +463,8 @@ struct Server {
     news: Vec<(Option<u64>, Told)>,
     /// Answers nobody has given.
     unanswered: Unanswered,
+    /// The person knows that something could not be saved.
+    warned: bool,
 }
 
 type Unanswered = Rc<RefCell<Vec<(u64, u64)>>>;
@@ -505,6 +507,7 @@ pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
             let mut server = ticking.borrow_mut();
             server.run_due();
             server.rest();
+            server.save_late();
             server.tell();
         }
     });
@@ -600,6 +603,7 @@ impl Server {
                 changed: vec![],
                 news: vec![],
                 unanswered: Unanswered::default(),
+                warned: false,
             })
         });
         server.borrow().follow_tools();
@@ -723,7 +727,9 @@ impl Server {
             || self.tests.is_running()
             || self.runtime.terminal_app.as_ref().is_some_and(|hub| hub.is_running())
             || self.runtime.debugger.as_ref().is_some_and(|hub| !hub.running().is_empty())
-            || self.sessions.iter().any(|s| s.is_needed() || s.is_live() && waits(s))
+            || self.sessions.iter().any(|s| {
+                s.is_needed() || s.is_live() && waits(s) || s.unsaved().is_some()
+            })
     }
 
     fn has_shells(&self) -> bool {
@@ -747,6 +753,7 @@ impl Server {
 
     /// Sends everything that is new.
     fn tell(&mut self) {
+        self.warn_unsaved();
         for (id, loud) in std::mem::take(&mut self.changed) {
             if let Some(session) = self.sessions.find_mut(&id)
                 && let Some(update) = session.update()
@@ -1212,9 +1219,37 @@ impl Server {
     }
 
     fn save(&mut self) {
-        for session in self.sessions.0.iter_mut().filter(|s| s.is_live()) {
+        let open = |s: &&mut Session| s.is_live() || s.unsaved().is_some();
+        for session in self.sessions.0.iter_mut().filter(open) {
             session.flush(&self.store);
         }
+    }
+
+    /// Tries again to write what could not be written.
+    fn save_late(&mut self) {
+        for session in self.sessions.0.iter_mut().filter(|s| s.unsaved().is_some()) {
+            session.flush(&self.store);
+        }
+        if self.warned && self.sessions.iter().all(|s| s.unsaved().is_none()) {
+            self.warned = false;
+            self.message(Level::Info, "Everything is saved again.");
+        }
+    }
+
+    /// Says once that something could not be saved, until it is.
+    fn warn_unsaved(&mut self) {
+        if self.warned {
+            return;
+        }
+        let Some(error) = self.sessions.iter().find_map(Session::unsaved) else {
+            return;
+        };
+        let text = format!(
+            "A session could not be saved: {error}. What is new in it will be lost if debil ends now. \
+             Saving is tried again by itself. If the disk is full, make some room."
+        );
+        self.warned = true;
+        self.message(Level::Warning, text);
     }
 }
 

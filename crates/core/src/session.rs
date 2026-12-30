@@ -136,6 +136,9 @@ pub struct Session {
     untold: copy::Untold,
     dirty: BTreeSet<usize>,
     plan_dirty: bool,
+    /// Why the conversation, and what else is known of the session, could not be saved last time.
+    items_unsaved: Option<String>,
+    meta_unsaved: Option<String>,
     last_flush: Instant,
     loaded: bool,
 }
@@ -197,6 +200,8 @@ impl Session {
             untold: Default::default(),
             dirty: BTreeSet::new(),
             plan_dirty: false,
+            items_unsaved: None,
+            meta_unsaved: None,
             last_flush: Instant::now(),
             loaded: true,
         }
@@ -1461,25 +1466,37 @@ impl Session {
         }
     }
 
-    /// Writes changed items and the metadata.
+    /// Writes changed items and the metadata. What cannot be written stays for the next time.
     pub fn flush(&mut self, store: &Store) {
         self.last_flush = Instant::now();
-        let mut events: Vec<Event> = std::mem::take(&mut self.dirty)
-            .into_iter()
-            .map(|i| Event::Item(self.items[i].clone()))
+        let mut events: Vec<Event> = (self.dirty.iter())
+            .map(|i| Event::Item(self.items[*i].clone()))
             .collect();
-        if std::mem::take(&mut self.plan_dirty) {
+        if self.plan_dirty {
             events.push(Event::Plan {
                 entries: self.plan.clone(),
             });
         }
-        if let Err(error) = store.append(&self.meta.id, &events) {
-            log::error!("could not save the transcript: {error:#}");
-        }
+        self.items_unsaved = match store.append(&self.meta.id, &events) {
+            Ok(()) => {
+                self.dirty.clear();
+                self.plan_dirty = false;
+                None
+            }
+            Err(error) => {
+                log::error!("could not save the transcript: {error:#}");
+                Some(format!("{error:#}"))
+            }
+        };
         self.save_meta(store);
     }
 
-    pub fn save_meta(&self, store: &Store) {
+    /// Why something of the session is not on the disk, if it could not be written.
+    pub fn unsaved(&self) -> Option<&str> {
+        self.items_unsaved.as_deref().or(self.meta_unsaved.as_deref())
+    }
+
+    pub fn save_meta(&mut self, store: &Store) {
         // A page to open belongs to a server that is gone by the next start.
         let open = self.requests.iter();
         let open = open.filter(|r| !matches!(r.kind, RequestKind::Link { .. }));
@@ -1487,9 +1504,10 @@ impl Session {
             open: open.cloned().collect(),
             ..self.meta.clone()
         };
-        if let Err(error) = store.save_meta(&meta) {
+        self.meta_unsaved = store.save_meta(&meta).err().map(|error| {
             log::error!("could not save the session: {error:#}");
-        }
+            format!("{error:#}")
+        });
     }
 }
 
@@ -1770,6 +1788,43 @@ mod tests {
     /// What was sent, as it arrives on another computer.
     fn sent(update: Update) -> Update {
         serde_json::from_str(&serde_json::to_string(&update).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_saved_later() {
+        let mut f = fixture();
+        let said = |id: &str| Event::item(id, Body::Assistant { text: id.into() });
+        f.apply(said("a"));
+        assert_eq!(f.session.unsaved(), None);
+        // A folder in place of the file fails like a disk that is full.
+        let file = f.store.session_dir(&f.session.meta.id).join("events.jsonl");
+        let aside = file.with_extension("aside");
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        f.apply(said("b"));
+        f.apply(Event::Plan {
+            entries: vec![PlanEntry {
+                text: "x".into(),
+                status: PlanStatus::Done,
+            }],
+        });
+        f.apply(Event::TurnEnded {
+            end: TurnEnd::Completed,
+        });
+        assert!(f.session.unsaved().is_some());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        f.session.flush(&f.store);
+        assert_eq!(f.session.unsaved(), None);
+        let mut again = Session::restore(f.store.sessions().remove(0), &f.store);
+        again.load(&f.store);
+        assert_eq!(again.items, f.session.items);
+        assert_eq!(again.items.len(), 2);
+        assert_eq!(again.plan, f.session.plan);
+        // Nothing is written twice.
+        let size = file.metadata().unwrap().len();
+        f.session.flush(&f.store);
+        assert_eq!(file.metadata().unwrap().len(), size);
     }
 
     #[test]
