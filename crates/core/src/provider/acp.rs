@@ -908,6 +908,7 @@ impl Acp {
         for (id, call) in &mut self.tools {
             if call.tool.status == ToolStatus::Running {
                 call.tool.status = status;
+                tell_result(call, true);
                 let item = Event::item(id, Body::Tool(shown(call)));
                 self.io.send(item);
             }
@@ -1776,7 +1777,9 @@ fn commands_in(input: &Value, kind: ToolKind) -> Vec<String> {
         all.extend(command.as_str().map(String::from));
         let words: Vec<&str> = command.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         // The rules know the usual shells by themselves.
-        if let [_, "-c" | "-lc", script] = words[..] {
+        if kind == ToolKind::Execute
+            && let [_, "-c" | "-lc", script] = words[..]
+        {
             all.push(script.into());
         }
         if !words.is_empty() {
@@ -1986,6 +1989,13 @@ fn merge_tool(call: &mut Call, update: &Value, cwd: &Path) {
     if !update["rawOutput"].is_null() {
         *result = update["rawOutput"].clone();
     }
+    tell_result(call, update["content"].as_array().is_none_or(Vec::is_empty));
+}
+
+/// Adds what the raw result says and the output does not. `is_silent` if the agent did not
+/// say with the last news what it wants to be shown.
+fn tell_result(call: &mut Call, is_silent: bool) {
+    let Call { tool, result, .. } = call;
     let raw = &*result;
     if tool.status == ToolStatus::Done && (raw["isError"] == true || raw["result"]["isError"] == true) {
         tool.status = ToolStatus::Failed;
@@ -1994,7 +2004,6 @@ fn merge_tool(call: &mut Call, update: &Value, cwd: &Path) {
     if !failed && !tool.output.is_empty() {
         return;
     }
-    let is_silent = update["content"].as_array().is_none_or(Vec::is_empty);
     let (mut said, rest) = raw_texts(raw);
     let left = if said.is_empty() { raw } else { &rest };
     if (is_silent || tool.output.is_empty()) && (said.is_empty() || failed) && !is_blank(left) {
@@ -2211,6 +2220,13 @@ mod tests {
             merge_tool(&mut called, &update, Path::new("/w"));
         }
         assert_eq!((called.tool.status, called.tool.output), failed("Working\n{\"reason\":\"no\",\"stdout\":null}"));
+        let mut called = Call::default();
+        let result = json!({ "content": no, "isError": true, "reason": "timeout" });
+        merge_tool(&mut called, &json!({ "rawOutput": result }), Path::new("/w"));
+        called.tool.status = ToolStatus::Done;
+        tell_result(&mut called, true);
+        assert_eq!(called.tool.status, ToolStatus::Failed);
+        assert!(called.tool.output.contains(r#""reason":"timeout""#));
         let link = json!({ "type": "resource_link", "uri": "file:///report" });
         let done = json!({ "status": "completed", "rawOutput": { "content": [link] } });
         assert_eq!(end("", done).1, link.to_string());
@@ -2261,11 +2277,13 @@ mod tests {
             assert_eq!(command_text(&odd), None);
         }
         assert_eq!(
-            commands_in(&json!({ "command": ["xsh", "-c", "git push"], "cmd": "ls" }), ToolKind::Read),
+            commands_in(&json!({ "command": ["xsh", "-c", "git push"], "cmd": "ls" }), ToolKind::Execute),
             ["git push", "xsh -c 'git push'", "ls"]
         );
         let search = json!({ "command": ["grep", "-c", "git push", "README.md"] });
         assert_eq!(commands_in(&search, ToolKind::Execute), ["grep -c 'git push' README.md"]);
+        let search = json!({ "command": ["rg", "-c", "git push"] });
+        assert_eq!(commands_in(&search, ToolKind::Search), ["rg -c 'git push'"]);
         assert!(commands_in(&json!({ "command": "view", "path": "a" }), ToolKind::Read).is_empty());
         assert!(clipped(&"ж".repeat(301), 300).ends_with("ж… and more"));
         let command = |words: Value| command_text(&json!({ "command": words })).unwrap();
