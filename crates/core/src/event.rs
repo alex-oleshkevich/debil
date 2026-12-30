@@ -230,6 +230,9 @@ pub struct Tool {
     /// The agent gave the name, it was not made from the kind.
     #[serde(skip)]
     pub is_named: bool,
+    /// The raw result. That the call failed may come later than the reason for it.
+    #[serde(skip)]
+    pub result: Value,
     /// One line for the collapsed card: a command, a path, a pattern.
     pub title: String,
     pub tool: ToolKind,

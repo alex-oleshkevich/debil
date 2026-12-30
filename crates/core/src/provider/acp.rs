@@ -1835,7 +1835,7 @@ fn shown(tool: &Tool) -> Tool {
             output: tool.output.clone(),
             ..crate::bridge::card(name, args)
         },
-        None => tool.clone(),
+        None => Tool { result: Value::Null, ..tool.clone() },
     }
 }
 
@@ -1920,7 +1920,10 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
             tool.diff = diff;
         }
     }
-    let raw = &update["rawOutput"];
+    if !update["rawOutput"].is_null() {
+        tool.result = update["rawOutput"].clone();
+    }
+    let raw = &tool.result;
     if tool.status == ToolStatus::Done && (raw["isError"] == true || raw["result"]["isError"] == true) {
         tool.status = ToolStatus::Failed;
     }
@@ -1947,12 +1950,15 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
 /// Such as no output and the exit code 0.
 fn is_blank(value: &Value) -> bool {
     match value {
-        Value::Null | Value::Bool(false) => true,
-        Value::Bool(true) => false,
-        Value::Number(number) => number.as_i64() == Some(0),
+        Value::Null => true,
+        Value::Bool(_) | Value::Number(_) => false,
         Value::String(text) => text.trim().is_empty(),
         Value::Array(list) => list.iter().all(is_blank),
-        Value::Object(fields) => fields.values().all(is_blank),
+        Value::Object(fields) => fields.iter().all(|(key, value)| match key.as_str() {
+            "exit_code" | "exitCode" if *value == 0 => true,
+            "isError" if *value == false => true,
+            _ => is_blank(value),
+        }),
     }
 }
 
@@ -2131,13 +2137,24 @@ mod tests {
         assert_eq!(end("", raw(json!({ "reason": "no" }))), failed(r#"{"reason":"no"}"#));
         let partly = raw(json!({ "reason": "no", "stdout": "Working" }));
         assert_eq!(end("", partly), failed("Working\n{\"reason\":\"no\",\"stdout\":null}"));
+        let mut tool = Tool::default();
+        for update in [
+            json!({ "rawOutput": { "reason": "no", "stdout": "Working" } }),
+            json!({ "status": "in_progress" }),
+            json!({ "status": "failed" }),
+        ] {
+            merge_tool(&mut tool, &update, Path::new("/w"));
+        }
+        assert_eq!((tool.status, tool.output), failed("Working\n{\"reason\":\"no\",\"stdout\":null}"));
         let link = json!({ "type": "resource_link", "uri": "file:///report" });
         let done = json!({ "status": "completed", "rawOutput": { "content": [link] } });
         assert_eq!(end("", done).1, link.to_string());
         let log = json!([{ "type": "resource", "resource": { "uri": "file:///log", "text": "denied" } }]);
         assert_eq!(end("", raw(json!({ "content": log }))), failed("denied"));
         for (raw, text) in [
-            (json!({ "output": "", "exit_code": 0 }), ""),
+            (json!({ "output": "", "exit_code": 0, "isError": false }), ""),
+            (json!({ "count": 0 }), r#"{"count":0}"#),
+            (json!({ "exists": false }), r#"{"exists":false}"#),
             (json!(["one", "two"]), r#"["one","two"]"#),
             (json!({ "content": [], "count": 42 }), r#"{"content":[],"count":42}"#),
         ] {
