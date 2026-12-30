@@ -24,7 +24,19 @@ answer that an agent offers was cut in a narrow chat, and characters that hide w
 
 Grok, Qwen Code, Muse, Codex and Claude ask by themselves before debil asks, so many steps have two questions.
 
-**Not tried:** the new build with real models; OpenCode, which hangs by itself; Antigravity beyond its sign-in; a finished sign-in of an agent; an
+On 30 December the builds of GitHub after the review were tried with a stand-in agent that asks in bad ways:
+
+| What the agent does | What the person sees |
+|---|---|
+| asks for `ls` and puts `rm`, a variable and `sandbox: false` beside it | "It also asks for …" with all three, above the command |
+| asks for an edit and shows no change | "did not show the change", and what it sent |
+| offers 29 answers of several lines, with characters that hide | a list that scrolls, the characters as numbers, "Reject" always below it; the refusal arrives |
+| offers five short answers | one row, as before |
+| a call fails after it told how far it got | both, how far it got and why it failed |
+| does not connect to our tools | the warning once, after the first whole turn that ends 20 seconds or later after the start |
+
+**Not tried:** the new build with real models; the seven agents again after the review; the question for typing with the computer, which has
+only tests; OpenCode, which hangs by itself; Antigravity beyond its sign-in; a finished sign-in of an agent; an
 agent over ACP on a server; the window on macOS, where only the tests ran.
 
 ## Smart and "Always allow", 29 December 2026
