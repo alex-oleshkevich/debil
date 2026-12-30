@@ -126,7 +126,7 @@ cargo test                                  # unit tests and all four protocols 
 cargo clippy --all-targets -- -D warnings
 ```
 
-GitHub does both for every change, on Linux (x86_64) and macOS (Apple silicon).
+GitHub does both for every change, on Linux (x86_64).
 
 ## Releases
 
@@ -245,7 +245,7 @@ What was tried in the real window, and with what, is in [docs/LIVE-TEST.md](docs
 **Not proven**
 
 - Codex with a real model. It ran against a mock model server.
-- macOS. GitHub builds it and runs the tests there, but nobody has used the window. See
+- macOS. GitHub builds it for a release, but runs no tests there, and nobody has used the window. See
   [what is known](docs/issues/macos-windows.md). Nothing was compiled for Windows.
 - Remote servers far away or on a slow line, a laptop that sleeps, and arm64. A container on the same computer was used.
 - On Wayland: a click on a notification, dropping files, input methods.
