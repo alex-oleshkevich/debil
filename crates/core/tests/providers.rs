@@ -919,7 +919,7 @@ fn acp_titles_allow_nothing() {
     assert_eq!(run.end(), TurnEnd::Completed);
 
     // Nobody is asked about these: a rule already says no.
-    for prompt in ["forbidden title", "several files"] {
+    for prompt in ["forbidden title", "forbidden script", "forbidden beside", "several files"] {
         run.seen.clear();
         run.prompt(prompt);
         assert_eq!(run.end(), TurnEnd::Completed);
@@ -3592,6 +3592,14 @@ fn fake_acp(lines: Lines) {
                     }
                     "forbidden title" => permission(
                         json!({ "toolCallId": "b", "title": "`git push -f`", "kind": "execute" }),
+                    ),
+                    "forbidden script" => permission(
+                        json!({ "toolCallId": "s", "title": "Work", "kind": "execute",
+                        "rawInput": { "command": ["/bin/ash", "-c", "git push -f"] } }),
+                    ),
+                    "forbidden beside" => permission(
+                        json!({ "toolCallId": "e", "title": "Work", "kind": "execute",
+                        "rawInput": { "command": "ls", "cmd": ["git", "push", 1] } }),
                     ),
                     "fetch" => permission(
                         json!({ "toolCallId": "c", "title": "Fetch", "kind": "fetch",

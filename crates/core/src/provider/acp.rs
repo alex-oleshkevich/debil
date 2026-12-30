@@ -1492,8 +1492,10 @@ impl Acp {
             .filter(|_| matches!(tool.tool, ToolKind::Read | ToolKind::Search))
             .map(|path| self.effect(&Subject::Read(path.into())))
             .collect();
-        let hinted = hint.and_then(|subject| self.effect(&subject));
-        let ruled = if each.contains(&Some(Effect::Deny)) || hinted == Some(Effect::Deny) {
+        let meant = commands_in(&tool.input).into_iter().filter(|_| tool.tool == ToolKind::Execute);
+        let mut hints = hint.into_iter().chain(meant.map(Subject::Exec));
+        let is_denied = hints.any(|subject| self.effect(&subject) == Some(Effect::Deny));
+        let ruled = if each.contains(&Some(Effect::Deny)) || is_denied {
             Some(Answer::Deny { feedback: None })
         } else if !each.is_empty() && each.iter().all(|e| *e == Some(Effect::Allow)) {
             Some(Answer::Allow { command: None })
@@ -1735,6 +1737,21 @@ fn command_text(input: &Value) -> Option<String> {
     command.as_str().or(input["cmd"].as_str()).map(String::from)
 }
 
+/// Everything that a call may run, whatever its question shows. Only good enough to refuse it.
+fn commands_in(input: &Value) -> Vec<String> {
+    let mut all = Vec::new();
+    for command in [&input["command"], &input["cmd"]] {
+        all.extend(command.as_str().map(String::from));
+        let words: Vec<&str> = command.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let script = words.iter().position(|word| matches!(*word, "-c" | "-lc"));
+        all.extend(script.and_then(|at| words.get(at + 1)).map(|script| script.to_string()));
+        if !words.is_empty() {
+            all.push(shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" ")));
+        }
+    }
+    all
+}
+
 /// One of the system, since a program of the project may have the same name.
 fn is_shell(program: &str) -> bool {
     let name = program.strip_prefix("/usr").unwrap_or(program);
@@ -1946,10 +1963,9 @@ fn merge_tool(call: &mut Call, update: &Value, cwd: &Path) {
     }
     let is_silent = update["content"].as_array().is_none_or(Vec::is_empty);
     let (mut said, rest) = raw_texts(raw);
-    if said.is_empty() && !is_blank(raw) {
-        said.push(raw.to_string());
-    } else if failed && is_silent && !is_blank(&rest) {
-        said.push(rest.to_string());
+    let left = if said.is_empty() { raw } else { &rest };
+    if (is_silent || tool.output.is_empty()) && (said.is_empty() || failed) && !is_blank(left) {
+        said.push(left.to_string());
     }
     for text in said {
         if tool.output.is_empty() {
@@ -2148,6 +2164,8 @@ mod tests {
             let update = json!({ "status": "failed", "content": said("Working"), "rawOutput": raw });
             assert_eq!(end("", update), failed("Working\nno"));
         }
+        let told = json!({ "status": "failed", "content": said("denied"), "rawOutput": { "exitCode": 1 } });
+        assert_eq!(end("", told), failed("denied"));
         assert_eq!(end("", raw(json!({ "reason": "no" }))), failed(r#"{"reason":"no"}"#));
         let partly = raw(json!({ "reason": "no", "stdout": "Working" }));
         assert_eq!(end("", partly), failed("Working\n{\"reason\":\"no\",\"stdout\":null}"));
