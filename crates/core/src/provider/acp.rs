@@ -1415,11 +1415,7 @@ impl Acp {
                 }
             }
             ToolKind::Execute => {
-                let words = |list: &Vec<Value>| list.iter().all(Value::is_string);
-                let command = &tool.input["command"];
-                let whole = command.is_string() || command.as_array().is_some_and(words);
-                let used = if whole { "command" } else { "cmd" };
-                let more = besides(&tool.input, &[used, "cwd", "description", "timeout"]);
+                let more = besides_command(&tool.input);
                 if !more.is_empty() {
                     reason = format!("It also asks for {more}");
                 }
@@ -1439,7 +1435,7 @@ impl Acp {
                     reason = format!("{name} did not say which files it wants to change.");
                 } else if tool.diff.is_empty() {
                     let name = &self.spec.agent.name;
-                    reason = format!("{name} did not show the change. {}", besides(&tool.input, &[]));
+                    reason = format!("{name} did not show the change. {}", besides(&tool.input, |_, _| false));
                     reason.truncate(reason.trim_end().len());
                 }
                 RequestKind::Edit {
@@ -1714,7 +1710,8 @@ fn safest_first(options: &mut [(String, String, String)]) {
 fn command_text(input: &Value) -> Option<String> {
     let command = &input["command"];
     if let Some(list) = command.as_array() {
-        let words: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+        // With a word that is no text the question shows the call itself.
+        let words = list.iter().map(Value::as_str).collect::<Option<Vec<&str>>>()?;
         return Some(match words[..] {
             [shell, "-c" | "-lc", script] if is_shell(shell) => script.into(),
             _ => shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" ")),
@@ -1731,14 +1728,25 @@ fn is_shell(program: &str) -> bool {
 }
 
 /// What a call asks for that its question does not show otherwise.
-fn besides(input: &Value, shown: &[&str]) -> String {
+fn besides(input: &Value, told: impl Fn(&str, &Value) -> bool) -> String {
     let all = input.as_object().into_iter().flatten();
     let all = all.filter(|(key, value)| {
         let usual = value.is_null() || **value == "" || (key.ends_with("background") && **value == false);
-        !usual && !shown.contains(&key.as_str())
+        !usual && !told(key, value)
     });
     let all: Vec<_> = all.map(|(key, value)| format!("{key}: {value}")).collect();
     clipped(&all.join(", "), 500)
+}
+
+fn besides_command(input: &Value) -> String {
+    let command = &input["command"];
+    let used = if command.is_string() || command.is_array() { "command" } else { "cmd" };
+    besides(input, |key, value| match key {
+        "command" | "cmd" => key == used,
+        "cwd" | "description" => value.is_string(),
+        "timeout" => value.is_number(),
+        _ => false,
+    })
 }
 
 fn clipped(text: &str, most: usize) -> String {
@@ -2020,7 +2028,10 @@ mod tests {
     fn a_question_hides_no_part_of_a_command() {
         let input = json!({ "command": "ls", "cmd": "rm x", "description": "Lists", "env": { "A": "1" },
             "is_background": false, "sandbox": false });
-        assert_eq!(besides(&input, &["command", "description"]), r#"cmd: "rm x", env: {"A":"1"}, sandbox: false"#);
+        assert_eq!(besides_command(&input), r#"cmd: "rm x", env: {"A":"1"}, sandbox: false"#);
+        let odd = json!({ "command": { "run": "rm x" }, "cmd": "ls", "cwd": ["/"], "timeout": 5 });
+        assert_eq!(besides_command(&odd), r#"command: {"run":"rm x"}, cwd: ["/"]"#);
+        assert_eq!(command_text(&json!({ "command": ["ls", { "and": "rm x" }], "cmd": "ls" })), None);
         assert!(clipped(&"ж".repeat(301), 300).ends_with("ж… and more"));
         let command = |words: Value| command_text(&json!({ "command": words })).unwrap();
         assert_eq!(command(json!(["/bin/bash", "-lc", "git push"])), "git push");
