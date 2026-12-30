@@ -273,14 +273,20 @@ async fn supervise(
                 Some(event) => {
                     if matches!(event, Event::TurnStarted) {
                         working = true;
+                        if let Some(bridge) = &mut bridge {
+                            bridge.begin_turn();
+                        }
                     }
-                    if matches!(event, Event::TurnEnded { .. }) {
+                    if let Event::TurnEnded { end } = &event {
                         working = false;
                         if !ending {
                             deadline = None;
                         }
                         if let Some(bridge) = &mut bridge {
                             bridge.end_turn(&events);
+                            if *end == TurnEnd::Completed {
+                                bridge.miss_agent(&events);
+                            }
                         }
                     }
                     if let Event::ModeChanged { mode } = event {
