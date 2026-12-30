@@ -645,6 +645,15 @@ pub fn entry(base: &Path, path: &Path) -> PathBuf {
     link.filter(|link| link.is_symlink()).unwrap_or_else(|| resolve(base, path))
 }
 
+/// An error if there is something at the place that `resolve` found, but the system does not get to
+/// it by this path. Without a folder `missing`, nothing is at `missing/../notes.txt`.
+pub fn reaches(base: &Path, path: &Path, place: &Path) -> std::io::Result<()> {
+    if place.symlink_metadata().is_ok() {
+        base.join(path).metadata()?;
+    }
+    Ok(())
+}
+
 /// `left` is how many more links may be followed, as the system counts them: all of a path together.
 fn follow(base: &Path, path: &Path, left: &mut u8) -> Option<PathBuf> {
     let mut full = PathBuf::new();

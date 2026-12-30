@@ -1351,10 +1351,10 @@ impl Acp {
     /// The file a request is about, with links followed, so that what was checked is what
     /// gets opened.
     fn checked_path(&self, params: &Value, write: bool) -> Result<(PathBuf, Option<Effect>)> {
-        let path = params["path"]
+        let named = params["path"]
             .as_str()
             .ok_or_else(|| anyhow!("missing path"))?;
-        let path = crate::rules::resolve(&self.spec.cwd, Path::new(path));
+        let path = crate::rules::resolve(&self.spec.cwd, Path::new(named));
         if !self.spec.inside(&path) {
             bail!("{} is outside the workspace", path.display());
         }
@@ -1364,6 +1364,9 @@ impl Acp {
         });
         if effect == Some(Effect::Deny) {
             bail!("a rule set by the user forbids {}", path.display());
+        }
+        if write {
+            crate::rules::reaches(&self.spec.cwd, Path::new(named), &path)?;
         }
         Ok((path, effect))
     }

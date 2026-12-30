@@ -1009,6 +1009,15 @@ fn acp_files_ask_first() {
     run.prompt("read missing.txt");
     assert_eq!(run.end(), TurnEnd::Completed);
     assert!(run.text().ends_with("-32002 -32002 "), "{}", run.text());
+    // What the system does not find is not another file either.
+    write(run.dir.path(), "notes.txt", "mine");
+    let link = run.dir.path().join("work/link");
+    std::os::unix::fs::symlink("missing/../notes.txt", link).unwrap();
+    run.prompt("write link");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(run.text().matches("-32002 ").count(), 4, "{}", run.text());
+    let notes = std::fs::read_to_string(run.dir.path().join("work/notes.txt"));
+    assert_eq!(notes.unwrap(), "mine");
 }
 
 fn acp_sign_in_in_the_middle() {

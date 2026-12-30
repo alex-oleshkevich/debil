@@ -2,7 +2,7 @@
 //! `meta.json` (replaced atomically), `events.jsonl` (append-only), `context.json`.
 
 use crate::event::{Event, Item, Mode, Prompt, TurnEnd, Usage};
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::io::{Seek as _, SeekFrom, Write};
@@ -51,11 +51,10 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let path = &crate::rules::resolve(Path::new(""), &std::path::absolute(path)?);
+    let path = &landing(&std::path::absolute(path)?)?;
     let old = match path.metadata() {
         Ok(old) => old,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            ensure!(!path.is_symlink(), "{} goes through too many links", path.display());
             // The rights that any new file gets.
             let rights = std::fs::Permissions::from_mode(0o666);
             let folder = path.parent().unwrap_or(path);
@@ -92,6 +91,32 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
         Err(error) if error.error.kind() == ErrorKind::ResourceBusy => write_over(path, bytes),
         Err(error) => Err(error.error.into()),
     }
+}
+
+/// The file that the system would write by this path. Links are followed, also one to a file that is
+/// not there yet. Where the system finds no way, there is none, as by `missing/../notes.txt`.
+fn landing(path: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut path = path.to_owned();
+    // The system follows no more links than that.
+    for _ in 0..=40 {
+        match path.canonicalize() {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            found => return found,
+        }
+        // Only the file itself may be missing.
+        let folder = path.parent().unwrap_or(&path).canonicalize()?;
+        // A name with a slash behind it is one of a folder.
+        let name = path.file_name();
+        let name = name.filter(|name| path.as_os_str().as_bytes().ends_with(name.as_bytes()));
+        let file = folder.join(name.ok_or(ErrorKind::NotFound)?);
+        match file.read_link() {
+            Ok(target) => path = folder.join(target),
+            Err(_) => return Ok(file),
+        }
+    }
+    Err(Error::other("too many links"))
 }
 
 /// An empty file beside this one, for the same people. Until it gets the old rights, only we may
@@ -997,6 +1022,25 @@ mod tests {
         setxattr(dir.path(), "system.posix_acl_default", &list, XattrFlags::empty()).unwrap();
         save(&at("plain"), b"new").unwrap();
         assert_eq!(get("plain", ACCESS), None);
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_is_not_saved_to_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("notes.txt"), "mine").unwrap();
+        for (name, to) in [
+            ("hooks.v1.json", "missing/../notes.txt"),
+            ("below", "notes.txt/missing/.."),
+            ("folder", "new/"),
+        ] {
+            std::os::unix::fs::symlink(to, at(name)).unwrap();
+            assert!(std::fs::write(at(name), "x").is_err(), "{to}");
+            assert!(save(&at(name), b"x").is_err(), "{to}");
+            assert!(at(name).is_symlink(), "{to}");
+        }
+        assert_eq!(std::fs::read_to_string(at("notes.txt")).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     #[test]

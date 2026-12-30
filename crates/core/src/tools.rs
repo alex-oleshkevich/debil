@@ -2,7 +2,7 @@
 
 use crate::diff::{display_path, file_diff};
 use crate::event::{PlanEntry, PlanStatus, Tool, ToolKind};
-use crate::rules::{entry, resolve};
+use crate::rules::{entry, reaches, resolve};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -204,7 +204,9 @@ pub fn prepare_delete(args: &Value, cwd: &Path) -> Result<(PathBuf, String)> {
 
 /// New content for an edit, with the diff. Nothing is written yet.
 pub fn prepare_edit(name: &str, args: &Value, cwd: &Path) -> Result<(PathBuf, String, String)> {
-    let path = resolve(cwd, Path::new(filled(args, "path")?));
+    let named = Path::new(filled(args, "path")?);
+    let path = resolve(cwd, named);
+    reaches(cwd, named, &path).with_context(|| format!("cannot edit {}", named.display()))?;
     let shown = display_path(&path.display().to_string(), &resolve(cwd, cwd));
     let old = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
@@ -503,6 +505,25 @@ mod tests {
         // A link that leads nowhere can go.
         let link = prepare_delete(&json!({ "path": "link" }), dir.path()).unwrap().0;
         assert_eq!(link.file_name(), Some("link".as_ref()));
+    }
+
+    #[test]
+    fn a_path_that_leads_nowhere_writes_no_other_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "mine").unwrap();
+        let edit = |path: &str| {
+            let args = json!({ "path": path, "content": "x" });
+            prepare_edit("write_file", &args, dir.path())
+        };
+        std::os::unix::fs::symlink("missing/../notes.txt", dir.path().join("link")).unwrap();
+        for path in ["notes.txt/missing/..", "missing/../notes.txt", "link"] {
+            assert!(edit(path).is_err(), "{path}");
+        }
+        // What is new may be written, also by a link or in a new folder.
+        std::os::unix::fs::symlink("new.txt", dir.path().join("early")).unwrap();
+        for path in ["early", "folder/new.txt"] {
+            assert!(edit(path).is_ok(), "{path}");
+        }
     }
 
     #[test]
