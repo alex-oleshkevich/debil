@@ -122,7 +122,8 @@ pub struct Session {
     pub(crate) ending: bool,
     /// Stop was pressed only then.
     late_stop: bool,
-    /// So many messages of the queue are sent as soon as the current turn has ended.
+    /// So many messages at the start of the queue are sent as soon as the current turn has ended,
+    /// also if the rest waits. There are never fewer in it: whatever takes some out counts here.
     after_stop: usize,
     /// The queued message that is in the message box. It waits there and holds up those after it.
     editing: Option<usize>,
@@ -492,12 +493,22 @@ impl Session {
             Some(n) if n > at => Some(n - 1),
             other => other,
         };
+        if at < self.after_stop {
+            self.after_stop -= 1;
+        }
         Some(self.meta.queue.remove(at))
+    }
+
+    pub fn clear_queue(&mut self) {
+        self.meta.queue.clear();
+        self.editing = None;
+        self.after_stop = 0;
     }
 
     /// Puts back what could not be sent. Nothing else is sent before a person has looked.
     pub fn put_back(&mut self, prompt: Prompt, store: &Store) {
         self.enqueue(0, prompt);
+        self.after_stop = 0;
         self.meta.queue_paused = true;
         self.save_meta(store);
     }
@@ -682,8 +693,7 @@ impl Session {
         if self.editing == Some(0) && !self.meta.queue.is_empty() {
             return None;
         }
-        if self.after_stop > 0 && !self.meta.queue.is_empty() {
-            self.after_stop -= 1;
+        if self.after_stop > 0 {
             return self.unqueue(0);
         }
         if self.meta.queue_paused || self.meta.queue.is_empty() {
@@ -2326,6 +2336,49 @@ mod tests {
         f.apply(Event::Stopped { error });
         assert_eq!(f.session.meta.last_end, Some(TurnEnd::Failed("boom".into())));
         assert_eq!(f.session.next_prompt(&f.store), None);
+    }
+
+    #[test]
+    fn messages_that_come_next_can_leave_the_queue() {
+        let mut f = fixture();
+        let mut agent = crate::config::Settings::default().agents.remove(0);
+        agent.backend = Backend::Claude;
+        let rules = Arc::new(RuleStore::load("/nonexistent".into()));
+        let runtime = Runtime::new();
+        let late = |f: &mut Fixture, text: &str| {
+            f.session.meta.in_turn = true;
+            f.session.ending = true;
+            (f.session).submit(text.into(), When::Now, &agent, &f.store, &rules, &runtime);
+        };
+        let end = || Event::TurnEnded {
+            end: TurnEnd::Completed,
+        };
+        // The person takes it out, and sends another one.
+        late(&mut f, "a");
+        assert_eq!(f.session.unqueue(0), Some("a".into()));
+        late(&mut f, "b");
+        assert_eq!(f.session.meta.queue, [Prompt::from("b")]);
+        late(&mut f, "c");
+        // One that waits does not move up when one of them goes.
+        f.session.meta.queue.push("rest".into());
+        f.session.meta.queue_paused = true;
+        f.session.unqueue(0);
+        f.apply(end());
+        assert_eq!(f.session.next_prompt(&f.store), Some("c".into()));
+        assert_eq!(f.session.next_prompt(&f.store), None);
+        // Nothing follows one that could not be sent.
+        late(&mut f, "d");
+        late(&mut f, "e");
+        f.apply(end());
+        let next = f.session.next_prompt(&f.store).unwrap();
+        f.session.put_back(next, &f.store);
+        assert_eq!(f.session.next_prompt(&f.store), None);
+        assert_eq!(f.session.meta.queue, ["d", "e", "rest"].map(Prompt::from));
+        // All of them go.
+        late(&mut f, "f");
+        f.session.clear_queue();
+        late(&mut f, "g");
+        assert_eq!(f.session.meta.queue, [Prompt::from("g")]);
     }
 
     #[test]
