@@ -122,6 +122,10 @@ fn main() {
         ("acp_files_ask_first", acp_files_ask_first),
         ("a_link_is_checked_by_both_names", a_link_is_checked_by_both_names),
         (
+            "deleting_settings_through_a_link_is_asked_about",
+            deleting_settings_through_a_link_is_asked_about,
+        ),
+        (
             "claude_asks_before_it_edits_settings",
             claude_asks_before_it_edits_settings,
         ),
@@ -1061,6 +1065,46 @@ fn a_link_is_checked_by_both_names() {
         run.prompt("write notes.txt");
         assert_eq!(run.end(), TurnEnd::Completed);
         assert_eq!(std::fs::read_to_string(work.join("plain.txt")).unwrap(), "old");
+    }
+}
+
+fn deleting_settings_through_a_link_is_asked_about() {
+    let delete = |path: &str| call("delete_file", &json!({ "path": path }).to_string());
+    let (own, _bodies) = server(vec![
+        delete("alias/settings.json"),
+        say("One"),
+        delete(".vscode/tasks.json"),
+        say("Two"),
+        delete("link"),
+        say("Three"),
+    ]);
+    for agent in [own, agent(Backend::Codex, "codex")] {
+        let mut run = start(agent, |spec| spec.mode = Mode::Code);
+        write(run.dir.path(), ".claude/settings.json", "{}");
+        write(run.dir.path(), "config/tasks.json", "{}");
+        let work = run.dir.path().join("work");
+        let link = |to: &str, at: &str| std::os::unix::fs::symlink(to, work.join(at)).unwrap();
+        link(".claude", "alias");
+        link("config", ".vscode");
+        link(".claude/settings.json", "link");
+        // One is a setting by its real name, the other by the given one.
+        for (path, real) in [
+            ("alias/settings.json", ".claude/settings.json"),
+            (".vscode/tasks.json", "config/tasks.json"),
+        ] {
+            run.prompt(&format!("delete {path}"));
+            let request = run.request();
+            let RequestKind::Edit { paths, changes, .. } = &request.kind else { panic!("{request:?}") };
+            assert!(paths[0].ends_with(path) && paths[1].ends_with(real), "{paths:?}");
+            assert_eq!(*changes, [FileChange::Delete; 2]);
+            assert!(!request.reason.is_empty());
+            run.deny(&request.id);
+            assert_eq!(run.end(), TurnEnd::Completed);
+            assert!(work.join(real).exists());
+        }
+        // `end` fails on any question: only a link goes away here.
+        run.prompt("delete link");
+        assert_eq!(run.end(), TurnEnd::Completed);
     }
 }
 
@@ -2023,7 +2067,7 @@ fn openai_asks_about_the_link_it_deletes() {
     let request = run.request();
     assert_eq!(request.title, "Delete ../link?");
     assert!(
-        matches!(&request.kind, RequestKind::Edit { paths, changes, .. } if paths[0].ends_with("/link") && *changes == [FileChange::Delete]),
+        matches!(&request.kind, RequestKind::Edit { paths, changes, .. } if paths[0].ends_with("/link") && changes[0] == FileChange::Delete),
         "{request:?}"
     );
     run.deny(&request.id);

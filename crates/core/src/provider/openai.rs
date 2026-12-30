@@ -739,14 +739,19 @@ impl Need {
     }
 }
 
-/// What the rules are asked about before a file is written or deleted.
-fn changes(access: &Access, path: &Path) -> Subject {
+/// The names of a file that is written or deleted, and what the rules are asked about before.
+fn changes(access: &Access, cwd: &Path, args: &Value) -> (Vec<PathBuf>, Subject) {
+    let path = Path::new(args["path"].as_str().unwrap_or_default());
     match access {
-        Access::Delete(_) => Subject::Change {
-            edits: vec![],
-            deletes: vec![path.into()],
-        },
-        _ => Subject::Edit(vec![path.into()]),
+        Access::Delete(_) => {
+            let names = safety::names_of_deleted(cwd, path);
+            let deletes = names.clone();
+            (names, Subject::Change { edits: vec![], deletes })
+        }
+        _ => {
+            let names = safety::names_of(cwd, path);
+            (names.clone(), Subject::Edit(names))
+        }
     }
 }
 
@@ -1848,13 +1853,7 @@ impl Loop {
             // Before the file is read: what an edit fails with tells about its content. Of a link
             // that goes away nothing is read, and only the link itself counts.
             let deletes = matches!(access, Access::Delete(_));
-            let subject = match deletes {
-                true => changes(&access, path),
-                false => {
-                    let named = args["path"].as_str().unwrap_or_default();
-                    Subject::Edit(safety::names_of(&cwd, Path::new(named)))
-                }
-            };
+            let (_, subject) = changes(&access, &cwd, args);
             let reads = !(deletes && path.is_symlink());
             if self.forbidden(&subject)
                 || reads && self.forbidden(&Subject::Read(path.clone()))
@@ -2171,17 +2170,11 @@ impl Loop {
                     )
                 }
             }
-            // Links were followed as far as they matter, so the place is taken as it is. An edit
-            // through a link counts by both names.
+            // Links were followed as far as they matter, so the place is taken as it is. For the
+            // rules a file behind a link counts by both names.
             Access::Write(path) | Access::Delete(path) => {
                 let deletes = matches!(access, Access::Delete(_));
-                let names = match deletes {
-                    true => vec![path.clone()],
-                    false => {
-                        let named = card.input["path"].as_str().unwrap_or_default();
-                        safety::names_of(&self.spec.cwd, Path::new(named))
-                    }
-                };
+                let (names, subject) = changes(access, &self.spec.cwd, &card.input);
                 let control = names.iter().any(|name| safety::is_control(name));
                 let paths: Vec<String> = names.iter().map(|name| name.display().to_string()).collect();
                 let kind = if deletes { FileChange::Delete } else { FileChange::Edit };
@@ -2196,10 +2189,7 @@ impl Loop {
                         false => String::new(),
                     },
                     ..Need::new(
-                        match deletes {
-                            true => changes(access, path),
-                            false => Subject::Edit(names),
-                        },
+                        subject,
                         match card.name.as_str() {
                             "Delete" => format!("Delete {}?", card.title),
                             _ => format!("Edit {}?", card.title),

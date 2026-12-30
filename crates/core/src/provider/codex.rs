@@ -8,7 +8,7 @@ use crate::price::Tokens;
 use crate::process::Launch;
 use crate::rpc::{Message, Rpc};
 use crate::rules;
-use crate::safety::{CONTROL_REASON, is_control, names_of};
+use crate::safety::{CONTROL_REASON, is_control, names_of, names_of_deleted};
 use crate::store::Team;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
@@ -868,14 +868,14 @@ impl Codex {
         self.tools.get(id).or_else(|| self.far.get(id))
     }
 
-    /// The files of a pending change and what happens to each. A file that is written through a
-    /// link is there under both its names, and a link that goes away only as itself.
+    /// The files of a pending change and what happens to each. A file behind a link is there
+    /// under both its names, but a link that goes away is not followed.
     fn changes(&self, item: &Option<String>) -> (Vec<String>, Vec<FileChange>) {
         let changes = item.as_ref().and_then(|id| self.changed.get(id));
         let changes = changes.into_iter().flat_map(|(paths, kinds)| paths.iter().zip(kinds));
         let named = changes.flat_map(|(path, &kind)| {
             let names = match kind {
-                FileChange::Delete => vec![PathBuf::from(path)],
+                FileChange::Delete => names_of_deleted(&self.spec.cwd, Path::new(path)),
                 _ => names_of(&self.spec.cwd, Path::new(path)),
             };
             names.into_iter().map(move |name| (name.display().to_string(), kind))

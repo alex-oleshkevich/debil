@@ -272,6 +272,15 @@ pub fn is_control(path: &Path) -> bool {
 /// A file as it was written, if that is through a link, and then as what is really there. Either
 /// may be a setting or named by a rule.
 pub fn names_of(cwd: &Path, path: &Path) -> Vec<PathBuf> {
+    both_names(cwd, path, crate::rules::resolve(cwd, path))
+}
+
+/// The same for a file that goes away. If that is a link itself, it is not followed.
+pub fn names_of_deleted(cwd: &Path, path: &Path) -> Vec<PathBuf> {
+    both_names(cwd, path, crate::rules::entry(cwd, path))
+}
+
+fn both_names(cwd: &Path, path: &Path, real: PathBuf) -> Vec<PathBuf> {
     let mut named = PathBuf::new();
     for part in cwd.join(path).components() {
         match part {
@@ -280,7 +289,6 @@ pub fn names_of(cwd: &Path, path: &Path) -> Vec<PathBuf> {
             part => named.push(part),
         }
     }
-    let real = crate::rules::resolve(cwd, path);
     if named == real { vec![real] } else { vec![named, real] }
 }
 
