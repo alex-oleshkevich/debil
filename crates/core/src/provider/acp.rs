@@ -1277,7 +1277,7 @@ impl Acp {
                 let old = std::fs::read_to_string(&path).ok();
                 let diff = file_diff(&shown, old.as_deref(), params["content"].as_str());
                 let paths = vec![path.display().to_string()];
-                (format!("Edit {shown}?"), RequestKind::Edit { paths, diff })
+                (format!("Edit {shown}?"), RequestKind::Edit { paths, diff, deletes: false })
             }
             false => {
                 let path = path.display().to_string();
@@ -1427,6 +1427,7 @@ impl Acp {
                 RequestKind::Edit {
                     paths,
                     diff: tool.diff.clone(),
+                    deletes: false,
                 }
             }
             ToolKind::Read | ToolKind::Search if paths.len() == 1 => RequestKind::Read {

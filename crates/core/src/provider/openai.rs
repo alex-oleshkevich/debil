@@ -733,6 +733,14 @@ impl Need {
     }
 }
 
+/// What the rules are asked about before a file is written or deleted.
+fn changes(access: &Access, path: &Path) -> Subject {
+    match access {
+        Access::Delete(_) => Subject::Delete(path.into()),
+        _ => Subject::Edit(vec![path.into()]),
+    }
+}
+
 /// What an answer means: a command as the person changed it, or a refusal for the model.
 fn granted(answer: Answer) -> Result<Option<String>, String> {
     match answer {
@@ -1820,15 +1828,15 @@ impl Loop {
             Ok(access) => access,
             Err(error) => return Ok((self.failed(call, card, error), true)),
         };
-        if self.read_only() && matches!(access, Access::Write(_) | Access::Shell(_)) {
+        if self.read_only() && matches!(access, Access::Write(_) | Access::Delete(_) | Access::Shell(_)) {
             card.status = ToolStatus::Declined;
             self.show(&call.id, Body::Tool(card));
             return Ok(("Not allowed: you can only read right now.".into(), false));
         }
         let mut edit = None;
-        if let Access::Write(path) = &access {
+        if let Access::Write(path) | Access::Delete(path) = &access {
             // Before the file is read: what an edit fails with tells about its content.
-            if self.forbidden(&Subject::Edit(vec![path.clone()]))
+            if self.forbidden(&changes(&access, path))
                 || self.forbidden(&Subject::Read(path.clone()))
             {
                 card.status = ToolStatus::Declined;
@@ -1847,7 +1855,7 @@ impl Loop {
                     card.diff = prepared.2.clone();
                     edit = Some(prepared);
                 }
-                Err(_) if !self.spec.inside(path) || self.spec.ignored(path) => {
+                Err(_) if !self.spec.holds(path) || self.spec.ignored_at(path, path) => {
                     let error = anyhow!("this edit does not fit. Read the file first");
                     return Ok((self.failed(call, card, error), false));
                 }
@@ -1989,7 +1997,7 @@ impl Loop {
                     card.output = text.clone();
                 }
                 self.show(&call.id, Body::Tool(card));
-                if let Access::Read(path) | Access::Write(path) = &access {
+                if let Access::Read(path) | Access::Write(path) | Access::Delete(path) = &access {
                     text.push_str(&self.rules_for(path));
                 }
                 Ok((text, false))
@@ -2011,6 +2019,7 @@ impl Loop {
         let kind = RequestKind::Edit {
             paths: paths.iter().map(|p| p.display().to_string()).collect(),
             diff,
+            deletes: false,
         };
         let reason = "Git and agents take commands from files like these and run them later, outside the sandbox.";
         let title = "Keep the settings this command changed?".to_owned();
@@ -2142,20 +2151,21 @@ impl Loop {
                     )
                 }
             }
-            Access::Write(path) => {
+            // Links were followed as far as they matter, so the place is taken as it is.
+            Access::Write(path) | Access::Delete(path) => {
                 let control = safety::is_control(path);
                 Need {
-                    free: self.spec.inside(path)
+                    free: self.spec.holds(path)
                         && !control
-                        && !self.spec.ignored(path)
+                        && !self.spec.ignored_at(path, path)
                         && !(smart && secret(path)),
                     reason: match control {
-                        false if self.spec.inside(path) && self.spec.ignored(path) => IGNORED.into(),
+                        false if self.spec.holds(path) && self.spec.ignored_at(path, path) => IGNORED.into(),
                         true => "Git and agents take commands from files like this and run them later without asking.".into(),
                         false => String::new(),
                     },
                     ..Need::new(
-                        Subject::Edit(vec![path.clone()]),
+                        changes(access, path),
                         match card.name.as_str() {
                             "Delete" => format!("Delete {}?", card.title),
                             _ => format!("Edit {}?", card.title),
@@ -2163,6 +2173,7 @@ impl Loop {
                         RequestKind::Edit {
                             paths: vec![path.display().to_string()],
                             diff: card.diff.clone(),
+                            deletes: matches!(access, Access::Delete(_)),
                         },
                     )
                 }

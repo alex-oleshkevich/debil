@@ -2,7 +2,7 @@
 
 use crate::diff::{display_path, file_diff};
 use crate::event::{PlanEntry, PlanStatus, Tool, ToolKind};
-use crate::rules::resolve;
+use crate::rules::{entry, resolve};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,8 @@ pub enum Access {
     None,
     Read(PathBuf),
     Write(PathBuf),
+    /// Of a link this is the link, and not what it leads to.
+    Delete(PathBuf),
     Shell(String),
 }
 
@@ -122,10 +124,11 @@ pub fn access(name: &str, args: &Value, cwd: &Path) -> Result<Access> {
             Access::Read(path("path"))
         }
         "list_dir" | "grep" => Access::Read(path("path")),
-        "edit_file" | "write_file" | "delete_file" => {
+        "edit_file" | "write_file" => {
             filled(args, "path")?;
             Access::Write(path("path"))
         }
+        "delete_file" => Access::Delete(entry(cwd, Path::new(filled(args, "path")?))),
         "bash" => Access::Shell(filled(args, "command")?.to_owned()),
         "update_plan" => Access::None,
         _ => bail!("there is no tool named `{name}`"),
@@ -181,10 +184,7 @@ pub fn prepare_delete(args: &Value, cwd: &Path) -> Result<(PathBuf, String)> {
     let named = Path::new(filled(args, "path")?);
     let shown = named.display();
     // The link itself goes, not what it leads to.
-    let path = match (cwd.join(named).parent(), named.file_name()) {
-        (Some(folder), Some(name)) => resolve(cwd, folder).join(name),
-        _ => bail!("{shown} is not a file"),
-    };
+    let path = entry(cwd, named);
     let about = path.symlink_metadata();
     let about = about.with_context(|| format!("cannot delete {shown}"))?;
     ensure!(

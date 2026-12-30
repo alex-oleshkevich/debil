@@ -89,22 +89,30 @@ impl SessionSpec {
 
     /// Whether a path is in one of the session's folders.
     fn inside(&self, path: &Path) -> bool {
-        let path = crate::rules::resolve(&self.cwd, path);
+        self.holds(&crate::rules::resolve(&self.cwd, path))
+    }
+
+    /// The same for the place itself, even if it is a link that leads elsewhere.
+    fn holds(&self, place: &Path) -> bool {
         let mut folders = std::iter::once(&self.cwd).chain(&self.extra);
-        folders.any(|dir| crate::rules::inside(dir, &path))
+        folders.any(|dir| place.starts_with(crate::rules::resolve(dir, dir)))
     }
 
     /// Whether a path in one of the session's folders is kept from agents, as `.gitignore` has it.
     fn ignored(&self, path: &Path) -> bool {
+        self.ignored_at(path, &crate::rules::resolve(&self.cwd, path))
+    }
+
+    /// The same when it is known which place the path is about.
+    fn ignored_at(&self, path: &Path, place: &Path) -> bool {
         let secret = || crate::safety::touches_secrets(&path.display().to_string());
         if !self.agent.ask_ignored && !secret() {
             return false;
         }
-        let path = crate::rules::resolve(&self.cwd, path);
         let folders = std::iter::once(&self.cwd).chain(&self.extra);
         let mut folders = folders.map(|dir| crate::rules::resolve(dir, dir));
-        let folder = folders.find(|dir| path.starts_with(dir));
-        folder.is_some_and(|dir| crate::search::kept_back(&dir, &path))
+        let folder = folders.find(|dir| place.starts_with(dir));
+        folder.is_some_and(|dir| crate::search::kept_back(&dir, place))
     }
 
     /// What the files for agents say, for an agent that does not know them by itself.

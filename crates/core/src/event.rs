@@ -299,6 +299,9 @@ pub enum RequestKind {
     Edit {
         paths: Vec<String>,
         diff: String,
+        /// The files go away. Of a link that is the link, and not what it leads to.
+        #[serde(default)]
+        deletes: bool,
     },
     /// A file outside the workspace.
     Read {

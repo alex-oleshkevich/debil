@@ -38,6 +38,8 @@ pub struct Rule {
 pub enum Subject {
     Exec(String),
     Edit(Vec<PathBuf>),
+    /// Rules for `Edit` count. A link is meant itself, and not what it leads to.
+    Delete(PathBuf),
     Read(PathBuf),
     Tool(String),
     /// A web page, by its address.
@@ -50,6 +52,9 @@ impl Subject {
     pub fn of(request: &Request) -> Option<Self> {
         Some(match &request.kind {
             RequestKind::Command { command, .. } => Subject::Exec(command.clone()),
+            RequestKind::Edit { paths, deletes: true, .. } if paths.len() == 1 => {
+                Subject::Delete(PathBuf::from(&paths[0]))
+            }
             RequestKind::Edit { paths, .. } if !paths.is_empty() => {
                 Subject::Edit(paths.iter().map(PathBuf::from).collect())
             }
@@ -79,20 +84,20 @@ impl Subject {
                 None if name.ends_with('*') => vec![format!("Tool(={name})")],
                 None => vec![format!("Tool({name})")],
             },
-            Subject::Read(path) => vec![path_pattern("Read", path, workspace)],
+            Subject::Read(path) => vec![path_pattern("Read", &resolve(workspace, path), workspace)],
+            Subject::Delete(path) => vec![path_pattern("Edit", &entry(workspace, path), workspace)],
             Subject::Edit(paths) => paths
                 .iter()
-                .map(|path| path_pattern("Edit", path, workspace))
+                .map(|path| path_pattern("Edit", &resolve(workspace, path), workspace))
                 .collect(),
         }
     }
 }
 
 fn path_pattern(kind: &str, path: &Path, workspace: &Path) -> String {
-    let path = resolve(workspace, path);
     let path = path
         .strip_prefix(resolve(workspace, workspace))
-        .unwrap_or(&path);
+        .unwrap_or(path);
     if path.as_os_str().is_empty() {
         return format!("{kind}(**)");
     }
@@ -145,8 +150,10 @@ impl Rule {
     /// What is written to the settings of git and agents can start programs later. "All files"
     /// was not meant for them, so a rule that allows them has to name the folder or the file.
     fn names_control(&self, subject: &Subject, folders: &[PathBuf]) -> bool {
-        let Subject::Edit(paths) = subject else {
-            return true;
+        let paths = match subject {
+            Subject::Edit(paths) => paths.as_slice(),
+            Subject::Delete(path) => std::slice::from_ref(path),
+            _ => return true,
         };
         paths.iter().all(|path| {
             let within = folders.iter().find_map(|dir| path.strip_prefix(dir).ok());
@@ -222,7 +229,7 @@ impl Rule {
                 (tool == wanted && sure).then(|| fits_host(wanted_host, host))?
             }
             ("Read", Subject::Read(path)) => self
-                .covers(body, std::slice::from_ref(path), folders, project)
+                .covers(body, std::slice::from_ref(path), folders, project, resolve)
                 .then_some(0),
             // Reading it with a command would be the way around the rule.
             ("Read", Subject::Exec(command)) if self.effect != Effect::Allow => {
@@ -232,19 +239,30 @@ impl Rule {
                     let path = PathBuf::from(absolute(word).replace('\\', ""));
                     let path = folders.first().map(|base| base.join(path));
                     path.is_some_and(|path| {
-                        path.exists() && self.covers(body, &[path], folders, project)
+                        path.exists() && self.covers(body, &[path], folders, project, resolve)
                     })
                 });
                 named.then_some(EXACT - 1)
             }
             ("Edit", Subject::Edit(paths)) => {
-                self.covers(body, paths, folders, project).then_some(0)
+                self.covers(body, paths, folders, project, resolve).then_some(0)
             }
+            ("Edit", Subject::Delete(path)) => self
+                .covers(body, std::slice::from_ref(path), folders, project, entry)
+                .then_some(0),
             _ => None,
         }
     }
 
-    fn covers(&self, body: &str, paths: &[PathBuf], folders: &[PathBuf], project: &Path) -> bool {
+    /// `find` says which place a path is about: `resolve` or `entry`.
+    fn covers(
+        &self,
+        body: &str,
+        paths: &[PathBuf],
+        folders: &[PathBuf],
+        project: &Path,
+        find: fn(&Path, &Path) -> PathBuf,
+    ) -> bool {
         let allows = self.effect == Effect::Allow;
         // Without a path it would be read as the whole disk.
         let Some(glob) = path_glob(body).filter(|_| !body.is_empty()) else {
@@ -274,7 +292,7 @@ impl Rule {
             roots.push(resolve(project, project));
         }
         let hit = |path: &PathBuf| {
-            let full = resolve(base, path);
+            let full = find(base, path);
             if absolute {
                 // The rule may name a link.
                 return fits(&full) || !allows && fits(&base.join(path));
@@ -434,7 +452,7 @@ pub fn decide_in<'a>(
     if closest(Effect::Deny).is_some() {
         return Some(Effect::Deny);
     }
-    let files = matches!(subject, Subject::Edit(_) | Subject::Read(_));
+    let files = matches!(subject, Subject::Edit(_) | Subject::Delete(_) | Subject::Read(_));
     match (closest(Effect::Ask), closest(Effect::Allow)) {
         (Some(ask), Some(allow)) if !files && allow >= ask => Some(Effect::Allow),
         (Some(_), _) => Some(Effect::Ask),
@@ -460,14 +478,15 @@ impl Original {
     /// The same, as if it was about the original.
     fn subject(&self, subject: &Subject) -> Subject {
         let copy = resolve(&self.copy, &self.copy);
-        let path = |path: &PathBuf| {
+        let place = |path: &PathBuf, find: fn(&Path, &Path) -> PathBuf| {
             let base = self.folders.first().unwrap_or(&self.root);
-            let full = resolve(base, path);
+            let full = find(base, path);
             full.strip_prefix(&copy).map(|rest| self.root.join(rest)).unwrap_or(full)
         };
         match subject {
-            Subject::Edit(paths) => Subject::Edit(paths.iter().map(path).collect()),
-            Subject::Read(file) => Subject::Read(path(file)),
+            Subject::Edit(paths) => Subject::Edit(paths.iter().map(|path| place(path, resolve)).collect()),
+            Subject::Delete(path) => Subject::Delete(place(path, entry)),
+            Subject::Read(file) => Subject::Read(place(file, resolve)),
             Subject::Exec(command) => {
                 let root = self.root.to_string_lossy();
                 let mut command = command.clone();
@@ -569,13 +588,21 @@ pub fn can_remember(
     folders: &[PathBuf],
     project: &Path,
 ) -> bool {
-    let files = matches!(subject, Subject::Edit(_) | Subject::Read(_));
+    let files = matches!(subject, Subject::Edit(_) | Subject::Delete(_) | Subject::Read(_));
     !files || decide_in(rules, subject, folders, project) != Some(Effect::Ask)
 }
 
 /// Absolute path with symlinks followed for the part that exists, and `..` removed.
 pub fn resolve(base: &Path, path: &Path) -> PathBuf {
     follow(base, path, 20)
+}
+
+/// The same, but a link at the end is not followed: that is what goes when the path is deleted.
+pub fn entry(base: &Path, path: &Path) -> PathBuf {
+    let full = base.join(path);
+    let link = full.parent().zip(full.file_name());
+    let link = link.map(|(folder, name)| resolve(base, folder).join(name));
+    link.filter(|link| link.is_symlink()).unwrap_or_else(|| resolve(base, path))
 }
 
 fn follow(base: &Path, path: &Path, hops: u8) -> PathBuf {
@@ -980,6 +1007,52 @@ mod tests {
             ),
             Some(Effect::Allow)
         );
+    }
+
+    #[test]
+    fn deleting_a_link_is_about_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let w = root.join("w");
+        std::fs::create_dir(&w).unwrap();
+        std::fs::write(w.join("a"), "").unwrap();
+        std::os::unix::fs::symlink(w.join("a"), root.join("out")).unwrap();
+        std::os::unix::fs::symlink("a", w.join("link")).unwrap();
+        let says = |effect, pattern: &str, path: &str| {
+            decide(&[rule(effect, pattern)], &Subject::Delete(path.into()), &w, &w)
+        };
+        assert_eq!(says(Effect::Allow, "Edit(**)", "../out"), None);
+        assert_eq!(says(Effect::Allow, "Edit(**)", "link"), Some(Effect::Allow));
+        assert_eq!(says(Effect::Deny, "Edit(link)", "link"), Some(Effect::Deny));
+        assert_eq!(says(Effect::Deny, "Edit(a)", "link"), None);
+        // The answer to a question is about the same thing as the question.
+        let request = Request {
+            id: "1".into(),
+            item: None,
+            title: String::new(),
+            reason: String::new(),
+            kind: RequestKind::Edit {
+                paths: vec![w.join("link").display().to_string()],
+                diff: String::new(),
+                deletes: true,
+            },
+            options: vec![],
+        };
+        assert_eq!(Subject::of(&request).unwrap().patterns(&w), ["Edit(link)"]);
+        // The same in a copy that a subagent works in.
+        let copy = root.join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        std::fs::write(copy.join("a"), "").unwrap();
+        std::os::unix::fs::symlink("a", copy.join("link")).unwrap();
+        let original = Original {
+            copy: copy.clone(),
+            root: w.clone(),
+            folders: vec![w.clone()],
+            above: None,
+        };
+        let deny = rule(Effect::Deny, &format!("Edit({})", w.join("link").display()));
+        let link = Subject::Delete(copy.join("link"));
+        assert_eq!(decide_for(&[deny], &link, &[copy], &w, Some(&original)), Some(Effect::Deny));
     }
 
     #[test]

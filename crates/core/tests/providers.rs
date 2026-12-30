@@ -146,6 +146,10 @@ fn main() {
         ),
         ("openai_deletes_a_file", openai_deletes_a_file),
         (
+            "openai_asks_about_the_link_it_deletes",
+            openai_asks_about_the_link_it_deletes,
+        ),
+        (
             "openai_question_that_stood_open",
             openai_question_that_stood_open,
         ),
@@ -1768,7 +1772,7 @@ fn openai_sandbox_keeps_settings_and_secrets() {
     let request = run.request();
     assert_eq!(request.title, "Keep the settings this command changed?");
     assert!(
-        matches!(&request.kind, RequestKind::Edit { paths, diff } if paths.len() == 1 && diff.contains("touch y")),
+        matches!(&request.kind, RequestKind::Edit { paths, diff, .. } if paths.len() == 1 && diff.contains("touch y")),
         "{request:?}"
     );
     run.deny(&request.id);
@@ -1838,6 +1842,40 @@ fn openai_deletes_a_file() {
     assert_eq!(run.end(), TurnEnd::Completed);
     assert!(run.dir.path().join("b.txt").exists());
     assert!(run.tools().iter().any(|t| t.diff.contains("-one")));
+}
+
+fn openai_asks_about_the_link_it_deletes() {
+    let (agent, bodies) = server(vec![
+        call("delete_file", r#"{"path":"../link"}"#),
+        call("delete_file", r#"{"path":"kept"}"#),
+        call("delete_file", r#"{"path":"away"}"#),
+        say("Done"),
+    ]);
+    let mut run = start(agent, |_| {});
+    let root = run.dir.path().to_owned();
+    write(&root, "a.txt", "one");
+    std::fs::write(root.join("b.txt"), "two").unwrap();
+    let link = |to: &str, at: &str| std::os::unix::fs::symlink(root.join(to), root.join(at)).unwrap();
+    link("work/a.txt", "link");
+    link("work/a.txt", "work/kept");
+    link("b.txt", "work/away");
+    // It leads into the folder, but is not in it.
+    run.rule(Effect::Allow, "Edit(**)");
+    run.rule(Effect::Deny, "Edit(kept)");
+    run.prompt("go");
+    let request = run.request();
+    assert_eq!(request.title, "Delete ../link?");
+    assert!(
+        matches!(&request.kind, RequestKind::Edit { paths, deletes: true, .. } if paths[0].ends_with("/link")),
+        "{request:?}"
+    );
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert!(root.join("link").is_symlink() && root.join("work/kept").is_symlink());
+    assert!(!root.join("work/away").is_symlink());
+    assert!(root.join("work/a.txt").exists() && root.join("b.txt").exists());
+    let all: Vec<Value> = bodies.try_iter().collect();
+    assert!(ends(&all[2]).1.contains("forbids"), "{}", ends(&all[2]).1);
 }
 
 fn openai_question_that_stood_open() {

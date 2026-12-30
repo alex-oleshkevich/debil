@@ -1004,7 +1004,7 @@ impl Codex {
                 if paths.is_empty() && reason.is_empty() {
                     reason = "Codex did not say which files it wants to change.".into();
                 }
-                RequestKind::Edit { paths, diff }
+                RequestKind::Edit { paths, diff, deletes: false }
             }
             "item/permissions/requestApproval" => {
                 title = "Grant extra access?".into();
