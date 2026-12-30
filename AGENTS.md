@@ -44,7 +44,7 @@ Skills of others are pinned in `apm.yml`, own ones are in `.apm/skills/`. Edit t
 - **Several agents work here at once**, each on a branch in a worktree. Leave their threads, builds, containers and files alone. Tell them before
   something they depend on moves.
 - **`master` works**, and changes only through a pull request. Merge `origin/master` into your branch first, then build, run all tests and look at
-  the app. Merge the pull request yourself, with a merge commit, when it is reviewed and CI is green (Linux; a Mac runs only for a release). If CI is red on `master`,
+  the app. Merge the pull request yourself, with a merge commit, when it is reviewed and CI is green on Linux and macOS. If CI is red on `master`,
   that comes before anything else. A branch is pushed for its pull request, or when the user asks.
 - **A release** is a tag `v<version of debil>` on `master`, and `release.yml` publishes it and ships the Denrei release of the same
   version. Push a tag only when the user asks.

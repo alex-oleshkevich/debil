@@ -23,9 +23,15 @@ jobs:
     uses: ./.github/workflows/server.yml
 
   test:
-    name: Linux x86_64
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86_64, os: ubuntu-24.04 }
+          - { name: macOS arm64, os: macos-26 }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -44,7 +50,7 @@ jobs:
           DEBIL_LINES: "1"
       # For a look at the window without a build of one's own.
       - name: Pack the programs
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           mkdir programs
           cargo test --locked --workspace --features debil/driver --no-run --message-format=json |
@@ -53,7 +59,7 @@ jobs:
           cp target/debug/debil target/debug/debil-server programs/
           tar -c --zstd -f programs.tar.zst programs
       - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         with:
           name: programs
           path: programs.tar.zst
