@@ -1406,10 +1406,9 @@ impl Acp {
             true => tool.output.clone(),
             false => serde_json::to_string_pretty(&tool.input).unwrap_or_default(),
         };
+        let raw = detail.clone();
         let commands = commands_in(&tool.input, tool.tool);
-        // It calls itself something else and has a command, so only the whole call tells what it is.
-        let is_mixed = tool.tool != ToolKind::Execute && !commands.is_empty();
-        if matches!(tool.tool, ToolKind::Read | ToolKind::Search) && !paths.is_empty() && !is_mixed {
+        if matches!(tool.tool, ToolKind::Read | ToolKind::Search) && !paths.is_empty() {
             let more = besides_files(&tool.input, &paths, &Value::Null, "", &self.spec.cwd);
             if !more.is_empty() {
                 reason = format!("It also asks for {more}");
@@ -1444,7 +1443,7 @@ impl Acp {
                     editable: false,
                 }
             }
-            ToolKind::Edit if !is_mixed => {
+            ToolKind::Edit => {
                 let paths = std::mem::take(&mut paths);
                 let name = &self.spec.agent.name;
                 if paths.is_empty() {
@@ -1461,14 +1460,14 @@ impl Acp {
                     diff: tool.diff.clone(),
                 }
             }
-            ToolKind::Read | ToolKind::Search if paths.len() == 1 && !is_mixed => RequestKind::Read {
+            ToolKind::Read | ToolKind::Search if paths.len() == 1 => RequestKind::Read {
                 path: paths.remove(0),
             },
-            ToolKind::Read | ToolKind::Search if !paths.is_empty() && !is_mixed => RequestKind::Other {
+            ToolKind::Read | ToolKind::Search if !paths.is_empty() => RequestKind::Other {
                 subject: String::new(),
                 detail: paths.join("\n"),
             },
-            ToolKind::Fetch if !is_mixed => {
+            ToolKind::Fetch => {
                 let url = ["url", "uri"]
                     .iter()
                     .find_map(|key| tool.input[key].as_str());
@@ -1486,19 +1485,35 @@ impl Acp {
                 }
             }
             _ => RequestKind::Other {
-                subject: name.filter(|_| !is_mixed || tool.tool == ToolKind::Other).unwrap_or_default(),
+                subject: name.unwrap_or_default(),
                 detail,
             },
+        };
+        // A call about files or a page that also has a command: rules about files and pages can
+        // refuse it, but not allow it, and the person sees all of it.
+        let is_mixed = !matches!(tool.tool, ToolKind::Execute | ToolKind::Other) && !commands.is_empty();
+        let own = Subject::of_kind(&kind).filter(|_| is_mixed);
+        let kind = match kind {
+            kind if !is_mixed => kind,
+            kind => {
+                site = None;
+                let about = match kind {
+                    RequestKind::Edit { paths, diff } => [paths.join("\n"), diff].join("\n"),
+                    RequestKind::Read { path } => path,
+                    RequestKind::Other { detail, .. } => detail,
+                    _ => String::new(),
+                };
+                let detail = if about.contains(&raw) { about } else { [about, raw].join("\n") };
+                RequestKind::Other { subject: String::new(), detail: detail.trim().into() }
+            }
         };
         // For several files each counts for itself.
         let each: Vec<_> = (paths.iter())
             .filter(|_| matches!(tool.tool, ToolKind::Read | ToolKind::Search))
             .map(|path| self.effect(&Subject::Read(path.into())))
             .collect();
-        let edits = (is_mixed && tool.tool == ToolKind::Edit && !paths.is_empty())
-            .then(|| Subject::Edit(paths.iter().map(PathBuf::from).collect()));
         let commands = commands.into_iter().map(Subject::Exec);
-        let mut hints = hint.into_iter().chain(edits).chain(commands);
+        let mut hints = hint.into_iter().chain(own).chain(commands);
         let is_denied = hints.any(|subject| self.effect(&subject) == Some(Effect::Deny));
         let ruled = if each.contains(&Some(Effect::Deny)) || is_denied {
             Some(Answer::Deny { feedback: None })

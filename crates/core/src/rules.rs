@@ -48,7 +48,11 @@ pub enum Subject {
 
 impl Subject {
     pub fn of(request: &Request) -> Option<Self> {
-        Some(match &request.kind {
+        Self::of_kind(&request.kind)
+    }
+
+    pub fn of_kind(kind: &RequestKind) -> Option<Self> {
+        Some(match kind {
             RequestKind::Command { command, .. } => Subject::Exec(command.clone()),
             RequestKind::Edit { paths, .. } if !paths.is_empty() => {
                 Subject::Edit(paths.iter().map(PathBuf::from).collect())

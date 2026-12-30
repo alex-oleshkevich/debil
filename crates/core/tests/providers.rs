@@ -921,14 +921,15 @@ fn acp_titles_allow_nothing() {
     run.prompt("read with a command");
     let request = run.request();
     assert!(
-        matches!(&request.kind, RequestKind::Other { detail, .. } if detail.contains("rm x")),
+        matches!(&request.kind, RequestKind::Other { subject, detail }
+            if subject.is_empty() && detail.contains("rm x") && detail.contains("open.txt")),
         "{request:?}"
     );
     run.allow(&request.id);
     assert_eq!(run.end(), TurnEnd::Completed);
 
     // Nobody is asked about these: a rule already says no.
-    for prompt in ["forbidden title", "forbidden script", "forbidden beside", "forbidden edit", "several files"] {
+    for prompt in ["forbidden title", "forbidden script", "forbidden beside", "forbidden edit", "forbidden read", "several files"] {
         run.seen.clear();
         run.prompt(prompt);
         assert_eq!(run.end(), TurnEnd::Completed);
@@ -3609,6 +3610,11 @@ fn fake_acp(lines: Lines) {
                     "forbidden edit" => permission(
                         json!({ "toolCallId": "f", "title": "Work", "kind": "delete",
                         "rawInput": { "command": "git push -f" } }),
+                    ),
+                    "forbidden read" => permission(
+                        json!({ "toolCallId": "k", "title": "Work", "kind": "read",
+                        "locations": [{ "path": std::env::current_dir().unwrap().join("secret/key") }],
+                        "rawInput": { "command": "ls" } }),
                     ),
                     "read with a command" => permission(
                         json!({ "toolCallId": "r", "title": "Work", "kind": "read",
