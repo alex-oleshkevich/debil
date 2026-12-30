@@ -421,3 +421,14 @@ and MCP servers.
 
 Once, text typed right after opening the New session page was lost. Eight repeats, among them the exact same clicks, all
 worked. See [issues/lost-typing.md](issues/lost-typing.md).
+
+## Reject keeps what the person did between turns (DEB-70)
+
+Linux, X11 (Xvfb), debug build of the three branches of 0.1.0 together, scripted model.
+
+| Tried | Result |
+|---|---|
+| A turn writes a file, the person changes another file, a second turn runs a command after "Allow", then "Reject all" | The list of changes has only the two files of the agent. Both are gone, the line of the person stays |
+
+Not tried: an agent that wakes by itself, a full disk, parts rejected at once, deleting through links, redirects of fetch, saving, the questions about settings,
+the terminal app of DEB-79, a server over ssh, Claude Code, Codex and ACP, macOS.
