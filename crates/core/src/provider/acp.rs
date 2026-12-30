@@ -1509,11 +1509,11 @@ impl Acp {
         let kind = match kind {
             kind if !is_mixed => kind,
             // Still an edit, which a session that is read-only refuses. No rule allows one without paths.
-            RequestKind::Edit { paths, diff } => {
+            RequestKind::Edit { paths, diff, .. } => {
                 if !paths.is_empty() {
                     reason = format!("It is about {}. {reason}", clipped(&paths.join(", "), 1000));
                 }
-                RequestKind::Edit { paths: vec![], diff }
+                RequestKind::Edit { paths: vec![], diff, changes: vec![] }
             }
             kind => {
                 site = None;
