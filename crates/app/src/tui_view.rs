@@ -633,7 +633,7 @@ mod tests {
             self.settle();
         }
 
-        fn press(&mut self, key: &str) {
+        fn press(&mut self, key: &'static str) {
             let keystroke = Keystroke::parse(key).unwrap();
             self.cx.simulate_event(KeyDownEvent {
                 keystroke: keystroke.clone(),
