@@ -369,15 +369,24 @@ impl SessionMeta {
         }
     }
 
-    /// The last turn has not taken place.
-    pub fn drop_turn(&mut self) {
-        for dir in self.folders() {
+    /// The last turn has not taken place. False if it has to stay: it followed at once, and only
+    /// its end can still tell how the files were when the one before it ended.
+    pub fn drop_turn(&mut self) -> bool {
+        let folders = self.folders();
+        let stays = |turns: &Turns| {
+            matches!(turns.list.as_slice(), [.., before, last] if last.at_once && before.after.is_none())
+        };
+        if folders.iter().any(|dir| stays(self.turns_mut(dir).0)) {
+            return false;
+        }
+        for dir in folders {
             let turns = self.turns_mut(&dir).0;
             turns.list.pop();
             if let Some((count, _)) = &mut turns.seen {
                 *count = turns.list.len().min(*count);
             }
         }
+        true
     }
 
     /// The files of a folder after the last turn.

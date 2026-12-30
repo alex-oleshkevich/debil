@@ -328,6 +328,8 @@ struct Claude {
     /// What it asked for meanwhile, and everything after that. It asks before each tool, so
     /// nothing changes until there is an answer.
     held: VecDeque<Value>,
+    /// It was stopped before the files were noted, so it may not begin with anything any more.
+    refuses: bool,
 }
 
 /// What came of the notes. Never if there are none.
@@ -400,9 +402,14 @@ pub async fn run(mut spec: SessionSpec, io: Io, first: Prompt) -> Result<()> {
         models,
         notes: None,
         held: VecDeque::new(),
+        refuses: false,
     };
     claude.prompt(first);
     let result = claude.serve().await;
+    if claude.notes.is_some() {
+        // Its tools were still held.
+        claude.io.send(Event::Unheard);
+    }
     claude.process.stop().await;
     result
 }
@@ -421,6 +428,7 @@ impl Claude {
         }
         self.in_turn = true;
         self.interrupting = false;
+        self.refuses = false;
         self.say(prompt);
     }
 
@@ -496,6 +504,10 @@ impl Claude {
             Command::Interrupt if self.in_turn => {
                 self.interrupting = true;
                 self.control(json!({ "subtype": "interrupt" }));
+                if self.notes.is_some() {
+                    self.refuses = true;
+                    self.io.send(Event::Unheard);
+                }
                 self.go_on().await?;
             }
             Command::Answer { request, answer } => self.answer(&request, answer),
@@ -864,6 +876,10 @@ impl Claude {
         if request["subtype"] == "hook_callback" {
             let output = match request["callback_id"].as_str() {
                 Some(EDITS_HOOK) => self.edits_hook(&request["input"]),
+                _ if self.refuses => json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                    "permissionDecisionReason": "The user stopped this."
+                } }),
                 _ => self.rule_hook(&request["input"]),
             };
             self.process.send(&json!({
@@ -1151,6 +1167,7 @@ impl Claude {
         };
         self.in_turn = false;
         self.interrupting = false;
+        self.refuses = false;
         self.tasks.retain(|(_, behind)| *behind);
         self.tell_tasks();
         self.io.send(Event::TurnEnded { end });
