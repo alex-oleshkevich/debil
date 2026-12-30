@@ -463,7 +463,7 @@ struct Server {
     news: Vec<(Option<u64>, Told)>,
     /// Answers nobody has given.
     unanswered: Unanswered,
-    /// The person knows that something could not be saved.
+    /// The windows that were there know that something could not be saved.
     warned: bool,
 }
 
@@ -700,6 +700,10 @@ impl Server {
             debug: self.all_debug(),
         };
         let _ = out.send(Told::Start(start));
+        // The others were told when it happened. If nobody was, `tell` does it.
+        if let Some(text) = self.unsaved().filter(|_| self.warned) {
+            let _ = out.send(Told::News(News::Message(Level::Warning, text)));
+        }
         let mine = |(to, _): &mut (u64, Told)| *to == 0 || *to == window;
         for (_, told) in self.kept.extract_if(.., mine) {
             let _ = out.send(told);
@@ -1236,20 +1240,24 @@ impl Server {
         }
     }
 
-    /// Says once that something could not be saved, until it is.
-    fn warn_unsaved(&mut self) {
-        if self.warned {
-            return;
-        }
-        let Some(error) = self.sessions.iter().find_map(Session::unsaved) else {
-            return;
-        };
-        let text = format!(
+    /// What a person has to know while something is not saved.
+    fn unsaved(&self) -> Option<String> {
+        let error = self.sessions.iter().find_map(Session::unsaved)?;
+        Some(format!(
             "A session could not be saved: {error}. What is new in it will be lost if debil ends now. \
              Saving is tried again by itself. If the disk is full, make some room."
-        );
-        self.warned = true;
-        self.message(Level::Warning, text);
+        ))
+    }
+
+    /// Says once that something could not be saved, until it is. Without a window it waits.
+    fn warn_unsaved(&mut self) {
+        if self.warned || self.windows.is_empty() {
+            return;
+        }
+        if let Some(text) = self.unsaved() {
+            self.warned = true;
+            self.message(Level::Warning, text);
+        }
     }
 }
 

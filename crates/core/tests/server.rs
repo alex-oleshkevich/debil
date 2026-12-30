@@ -105,6 +105,7 @@ fn main() {
         ("the_computer_of_the_person_may_be_gone", the_computer_of_the_person_may_be_gone),
         ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
         ("two_windows_see_the_same", two_windows_see_the_same),
+        ("a_later_window_hears_of_the_full_disk", a_later_window_hears_of_the_full_disk),
         ("a_key_is_only_sent_where_its_agent_is_used", a_key_is_only_sent_where_its_agent_is_used),
         ("a_newer_server_takes_over", a_newer_server_takes_over),
         ("older_sessions_move_to_their_server", older_sessions_move_to_their_server),
@@ -1068,6 +1069,25 @@ fn two_windows_see_the_same(mut desk: Desk) {
     other.until("the name", |d| d.sessions[&id].title() == "One");
     other.until("the counts", |d| d.tallies.contains_key(&id));
     assert_eq!(servers(desk.real.parent().unwrap()).len(), 1);
+}
+
+fn a_later_window_hears_of_the_full_disk(mut desk: Desk) {
+    let id = desk.create("one");
+    desk.mock.asked.recv_timeout(PATIENCE).unwrap();
+    // A folder in place of the file fails like a disk that is full.
+    let file = desk.kept.join(&id).join("events.jsonl");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    desk.mock.say.send("1").unwrap();
+    let warned = |d: &Desk| d.messages().iter().filter(|text| text.contains("could not be saved")).count();
+    desk.until("the warning", |d| warned(d) == 1);
+    let mut other = from_elsewhere(&desk);
+    other.client.meet(&other.host.clone().unwrap());
+    other.until("the warning in the other window", |d| warned(d) == 1);
+    // The first one is not told again.
+    desk.to(&id, Do::Rename("One".into()));
+    desk.until("the name", |d| d.sessions[&id].title() == "One");
+    assert_eq!(warned(&desk), 1);
 }
 
 /// One that fails, one that passes, and one that waits for a file.
