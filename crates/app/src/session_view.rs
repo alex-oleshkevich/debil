@@ -1652,8 +1652,17 @@ impl SessionView {
                     .into_any_element(),
             ),
         };
-        let buttons = self.request_buttons(&request, editing.is_some(), cx);
-        let answers = h_flex().flex_wrap().gap_2().children(buttons);
+        let mut buttons = self.request_buttons(&request, editing.is_some(), cx);
+        let answers = h_flex().flex_wrap().gap_2();
+        let answers = if request.options.is_empty() {
+            answers.children(buttons)
+        } else {
+            // However many and long they are, the last one, which refuses, stays in sight.
+            let last = buttons.pop();
+            let list = h_flex().id("answers").flex_wrap().gap_2().max_w_full();
+            let list = list.max_h(px(220.)).overflow_y_scroll().children(buttons);
+            answers.child(list).children(last)
+        };
         card(cx)
             .id("request")
             .role(Role::Group)
@@ -1689,14 +1698,7 @@ impl SessionView {
                 this.child(div().text_color(p.soft).child(visible(&request.reason)))
             })
             .child(body)
-            .child(match request.options.is_empty() {
-                true => answers.into_any_element(),
-                // However many and long they are, none is pushed out of the window.
-                false => {
-                    let list = div().id("answers").max_h(px(220.)).overflow_y_scroll();
-                    list.child(answers).into_any_element()
-                }
-            })
+            .child(answers)
             .into_any_element()
     }
 
