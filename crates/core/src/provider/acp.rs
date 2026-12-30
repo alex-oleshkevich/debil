@@ -1443,8 +1443,7 @@ impl Acp {
                     let raw = whole(&tool.input);
                     reason = format!("{reason} {name} did not show the change. {raw}").trim().into();
                 } else {
-                    // The diff tells the texts, but not that all places are meant.
-                    let more = besides(&tool.input, |_, value| *value != true && !value.is_number());
+                    let more = besides_diff(&tool.input, &paths, &call["content"], &tool.diff, &self.spec.cwd);
                     if !more.is_empty() {
                         reason = format!("{reason} It also asks for {more}").trim().into();
                     }
@@ -1744,10 +1743,45 @@ fn besides(input: &Value, told: impl Fn(&str, &Value) -> bool) -> String {
         return whole(input);
     };
     let all = all.iter().filter(|(key, value)| {
-        let usual = value.is_null() || (key.ends_with("background") && **value == false);
-        !usual && !told(key, value)
+        !is_usual(key, value) && !told(key, value)
     });
     let all: Vec<_> = all.map(|(key, value)| format!("{key}: {value}")).collect();
+    clipped(&all.join(", "), 500)
+}
+
+/// What says nothing, though agents often send it.
+fn is_usual(key: &str, value: &Value) -> bool {
+    value.is_null() || (*value == false && (key.ends_with("background") || key.ends_with("replace_all")))
+}
+
+/// What an edit asks for that neither its files nor its diff show, however deep it is.
+fn besides_diff(input: &Value, paths: &[String], content: &Value, diff: &str, cwd: &Path) -> String {
+    fn leaves<'a>(name: String, value: &'a Value, all: &mut Vec<(String, &'a Value)>) {
+        match value {
+            Value::Object(fields) => {
+                let dot = if name.is_empty() { "" } else { "." };
+                fields.iter().for_each(|(key, value)| leaves(format!("{name}{dot}{key}"), value, all));
+            }
+            Value::Array(list) => {
+                let list = list.iter().enumerate();
+                list.for_each(|(n, value)| leaves(format!("{name}[{n}]"), value, all));
+            }
+            _ => all.push((name, value)),
+        }
+    }
+    let parts = content.as_array().into_iter().flatten();
+    let texts: Vec<_> = parts.flat_map(|part| [&part["oldText"], &part["newText"]]).collect();
+    let lines: HashSet<&str> = diff.lines().filter_map(|line| line.get(1..)).collect();
+    let told = |value: &Value| {
+        let Some(text) = value.as_str() else { return false };
+        paths.iter().any(|path| cwd.join(path) == cwd.join(text))
+            || texts.contains(&value)
+            || text.lines().all(|line| lines.contains(line))
+    };
+    let mut all = Vec::new();
+    leaves(String::new(), input, &mut all);
+    let all = all.into_iter().filter(|(name, value)| !is_usual(name, value) && !told(value));
+    let all: Vec<_> = all.map(|(name, value)| format!("{name}: {value}")).collect();
     clipped(&all.join(", "), 500)
 }
 
@@ -2071,6 +2105,19 @@ mod tests {
         assert_eq!(end("", raw(json!({ "reason": "no" }))), failed(r#"{"reason":"no"}"#));
         let done = json!({ "status": "completed", "rawOutput": { "output": "" } });
         assert_eq!(end("", done), (ToolStatus::Done, String::new()));
+    }
+
+    #[test]
+    fn a_question_tells_what_the_diff_of_an_edit_does_not() {
+        let content = json!([{ "type": "diff", "path": "a", "oldText": "one", "newText": "two" }]);
+        let paths = ["/w/a".to_owned()];
+        let more = |input: Value| besides_diff(&input, &paths, &content, "-one\n+two\n same\n", Path::new("/w"));
+        let plain = json!({ "file_path": "a", "old": "one", "new": "two\nsame", "replace_all": false });
+        assert_eq!(more(plain), "");
+        let odd = json!({ "path": "/w/a", "edits": [{ "old": "one", "new": "two", "replace_all": true }] });
+        assert_eq!(more(odd), "edits[0].replace_all: true");
+        assert_eq!(more(json!({ "path": "/etc/b" })), r#"path: "/etc/b""#);
+        assert_eq!(more(json!({ "mode": "everywhere" })), r#"mode: "everywhere""#);
     }
 
     #[test]
