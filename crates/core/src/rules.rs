@@ -277,9 +277,13 @@ impl Rule {
                 // The rule may name a link.
                 return fits(&full) || !allows && fits(&base.join(path));
             }
+            // What is forbidden or asked about is so under the name of a link, too.
+            let named = base.join(path);
+            let mut places = folders.iter().chain(&roots);
             roots
                 .iter()
                 .any(|root| full.strip_prefix(root).is_ok_and(fits))
+                || !allows && places.any(|root| named.strip_prefix(root).is_ok_and(fits))
         };
         // Allowing needs every file covered; denying needs only one.
         if allows {

@@ -110,6 +110,10 @@ fn main() {
             codex_asks_before_it_changes_what_runs_later,
         ),
         (
+            "codex_asks_about_a_link_by_both_names",
+            codex_asks_about_a_link_by_both_names,
+        ),
+        (
             "codex_is_told_about_rules_folders_and_the_model",
             codex_is_told_about_rules_folders_and_the_model,
         ),
@@ -882,6 +886,37 @@ fn codex_asks_before_it_changes_what_runs_later() {
         });
         assert_eq!(run.end(), TurnEnd::Completed);
         assert!(run.text().contains(&format!("{file} decline")), "{}", run.text());
+    }
+}
+
+fn codex_asks_about_a_link_by_both_names() {
+    let mut run = start(agent(Backend::Codex, "codex"), |spec| {
+        spec.mode = Mode::Code;
+        rule(spec, Effect::Deny, "Edit(notes.txt)");
+        for (link, to) in [(".claude/settings.json", "../config/shared.json"), ("notes.txt", "plain.txt")] {
+            let link = spec.cwd.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, link).unwrap();
+        }
+    });
+    write(run.dir.path(), "config/shared.json", "{}");
+    write(run.dir.path(), "plain.txt", "one");
+    for (link, real) in [(".claude/settings.json", "config/shared.json"), ("notes.txt", "plain.txt")] {
+        run.prompt(&format!("edits of {link}"));
+        let request = run.request();
+        let RequestKind::Edit { paths, .. } = &request.kind else { panic!("{request:?}") };
+        assert!(paths.iter().any(|path| path.ends_with(link)), "{paths:?}");
+        assert!(paths.iter().any(|path| path.ends_with(real)), "{paths:?}");
+        // The rule is found from what the request says, which is where a session looks for it.
+        let subject = debil_core::rules::Subject::of(&request).unwrap();
+        let work = run.dir.path().join("work");
+        let found = debil_core::rules::decide(&run.rules.for_project(&work), &subject, &work, &work);
+        assert_eq!(found, (link == "notes.txt").then_some(Effect::Deny));
+        run.send(Command::Answer {
+            request: request.id,
+            answer: Answer::Deny { feedback: None },
+        });
+        assert_eq!(run.end(), TurnEnd::Completed);
     }
 }
 

@@ -13,7 +13,7 @@ use crate::store::Team;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const START: Duration = Duration::from_secs(60);
@@ -1094,11 +1094,21 @@ impl Codex {
         matches!(effect, Some(rules::Effect::Deny | rules::Effect::Ask))
     }
 
-    /// The files of a pending change, with links followed.
+    /// The files of a pending change. One behind a link is there under both names, since either
+    /// may be a setting or named by a rule.
     fn edited(&self, item: &Option<String>) -> Vec<PathBuf> {
         let paths = self.edit(item).and_then(|tool| tool.input.as_array());
         let paths = paths.into_iter().flatten().filter_map(Value::as_str);
-        paths.map(|path| rules::resolve(&self.spec.cwd, Path::new(path))).collect()
+        let mut found = Vec::new();
+        for path in paths {
+            let named = without_dots(&self.spec.cwd.join(path));
+            let real = rules::resolve(&self.spec.cwd, Path::new(path));
+            if named != real {
+                found.push(named);
+            }
+            found.push(real);
+        }
+        found
     }
 
     /// True when every file of the pending change is inside the workspace and no rule objects.
@@ -1164,6 +1174,19 @@ impl Codex {
             self.command(Command::Steer(text.into()));
         }
     }
+}
+
+/// The path as it was written, without `.` and `..`. Links are not looked at.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => drop(plain.pop()),
+            Component::CurDir => {}
+            part => plain.push(part),
+        }
+    }
+    plain
 }
 
 fn allows(answer: &Answer) -> bool {
