@@ -351,6 +351,8 @@ enum About {
 struct Named {
     tool: Option<String>,
     paths: BTreeSet<String>,
+    /// What happens to them, if it is an edit.
+    change: FileChange,
 }
 
 /// A mode or model that was asked for and not confirmed yet.
@@ -1185,6 +1187,13 @@ impl Acp {
         if let Some(tool) = call["name"].as_str() {
             named.tool = Some(tool.into());
         }
+        if let Some(kind) = call["kind"].as_str() {
+            named.change = match kind {
+                "delete" => FileChange::Delete,
+                "move" => FileChange::Move,
+                _ => FileChange::Edit,
+            };
+        }
     }
 
     fn request(&mut self, reply: Responder, method: &str, params: &Value) {
@@ -1277,7 +1286,7 @@ impl Acp {
                 let old = std::fs::read_to_string(&path).ok();
                 let diff = file_diff(&shown, old.as_deref(), params["content"].as_str());
                 let paths = vec![path.display().to_string()];
-                (format!("Edit {shown}?"), RequestKind::Edit { paths, diff, deletes: false })
+                (format!("Edit {shown}?"), RequestKind::Edit { paths, diff, changes: vec![] })
             }
             false => {
                 let path = path.display().to_string();
@@ -1370,7 +1379,8 @@ impl Acp {
         let key = item.clone().unwrap_or_default();
         self.name(&key, call);
         let named = &self.named[&key];
-        let (name, mut paths) = (named.tool.clone(), Vec::from_iter(named.paths.clone()));
+        let (name, change) = (named.tool.clone(), named.change);
+        let mut paths = Vec::from_iter(named.paths.clone());
         if item.is_none() {
             self.named.remove(&key);
         }
@@ -1425,9 +1435,9 @@ impl Acp {
                     reason = format!("{name} did not say which files it wants to change.");
                 }
                 RequestKind::Edit {
+                    changes: vec![change; paths.len()],
                     paths,
                     diff: tool.diff.clone(),
-                    deletes: false,
                 }
             }
             ToolKind::Read | ToolKind::Search if paths.len() == 1 => RequestKind::Read {
@@ -1480,6 +1490,7 @@ impl Acp {
             && count("allow_always") <= usize::from(!vague);
         let title = match &kind {
             RequestKind::Command { .. } => "Run this command?".into(),
+            RequestKind::Edit { .. } if change == FileChange::Delete => "Delete these files?".into(),
             RequestKind::Edit { .. } => "Apply these edits?".into(),
             RequestKind::Read { path } => {
                 format!("Read {}?", display_path(path, &self.spec.cwd))
@@ -1570,8 +1581,10 @@ impl Acp {
                 tool.status = ToolStatus::Declined;
                 self.io.send(Event::item(item, Body::Tool(tool.clone())));
             } else {
-                let paths = self.named.get(&item).map(|n| n.paths.clone());
-                for path in paths.unwrap_or_default() {
+                // Who lets a file go away has not agreed to what may be written there.
+                let named = self.named.get(&item);
+                let named = named.filter(|n| n.change != FileChange::Delete);
+                for path in named.map(|n| n.paths.clone()).unwrap_or_default() {
                     let path = crate::rules::resolve(&self.spec.cwd, Path::new(&path));
                     self.allowed.insert((tool.tool == ToolKind::Edit, path));
                 }

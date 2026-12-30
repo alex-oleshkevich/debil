@@ -150,6 +150,14 @@ fn main() {
             openai_asks_about_the_link_it_deletes,
         ),
         (
+            "openai_deletes_a_link_without_reading_what_it_leads_to",
+            openai_deletes_a_link_without_reading_what_it_leads_to,
+        ),
+        (
+            "what_agents_delete_is_checked_as_a_link",
+            what_agents_delete_is_checked_as_a_link,
+        ),
+        (
             "openai_asks_the_rules_where_a_page_moved_to",
             openai_asks_the_rules_where_a_page_moved_to,
         ),
@@ -1877,7 +1885,7 @@ fn openai_asks_about_the_link_it_deletes() {
     let request = run.request();
     assert_eq!(request.title, "Delete ../link?");
     assert!(
-        matches!(&request.kind, RequestKind::Edit { paths, deletes: true, .. } if paths[0].ends_with("/link")),
+        matches!(&request.kind, RequestKind::Edit { paths, changes, .. } if paths[0].ends_with("/link") && *changes == [FileChange::Delete]),
         "{request:?}"
     );
     run.deny(&request.id);
@@ -1887,6 +1895,66 @@ fn openai_asks_about_the_link_it_deletes() {
     assert!(root.join("work/a.txt").exists() && root.join("b.txt").exists());
     let all: Vec<Value> = bodies.try_iter().collect();
     assert!(ends(&all[2]).1.contains("forbids"), "{}", ends(&all[2]).1);
+}
+
+fn openai_deletes_a_link_without_reading_what_it_leads_to() {
+    let (agent, _bodies) = server(vec![
+        call("delete_file", r#"{"path":"pipe-link"}"#),
+        call("delete_file", r#"{"path":"key-link"}"#),
+        call("delete_file", r#"{"path":"text-link"}"#),
+        say("Done"),
+    ]);
+    let mut run = start(agent, |_| {});
+    let work = run.dir.path().join("work");
+    // Whoever reads this waits for somebody who writes.
+    let made = std::process::Command::new("mkfifo").arg(work.join("pipe")).status();
+    assert!(made.unwrap().success());
+    write(run.dir.path(), "key", "secret");
+    write(run.dir.path(), "text", "one");
+    for name in ["pipe", "key", "text"] {
+        std::os::unix::fs::symlink(name, work.join(format!("{name}-link"))).unwrap();
+    }
+    run.rule(Effect::Deny, "Read(key)");
+    run.prompt("go");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    for name in ["pipe", "key", "text"] {
+        assert!(!work.join(format!("{name}-link")).is_symlink(), "{name}");
+        assert!(work.join(name).exists(), "{name}");
+    }
+    assert!(run.tools().iter().all(|tool| tool.diff.is_empty()));
+}
+
+fn what_agents_delete_is_checked_as_a_link() {
+    for (backend, kind) in [(Backend::Codex, "codex"), (Backend::Acp, "acp")] {
+        let mut run = start(agent(backend, kind), |_| {});
+        let root = run.dir.path().to_owned();
+        write(&root, "a.txt", "one");
+        std::os::unix::fs::symlink(root.join("work/a.txt"), root.join("link")).unwrap();
+        run.prompt("delete ../link");
+        let request = run.request();
+        assert_eq!(request.title, "Delete these files?", "{kind}");
+        assert!(
+            matches!(&request.kind, RequestKind::Edit { changes, .. } if *changes == [FileChange::Delete]),
+            "{kind}: {request:?}"
+        );
+        // The session decides by the request. The link leads into the folder, but is not in it.
+        let subject = debil_core::rules::Subject::of(&request).unwrap();
+        let allow = [Rule::parse(Effect::Allow, "Edit(**)").unwrap()];
+        let work = root.join("work");
+        assert_eq!(debil_core::rules::decide(&allow, &subject, &work, &work), None, "{kind}");
+        run.deny(&request.id);
+        assert_eq!(run.end(), TurnEnd::Completed);
+    }
+    // A move writes a file as well, and that one is outside.
+    let mut run = start(agent(Backend::Codex, "codex"), |_| {});
+    run.prompt("move ../out.txt");
+    let request = run.request();
+    assert!(
+        matches!(&request.kind, RequestKind::Edit { paths, .. } if paths[1].ends_with("../out.txt")),
+        "{request:?}"
+    );
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
 }
 
 fn openai_asks_the_rules_where_a_page_moved_to() {
@@ -3515,6 +3583,21 @@ fn fake_codex(lines: Lines) {
                             params["effort"], params["serviceTierForTurn"]
                         ));
                     }
+                    text if text.starts_with("delete ") || text.starts_with("move ") => {
+                        let (verb, name) = text.split_once(' ').unwrap();
+                        let cwd = std::env::current_dir().unwrap();
+                        let change = match verb {
+                            "delete" => json!({ "path": cwd.join(name), "kind": { "type": "delete" }, "diff": "" }),
+                            _ => json!({ "path": cwd.join("a.txt"), "diff": "",
+                                "kind": { "type": "update", "move_path": cwd.join(name) } }),
+                        };
+                        out(turn(
+                            "item/started",
+                            json!({ "item": { "type": "fileChange", "id": "gone", "status": "inProgress",
+                            "changes": [change] } }),
+                        ));
+                        ask(30, "item/fileChange/requestApproval", json!({ "itemId": "gone" }));
+                    }
                     "edits" => {
                         for (n, name) in ["ok.txt", "secret.txt"].iter().enumerate() {
                             let path = std::env::current_dir().unwrap().join(name);
@@ -3703,6 +3786,12 @@ fn fake_acp(lines: Lines) {
                         permission(
                             json!({ "toolCallId": "d", "title": "Read", "kind": "read", "locations": [
                             { "path": cwd.join("open.txt") }, { "path": cwd.join("secret/key") }] }),
+                        );
+                    }
+                    text if text.starts_with("delete ") => {
+                        let path = std::env::current_dir().unwrap().join(&text["delete ".len()..]);
+                        permission(
+                            json!({ "toolCallId": "g", "title": "Delete", "kind": "delete", "locations": [{ "path": path }] }),
                         );
                     }
                     text if text.starts_with("write ") || text.starts_with("read ") => {

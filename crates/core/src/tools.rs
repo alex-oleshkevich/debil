@@ -192,8 +192,8 @@ pub fn prepare_delete(args: &Value, cwd: &Path) -> Result<(PathBuf, String)> {
         "{shown} is a directory. Delete its files, or use a command"
     );
     // Of other files than texts there is nothing to show.
-    let old = std::fs::read_to_string(&path).ok();
-    let old = old.filter(|_| about.is_file() && about.len() <= MAX_FILE);
+    let shows = about.is_file() && about.len() <= MAX_FILE;
+    let old = shows.then(|| std::fs::read_to_string(&path).ok()).flatten();
     let diff = old.map(|old| file_diff(&shown.to_string(), Some(&old), None));
     Ok((path, diff.unwrap_or_default()))
 }

@@ -882,7 +882,7 @@ impl Claude {
                 RequestKind::Edit {
                     paths: vec![path.into()],
                     diff: preview_diff(input, cwd),
-                    deletes: false,
+                    changes: vec![],
                 }
             }
             "ExitPlanMode" => RequestKind::Plan { text: text("plan") },

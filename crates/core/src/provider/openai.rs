@@ -736,7 +736,10 @@ impl Need {
 /// What the rules are asked about before a file is written or deleted.
 fn changes(access: &Access, path: &Path) -> Subject {
     match access {
-        Access::Delete(_) => Subject::Delete(path.into()),
+        Access::Delete(_) => Subject::Change {
+            edits: vec![],
+            deletes: vec![path.into()],
+        },
         _ => Subject::Edit(vec![path.into()]),
     }
 }
@@ -1835,9 +1838,11 @@ impl Loop {
         }
         let mut edit = None;
         if let Access::Write(path) | Access::Delete(path) = &access {
-            // Before the file is read: what an edit fails with tells about its content.
+            // Before the file is read: what an edit fails with tells about its content. Of a link
+            // that goes away nothing is read.
+            let reads = !(matches!(access, Access::Delete(_)) && path.is_symlink());
             if self.forbidden(&changes(&access, path))
-                || self.forbidden(&Subject::Read(path.clone()))
+                || reads && self.forbidden(&Subject::Read(path.clone()))
             {
                 card.status = ToolStatus::Declined;
                 self.show(&call.id, Body::Tool(card));
@@ -2019,7 +2024,7 @@ impl Loop {
         let kind = RequestKind::Edit {
             paths: paths.iter().map(|p| p.display().to_string()).collect(),
             diff,
-            deletes: false,
+            changes: vec![],
         };
         let reason = "Git and agents take commands from files like these and run them later, outside the sandbox.";
         let title = "Keep the settings this command changed?".to_owned();
@@ -2173,7 +2178,10 @@ impl Loop {
                         RequestKind::Edit {
                             paths: vec![path.display().to_string()],
                             diff: card.diff.clone(),
-                            deletes: matches!(access, Access::Delete(_)),
+                            changes: vec![match access {
+                                Access::Delete(_) => FileChange::Delete,
+                                _ => FileChange::Edit,
+                            }],
                         },
                     )
                 }

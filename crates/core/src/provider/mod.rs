@@ -98,6 +98,12 @@ impl SessionSpec {
         folders.any(|dir| place.starts_with(crate::rules::resolve(dir, dir)))
     }
 
+    /// Whether all files that something is about are there.
+    fn holds_all(&self, subject: &Subject) -> bool {
+        let places = subject.places(&self.cwd);
+        !places.is_empty() && places.iter().all(|place| self.holds(place))
+    }
+
     /// Whether a path in one of the session's folders is kept from agents, as `.gitignore` has it.
     fn ignored(&self, path: &Path) -> bool {
         self.ignored_at(path, &crate::rules::resolve(&self.cwd, path))
