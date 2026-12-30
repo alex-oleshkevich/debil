@@ -23,7 +23,7 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const EXIT_GRACE: Duration = Duration::from_millis(3500);
 
 /// A very large repository may take longer; then going back to a message is not offered.
-const SNAPSHOT: Duration = Duration::from_secs(20);
+pub(crate) const SNAPSHOT: Duration = Duration::from_secs(20);
 
 /// What was noted about the files, once that is done.
 pub(crate) type Notes = Pin<Box<dyn Future<Output = Vec<Event>> + Send>>;
@@ -249,6 +249,8 @@ async fn supervise(
     let mut ending = false;
     let mut finished = false;
     let mut working = false;
+    // The agent itself is in a turn. It can begin one while a message still waits.
+    let mut awake = false;
     // While the files are noted, the message waits, and what is sent after it.
     let mut notes: Option<Notes> = None;
     let mut held: Vec<Command> = Vec::new();
@@ -266,6 +268,9 @@ async fn supervise(
             }
             event = event_rx.recv() => match event {
                 Some(Event::Stopped { error }) => {
+                    if notes.is_some() && !awake {
+                        let _ = events.send(Event::Unheard);
+                    }
                     let error = if ending { None } else { error };
                     let _ = events.send(Event::Stopped { error });
                     return;
@@ -273,12 +278,14 @@ async fn supervise(
                 Some(event) => {
                     if matches!(event, Event::TurnStarted) {
                         working = true;
+                        awake = true;
                         if let Some(bridge) = &mut bridge {
                             bridge.begin_turn();
                         }
                     }
                     if let Event::TurnEnded { end } = &event {
                         working = false;
+                        awake = false;
                         if !ending {
                             deadline = None;
                         }
@@ -324,14 +331,21 @@ async fn supervise(
                         }
                         // The agent has not heard of the message yet, and never will.
                         Command::Interrupt if notes.take().is_some() => {
-                            working = false;
                             held.retain(|c| !matches!(c, Command::Prompt(_) | Command::Steer(_)));
                             for command in held.drain(..) {
                                 let _ = inner_tx.send(command);
                             }
+                            if awake {
+                                // It has gone on by itself, and that is what stops.
+                                deadline = Some(Instant::now() + STOP_GRACE);
+                                let _ = inner_tx.send(Command::Interrupt);
+                                continue;
+                            }
+                            working = false;
                             if let Some(bridge) = &mut bridge {
                                 bridge.end_turn(&events);
                             }
+                            let _ = events.send(Event::Unheard);
                             let _ = events.send(Event::TurnEnded { end: TurnEnd::Interrupted });
                             continue;
                         }
@@ -339,7 +353,9 @@ async fn supervise(
                             deadline = deadline.or(Some(Instant::now() + STOP_GRACE))
                         }
                         Command::Shutdown => {
-                            notes = None;
+                            if notes.take().is_some() && !awake {
+                                let _ = events.send(Event::Unheard);
+                            }
                             held.clear();
                             ending = true;
                             deadline = Some(Instant::now() + EXIT_GRACE);

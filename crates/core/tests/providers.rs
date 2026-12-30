@@ -727,6 +727,13 @@ fn stop_is_heard_while_the_files_are_noted() {
     assert_eq!(run.end(), TurnEnd::Completed);
     let noted = |e: &Event| matches!(e, Event::Snapshot { .. });
     assert_eq!(run.seen.iter().filter(|e| noted(e)).count(), 1);
+    let unheard = |run: &Run| run.seen.iter().filter(|e| **e == Event::Unheard).count();
+    assert_eq!(unheard(&run), 1);
+    // The same if all of it ends.
+    run.prompt("hi");
+    run.send(Command::Shutdown);
+    assert_eq!(run.stopped(), None);
+    assert_eq!(unheard(&run), 2);
 }
 
 fn a_crash_shows_stderr() {

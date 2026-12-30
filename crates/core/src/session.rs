@@ -130,8 +130,10 @@ pub struct Session {
     granted: Vec<Rule>,
     /// The message the current turn began with, unless the agent began it by itself.
     turn_item: Option<String>,
-    /// What is sent now follows the end of a turn at once.
+    /// The turn that begins now follows the end of another one at once.
     pub(crate) at_once: bool,
+    /// The agent never got the message of the current turn.
+    unheard: bool,
     commands: Option<UnboundedSender<Command>>,
     /// In a copy: whether the original has an agent.
     live: bool,
@@ -198,6 +200,7 @@ impl Session {
             granted: vec![],
             turn_item: None,
             at_once: false,
+            unheard: false,
             commands: None,
             live: false,
             untold: Default::default(),
@@ -254,6 +257,11 @@ impl Session {
 
     pub fn is_running(&self) -> bool {
         self.meta.in_turn
+    }
+
+    /// It runs, and the agent knows of it.
+    pub(crate) fn is_heard(&self) -> bool {
+        self.meta.in_turn && !self.unheard
     }
 
     /// Also when the turn is over and a subagent goes on by itself.
@@ -534,6 +542,7 @@ impl Session {
         self.meta.last_end = None;
         self.meta.updated = now();
         self.meta.begin_turn(self.at_once);
+        self.unheard = false;
         self.interrupting = false;
         self.asks_plan = agent.backend == Backend::Claude;
         self.flush(store);
@@ -1098,6 +1107,17 @@ impl Session {
 
     // ---- Things the agent does ----
 
+    /// How the agent left the files in the turn that ends now.
+    pub(crate) fn end_noted(&mut self, trees: Vec<(PathBuf, String)>) {
+        let folders = self.meta.folders();
+        for (dir, tree) in trees {
+            // A folder may have been taken away meanwhile.
+            if folders.contains(&dir) {
+                self.meta.end_turn(&dir, tree);
+            }
+        }
+    }
+
     /// Applies one event. Returns true if it deserves attention: a finished turn or a question.
     pub fn apply(&mut self, event: Event, store: &Store, rules: &RuleStore) -> bool {
         let mut notable = false;
@@ -1106,7 +1126,8 @@ impl Session {
                 if !self.meta.in_turn {
                     self.meta.in_turn = true;
                     // What a person did since the last turn is not the work of the agent.
-                    self.meta.begin_turn(false);
+                    self.meta.begin_turn(self.at_once);
+                    self.unheard = false;
                     self.turn_item = None;
                     self.begin_turn();
                     self.meta.last_end = None;
@@ -1125,6 +1146,13 @@ impl Session {
                     None => self.meta.note_before(&dir, tree),
                 }
                 self.save_meta(store);
+            }
+            Event::Unheard => {
+                if self.is_heard() {
+                    self.unheard = true;
+                    self.meta.drop_turn();
+                    self.save_meta(store);
+                }
             }
             Event::Request(request) => {
                 if let RequestKind::Plan { text } = &request.kind {
@@ -2156,6 +2184,50 @@ mod tests {
             f.session.meta.end_turn(&dir, "after 2".into());
             let others = f.session.meta.others(&dir, Some("base".into()));
             assert_eq!(others.is_some(), ended && woke, "{ended} {woke}");
+        }
+    }
+
+    #[test]
+    fn a_message_the_agent_never_got_leaves_no_turn() {
+        // The person may also have looked at everything meanwhile.
+        for looked in [false, true] {
+            let mut f = fixture();
+            let dir = f.session.meta.cwd.clone();
+            let noted = |tree: &str| Event::Snapshot {
+                dir: dir.clone(),
+                tree: tree.into(),
+            };
+            let end = |end| Event::TurnEnded { end };
+            f.session.meta.begin_turn(false);
+            f.apply(noted("before 1"));
+            f.session.meta.end_turn(&dir, "after 1".into());
+            f.apply(end(TurnEnd::Completed));
+            f.session.meta.in_turn = true;
+            f.session.meta.begin_turn(false);
+            let mut base = "base";
+            if looked {
+                base = "seen";
+                f.session.meta.seen_all(&dir, base.into());
+            }
+            f.apply(Event::Unheard);
+            assert!(!f.session.is_heard() && f.session.is_running());
+            f.apply(end(TurnEnd::Interrupted));
+            assert_eq!(f.session.meta.turns.list.len(), 1);
+            f.apply(Event::TurnStarted);
+            assert!(f.session.is_heard());
+            f.apply(noted("before 2"));
+            f.session.meta.end_turn(&dir, "after 2".into());
+            f.apply(end(TurnEnd::Completed));
+            let others = f.session.meta.others(&dir, Some(base.into())).unwrap();
+            let others: Vec<_> = others.iter().map(|(from, to)| (from.as_str(), to.as_deref())).collect();
+            let last = ("after 2", None);
+            match looked {
+                true => assert_eq!(others, [("seen", Some("before 2")), last]),
+                false => assert_eq!(
+                    others,
+                    [("base", Some("before 1")), ("after 1", Some("before 2")), last]
+                ),
+            }
         }
     }
 

@@ -369,6 +369,17 @@ impl SessionMeta {
         }
     }
 
+    /// The last turn has not taken place.
+    pub fn drop_turn(&mut self) {
+        for dir in self.folders() {
+            let turns = self.turns_mut(&dir).0;
+            turns.list.pop();
+            if let Some((count, _)) = &mut turns.seen {
+                *count = turns.list.len().min(*count);
+            }
+        }
+    }
+
     /// The files of a folder after the last turn.
     pub fn end_turn(&mut self, dir: &Path, tree: String) {
         if let Some(turn) = self.turns_mut(dir).0.list.last_mut() {
