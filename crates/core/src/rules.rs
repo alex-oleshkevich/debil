@@ -193,8 +193,9 @@ impl Rule {
         if matches!(subject, Subject::Read(_)) {
             return true;
         }
-        subject.files().into_iter().all(|(path, _)| {
-            let within = folders.iter().find_map(|dir| path.strip_prefix(dir).ok());
+        let real: Vec<PathBuf> = folders.iter().map(|dir| resolve(dir, dir)).collect();
+        let named = |path: &Path| {
+            let within = folders.iter().chain(&real).find_map(|dir| path.strip_prefix(dir).ok());
             let path = within.unwrap_or(path);
             let settings = |name: &str| is_control(Path::new(name));
             !is_control(path)
@@ -202,7 +203,11 @@ impl Rule {
                     .iter()
                     .filter_map(|name| name.to_str())
                     .any(|name| settings(name) && self.pattern.contains(name))
-        })
+        };
+        // Through a link it may be a setting by either name.
+        let base = folders.first().map(PathBuf::as_path).unwrap_or(Path::new(""));
+        let files = subject.files();
+        files.into_iter().all(|(path, find)| named(path) && named(&find(base, path)))
     }
 
     /// How closely the rule describes this, if it does at all.
@@ -1045,6 +1050,27 @@ mod tests {
             ),
             Some(Effect::Allow)
         );
+    }
+
+    #[test]
+    fn all_files_are_not_the_settings_behind_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(w.join(".claude")).unwrap();
+        std::fs::write(w.join(".claude/settings.json"), "").unwrap();
+        std::os::unix::fs::symlink(".claude/settings.json", w.join("x")).unwrap();
+        std::os::unix::fs::symlink(".claude", w.join("alias")).unwrap();
+        let says = |pattern: &str, path: &str, kind| {
+            let subject = Subject::change(&[path.to_owned()], &[kind]);
+            decide(&[rule(Effect::Allow, pattern)], &subject, &w, &w)
+        };
+        let yes = Some(Effect::Allow);
+        assert_eq!(says("Edit(**)", "plain", FileChange::Edit), yes);
+        assert_eq!(says("Edit(**)", "x", FileChange::Edit), None);
+        assert_eq!(says("Edit(.claude/**)", "x", FileChange::Edit), yes);
+        // Here only the link goes away, and there the settings.
+        assert_eq!(says("Edit(**)", "x", FileChange::Delete), yes);
+        assert_eq!(says("Edit(**)", "alias/settings.json", FileChange::Delete), None);
     }
 
     #[test]

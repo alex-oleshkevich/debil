@@ -121,6 +121,10 @@ fn main() {
         ("acp_titles_allow_nothing", acp_titles_allow_nothing),
         ("acp_files_ask_first", acp_files_ask_first),
         ("a_link_is_checked_by_both_names", a_link_is_checked_by_both_names),
+        (
+            "claude_asks_before_it_edits_settings",
+            claude_asks_before_it_edits_settings,
+        ),
         ("acp_sign_in_in_the_middle", acp_sign_in_in_the_middle),
         ("acp_terminal_sign_in", acp_terminal_sign_in),
         (
@@ -1057,6 +1061,23 @@ fn a_link_is_checked_by_both_names() {
         run.prompt("write notes.txt");
         assert_eq!(run.end(), TurnEnd::Completed);
         assert_eq!(std::fs::read_to_string(work.join("plain.txt")).unwrap(), "old");
+    }
+}
+
+fn claude_asks_before_it_edits_settings() {
+    for all in [false, true] {
+        let mut run = start(agent(Backend::Claude, "claude"), |spec| {
+            spec.mode = Mode::Code;
+            if all {
+                rule(spec, Effect::Allow, "Edit(**)");
+            }
+        });
+        write(run.dir.path(), ".claude/settings.json", "{}");
+        let link = run.dir.path().join("work/x");
+        std::os::unix::fs::symlink(".claude/settings.json", link).unwrap();
+        run.prompt("settings");
+        assert_eq!(run.end(), TurnEnd::Completed);
+        assert!(run.text().contains("[ask][ask][none]"), "{}", run.text());
     }
 }
 
@@ -3536,7 +3557,7 @@ fn fake_claude(lines: Lines) {
                 json!({ "type": "control_request", "request_id": "late", "request": { "subtype": "can_use_tool",
                 "tool_name": "Bash", "tool_use_id": "b1", "agent_id": "a1", "input": { "command": "ls" } } }),
             ),
-            kind @ ("hooks" | "shells") => {
+            kind @ ("hooks" | "shells" | "settings") => {
                 let mut text = String::new();
                 let cwd = std::env::current_dir().unwrap();
                 let calls = match kind {
@@ -3548,6 +3569,9 @@ fn fake_claude(lines: Lines) {
                         ("Bash", json!({ "command": "git push origin" })),
                         ("Bash", json!({ "command": "ls" })),
                     ],
+                    "settings" => [".claude/settings.json", "x", "plain.txt"]
+                        .map(|name| ("Write", json!({ "file_path": cwd.join(name), "content": "" })))
+                        .into(),
                     _ => vec![
                         ("PowerShell", json!({ "command": "git push origin" })),
                         ("Monitor", json!({ "command": "ls" })),
