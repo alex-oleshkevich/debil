@@ -1495,10 +1495,16 @@ impl Acp {
         let own = Subject::of_kind(&kind).filter(|_| is_mixed);
         let kind = match kind {
             kind if !is_mixed => kind,
+            // Still an edit, which a session that is read-only refuses. No rule allows one without paths.
+            RequestKind::Edit { paths, diff } => {
+                if !paths.is_empty() {
+                    reason = format!("It is about {}. {reason}", clipped(&paths.join(", "), 1000));
+                }
+                RequestKind::Edit { paths: vec![], diff }
+            }
             kind => {
                 site = None;
                 let about = match kind {
-                    RequestKind::Edit { paths, diff } => [paths.join("\n"), diff].join("\n"),
                     RequestKind::Read { path } => path,
                     RequestKind::Other { detail, .. } => detail,
                     _ => String::new(),
@@ -1769,8 +1775,10 @@ fn commands_in(input: &Value, kind: ToolKind) -> Vec<String> {
     for command in [&input["command"], &input["cmd"]] {
         all.extend(command.as_str().map(String::from));
         let words: Vec<&str> = command.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let is_flag = |word: &&str| word.starts_with('-') && !word.starts_with("--") && word.contains('c');
-        all.extend(words.iter().skip_while(|word| !is_flag(word)).skip(1).map(|word| word.to_string()));
+        // The rules know the usual shells by themselves.
+        if let [_, "-c" | "-lc", script] = words[..] {
+            all.push(script.into());
+        }
         if !words.is_empty() {
             all.push(shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" ")));
         }
@@ -2253,9 +2261,11 @@ mod tests {
             assert_eq!(command_text(&odd), None);
         }
         assert_eq!(
-            commands_in(&json!({ "command": ["ksh", "-ec", "-x", "git push"], "cmd": "ls" }), ToolKind::Read),
-            ["-x", "git push", "ksh -ec -x 'git push'", "ls"]
+            commands_in(&json!({ "command": ["xsh", "-c", "git push"], "cmd": "ls" }), ToolKind::Read),
+            ["git push", "xsh -c 'git push'", "ls"]
         );
+        let search = json!({ "command": ["grep", "-c", "git push", "README.md"] });
+        assert_eq!(commands_in(&search, ToolKind::Execute), ["grep -c 'git push' README.md"]);
         assert!(commands_in(&json!({ "command": "view", "path": "a" }), ToolKind::Read).is_empty());
         assert!(clipped(&"ж".repeat(301), 300).ends_with("ж… and more"));
         let command = |words: Value| command_text(&json!({ "command": words })).unwrap();

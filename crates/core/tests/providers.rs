@@ -928,6 +928,17 @@ fn acp_titles_allow_nothing() {
     run.allow(&request.id);
     assert_eq!(run.end(), TurnEnd::Completed);
 
+    run.prompt("edit with a command");
+    let request = run.request();
+    assert!(
+        matches!(&request.kind, RequestKind::Edit { paths, .. } if paths.is_empty())
+            && request.reason.contains("open.txt")
+            && request.reason.contains("rm x"),
+        "{request:?}"
+    );
+    run.allow(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+
     // Nobody is asked about these: a rule already says no.
     for prompt in ["forbidden title", "forbidden script", "forbidden beside", "forbidden edit", "forbidden read", "several files"] {
         run.seen.clear();
@@ -3605,7 +3616,7 @@ fn fake_acp(lines: Lines) {
                     ),
                     "forbidden script" => permission(
                         json!({ "toolCallId": "s", "title": "Work", "kind": "execute",
-                        "rawInput": { "command": ["/bin/ash", "-c", "git push -f"] } }),
+                        "rawInput": { "command": ["/bin/ash", "-e", "-c", "git push -f"] } }),
                     ),
                     "forbidden edit" => permission(
                         json!({ "toolCallId": "f", "title": "Work", "kind": "delete",
@@ -3615,6 +3626,11 @@ fn fake_acp(lines: Lines) {
                         json!({ "toolCallId": "k", "title": "Work", "kind": "read",
                         "locations": [{ "path": std::env::current_dir().unwrap().join("secret/key") }],
                         "rawInput": { "command": "ls" } }),
+                    ),
+                    "edit with a command" => permission(
+                        json!({ "toolCallId": "g", "title": "Work", "kind": "delete",
+                        "locations": [{ "path": std::env::current_dir().unwrap().join("open.txt") }],
+                        "rawInput": { "command": "rm x" } }),
                     ),
                     "read with a command" => permission(
                         json!({ "toolCallId": "r", "title": "Work", "kind": "read",
