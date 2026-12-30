@@ -5,7 +5,7 @@ use crate::event::{Event, Item, Mode, Prompt, TurnEnd, Usage};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
-use std::io::{Seek as _, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,7 +51,11 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let path = &landing(&std::path::absolute(path)?)?;
+    // As it was given: without the dot, `notes.txt/.` would be a file.
+    let path = &match path.is_absolute() {
+        true => landing(path)?,
+        false => landing(&std::env::current_dir()?.join(path))?,
+    };
     let old = match path.metadata() {
         Ok(old) => old,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -184,13 +188,13 @@ fn attributes(file: &std::fs::File) -> std::io::Result<BTreeMap<Vec<u8>, Vec<u8>
 /// Writes over a file that cannot be replaced. A copy is kept meanwhile, from which it is put back
 /// if this fails.
 fn write_over(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::FileExt as _;
     let shown = path.display();
-    let old = std::fs::read(path)?;
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
     let copy = |folder: &Path| -> std::io::Result<tempfile::NamedTempFile> {
         std::fs::create_dir_all(folder)?;
-        let mut copy = tempfile::Builder::new().prefix(".debil-copy-").tempfile_in(folder)?;
-        copy.write_all(&old)?;
-        copy.as_file().sync_all()?;
+        let copy = tempfile::Builder::new().prefix(".debil-copy-").tempfile_in(folder)?;
+        make_same(&file, copy.as_file())?;
         Ok(copy)
     };
     let copy = copy(path.parent().unwrap_or(path))
@@ -198,18 +202,13 @@ fn write_over(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| {
             format!("{shown} was not saved and is as before: there is no place for a copy of it")
         })?;
-    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
     // What the file takes on the disk is given back only at the end, so there is room to undo it.
-    let mut write = |bytes: &[u8]| {
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(bytes)?;
-        file.set_len(bytes.len() as u64)?;
-        file.sync_all()
-    };
-    let Err(error) = write(bytes) else {
+    let written = file.write_all_at(bytes, 0);
+    let written = written.and_then(|_| file.set_len(bytes.len() as u64)).and_then(|_| file.sync_all());
+    let Err(error) = written else {
         return Ok(());
     };
-    if write(&old).is_ok() {
+    if make_same(copy.as_file(), &file).is_ok() {
         return Err(error).with_context(|| format!("{shown} was not saved and is as before"));
     }
     let place = copy.path().to_owned();
@@ -217,6 +216,27 @@ fn write_over(path: &Path, bytes: &[u8]) -> Result<()> {
     Err(error).with_context(|| {
         format!("{shown} is damaged. What was in it before is in {}", place.display())
     })
+}
+
+/// Gives a file the content of another one, piece by piece, as it may be larger than the memory. Only
+/// what differs is written, so that a gap, which takes no room on the disk, stays one.
+fn make_same(from: &std::fs::File, to: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    let length = from.metadata()?.len();
+    to.set_len(length)?;
+    let (mut wanted, mut there) = (vec![0u8; 256 * 1024], vec![0u8; 256 * 1024]);
+    let mut at = 0;
+    while at < length {
+        let size = (length - at).min(wanted.len() as u64) as usize;
+        let (wanted, there) = (&mut wanted[..size], &mut there[..size]);
+        from.read_exact_at(wanted, at)?;
+        to.read_exact_at(there, at)?;
+        if wanted != there {
+            to.write_all_at(wanted, at)?;
+        }
+        at += size as u64;
+    }
+    to.sync_all()
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -986,6 +1006,53 @@ mod tests {
         assert_eq!(std::fs::read_to_string(at("b")).unwrap(), "new");
     }
 
+    /// Runs again in a program of its own, which gets less memory than the file is long.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_file_with_two_names_is_not_read_into_memory() {
+        const FOLDER: &str = "DEBIL_TEST_LITTLE_MEMORY";
+        if let Some(dir) = std::env::var_os(FOLDER) {
+            save(&Path::new(&dir).join("a"), b"new").unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        // Nearly all of it is a gap, which takes no room on the disk.
+        std::fs::File::create(at("a")).unwrap().set_len(4 << 30).unwrap();
+        std::fs::hard_link(at("a"), at("b")).unwrap();
+        let name = "store::tests::a_large_file_with_two_names_is_not_read_into_memory";
+        let done = std::process::Command::new("sh")
+            .args(["-c", "ulimit -v 2097152; exec \"$0\" --exact \"$1\""])
+            .arg(std::env::current_exe().unwrap())
+            .arg(name)
+            .env(FOLDER, dir.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stdout);
+        assert!(done.status.success() && said.contains("1 passed"), "{said}");
+        assert_eq!(std::fs::read_to_string(at("b")).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_file_is_put_back_with_its_gaps() {
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+        let (from, to) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+        from.write_all_at(b"start", 0).unwrap();
+        from.write_all_at(b"end", 50 << 20).unwrap();
+        for before in [0, 300_000, 60 << 20] {
+            to.set_len(before).unwrap();
+            to.write_all_at(b"something else", before / 2).unwrap();
+            make_same(&from, &to).unwrap();
+            assert_eq!(to.metadata().unwrap().len(), (50 << 20) + 3);
+            let mut all = vec![1u8; (50 << 20) + 3];
+            to.read_exact_at(&mut all, 0).unwrap();
+            assert!(all.starts_with(b"start\0") && all.ends_with(b"\0end"));
+            assert_eq!(all.iter().filter(|byte| **byte != 0).count(), 8);
+            assert!(to.metadata().unwrap().blocks() * 512 < 5 << 20);
+        }
+    }
+
     /// An access list lets one more user in, up to the mask, which looks like the rights of a group.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1041,6 +1108,10 @@ mod tests {
             assert!(std::fs::write(at(name), "x").is_err(), "{to}");
             assert!(save(&at(name), b"x").is_err(), "{to}");
             assert!(at(name).is_symlink(), "{to}");
+        }
+        // Neither is a path that ends like one of a folder.
+        for name in ["notes.txt/.", "notes.txt/", "new/."] {
+            assert!(crate::host::write(&at(name), "x").is_err(), "{name}");
         }
         assert_eq!(std::fs::read_to_string(at("notes.txt")).unwrap(), "mine");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
