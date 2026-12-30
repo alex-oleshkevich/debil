@@ -573,6 +573,7 @@ impl Loop {
             desk,
             news,
             later: vec![],
+            person_agreed: false,
             chat: std::mem::take(&mut kept.chat),
             kept: Some(kept),
         };
