@@ -1416,7 +1416,7 @@ impl Acp {
             ToolKind::Execute if command_text(&tool.input).is_none() => {
                 hint = Some(Subject::Exec(tool.title.trim_matches('`').into()));
                 reason = format!(
-                    "{} did not say more about the command.",
+                    "{} did not say clearly which command it wants to run.",
                     self.spec.agent.name
                 );
                 RequestKind::Other {
@@ -1492,7 +1492,7 @@ impl Acp {
             .filter(|_| matches!(tool.tool, ToolKind::Read | ToolKind::Search))
             .map(|path| self.effect(&Subject::Read(path.into())))
             .collect();
-        let meant = commands_in(&tool.input).into_iter().filter(|_| tool.tool == ToolKind::Execute);
+        let meant = commands_in(&tool.input).into_iter().filter(|_| !matches!(tool.tool, ToolKind::Edit | ToolKind::Read | ToolKind::Search));
         let mut hints = hint.into_iter().chain(meant.map(Subject::Exec));
         let is_denied = hints.any(|subject| self.effect(&subject) == Some(Effect::Deny));
         let ruled = if each.contains(&Some(Effect::Deny)) || is_denied {
@@ -1726,6 +1726,10 @@ fn safest_first(options: &mut [(String, String, String)]) {
 /// The full command for the approval card. Agents put it in different places.
 fn command_text(input: &Value) -> Option<String> {
     let command = &input["command"];
+    // Which of the two runs, only the agent knows.
+    if !command.is_null() && !input["cmd"].is_null() {
+        return None;
+    }
     if let Some(list) = command.as_array() {
         // With a word that is no text the question shows the call itself.
         let words = list.iter().map(Value::as_str).collect::<Option<Vec<&str>>>()?;
@@ -1743,8 +1747,8 @@ fn commands_in(input: &Value) -> Vec<String> {
     for command in [&input["command"], &input["cmd"]] {
         all.extend(command.as_str().map(String::from));
         let words: Vec<&str> = command.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let script = words.iter().position(|word| matches!(*word, "-c" | "-lc"));
-        all.extend(script.and_then(|at| words.get(at + 1)).map(|script| script.to_string()));
+        let is_flag = |word: &&str| word.starts_with('-') && !word.starts_with("--") && word.contains('c');
+        all.extend(words.iter().skip_while(|word| !is_flag(word)).skip(1).map(|word| word.to_string()));
         if !words.is_empty() {
             all.push(shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" ")));
         }
@@ -1818,10 +1822,8 @@ fn listed<'a>(all: impl Iterator<Item = (String, &'a Value)>) -> String {
 
 /// What a command asks for beside itself.
 fn besides_command(input: &Value) -> String {
-    let command = &input["command"];
-    let used = if command.is_string() || command.is_array() { "command" } else { "cmd" };
     let told = |key: &str, value: &Value| match key {
-        "command" | "cmd" => key == used,
+        "command" | "cmd" => true,
         "cwd" | "description" => value.is_string(),
         "timeout" => value.is_number(),
         _ => false,
@@ -2217,12 +2219,20 @@ mod tests {
 
     #[test]
     fn a_question_hides_no_part_of_a_command() {
-        let input = json!({ "command": "ls", "cmd": "rm x", "description": "Lists", "env": { "A": "1" },
-            "is_background": false, "sandbox": false });
-        assert_eq!(besides_command(&input), r#"cmd: "rm x", env: {"A":"1"}, sandbox: false"#);
-        let odd = json!({ "command": { "run": "rm x" }, "cmd": "ls", "cwd": ["/"], "timeout": 5 });
-        assert_eq!(besides_command(&odd), r#"command: {"run":"rm x"}, cwd: ["/"]"#);
-        assert_eq!(command_text(&json!({ "command": ["ls", { "and": "rm x" }], "cmd": "ls" })), None);
+        let input = json!({ "command": "ls", "cwd": ["/"], "description": "Lists", "env": { "A": "1" },
+            "is_background": false, "sandbox": false, "timeout": 5 });
+        assert_eq!(besides_command(&input), r#"cwd: ["/"], env: {"A":"1"}, sandbox: false"#);
+        for odd in [
+            json!({ "command": "ls", "cmd": "rm x" }),
+            json!({ "command": { "run": "rm x" }, "cmd": "ls" }),
+            json!({ "command": ["ls", { "and": "rm x" }] }),
+        ] {
+            assert_eq!(command_text(&odd), None);
+        }
+        assert_eq!(
+            commands_in(&json!({ "command": ["ksh", "-ec", "-x", "git push"], "cmd": "ls" })),
+            ["-x", "git push", "ksh -ec -x 'git push'", "ls"]
+        );
         assert!(clipped(&"ж".repeat(301), 300).ends_with("ж… and more"));
         let command = |words: Value| command_text(&json!({ "command": words })).unwrap();
         assert_eq!(command(json!(["/bin/bash", "-lc", "git push"])), "git push");

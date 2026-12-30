@@ -28,7 +28,7 @@ On 30 December the builds of GitHub after the review were tried with a stand-in 
 
 | What the agent does | What the person sees |
 |---|---|
-| asks for `ls` and puts `rm`, a variable and `sandbox: false` beside it | "It also asks for …" with all three, above the command |
+| asks for `ls` and puts `rm`, a variable and `sandbox: false` beside it | "It also asks for …" with all three, above the command. Now, with two commands in one call, the whole call as it came |
 | asks for an edit and shows no change | "did not show the change", and what it sent |
 | offers 29 answers of several lines, with characters that hide | a list that scrolls, the characters as numbers, "Reject" always below it; the refusal arrives |
 | offers five short answers | one row, as before |
