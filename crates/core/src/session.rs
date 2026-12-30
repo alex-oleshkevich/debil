@@ -368,6 +368,13 @@ impl Session {
         self.save_meta(store);
     }
 
+    /// The history of the files goes on with a turn. After one that was dropped from it, what
+    /// others did since the turn before that one is still in between.
+    fn note_begin(&mut self) {
+        self.meta.begin_turn(self.at_once && !self.unheard);
+        self.unheard = false;
+    }
+
     fn begin_turn(&mut self) {
         self.meta.limit_hit = false;
         self.turn_started = Some(Instant::now());
@@ -557,8 +564,7 @@ impl Session {
         self.begin_turn();
         self.meta.last_end = None;
         self.meta.updated = now();
-        self.meta.begin_turn(self.at_once);
-        self.unheard = false;
+        self.note_begin();
         self.interrupting = false;
         self.asks_plan = agent.backend == Backend::Claude;
         self.flush(store);
@@ -1146,8 +1152,7 @@ impl Session {
                 if !self.meta.in_turn {
                     self.meta.in_turn = true;
                     // What a person did since the last turn is not the work of the agent.
-                    self.meta.begin_turn(self.at_once);
-                    self.unheard = false;
+                    self.note_begin();
                     self.turn_item = None;
                     self.begin_turn();
                     self.meta.last_end = None;
@@ -2379,6 +2384,32 @@ mod tests {
         f.session.clear_queue();
         late(&mut f, "g");
         assert_eq!(f.session.meta.queue, [Prompt::from("g")]);
+    }
+
+    #[test]
+    fn a_turn_after_one_that_was_dropped_does_not_follow_at_once() {
+        for dropped in [true, false] {
+            let mut f = fixture();
+            let dir = f.session.meta.cwd.clone();
+            let end = |end| Event::TurnEnded { end };
+            f.session.meta.begin_turn(false);
+            f.session.meta.note_before(&dir, "before 1".into());
+            f.session.end_noted(vec![(dir.clone(), "after 1".into())]);
+            f.apply(end(TurnEnd::Completed));
+            // The person works on, and then sends a message that the agent never gets.
+            if dropped {
+                f.apply(Event::TurnStarted);
+                f.apply(Event::Unheard);
+                f.apply(end(TurnEnd::Interrupted));
+            }
+            // The next one follows at once, and the files before it cannot be noted.
+            f.session.at_once = true;
+            f.apply(Event::TurnStarted);
+            f.session.end_noted(vec![(dir.clone(), "after 2".into())]);
+            f.apply(end(TurnEnd::Completed));
+            let others = f.session.meta.others(&dir, Some("base".into()));
+            assert_eq!(others.is_none(), dropped, "{others:?}");
+        }
     }
 
     #[test]
