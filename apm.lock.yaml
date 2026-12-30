@@ -901,7 +901,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:481c00f75e671959a8522de4b97964ee2f0110ae0522cfcdc3dafa3399e747f0
+  content_hash: sha256:eb8f63970ea70648f57eb5d3a96cfb391e0a0d537607d2e15bba6a5fb72c866d
 - kind: project-relative
   target: agent-skills
   value: .agents/skills/live-run/down.sh
@@ -1846,7 +1846,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:481c00f75e671959a8522de4b97964ee2f0110ae0522cfcdc3dafa3399e747f0
+  content_hash: sha256:eb8f63970ea70648f57eb5d3a96cfb391e0a0d537607d2e15bba6a5fb72c866d
 - kind: project-relative
   target: claude
   value: .claude/skills/live-run/down.sh
@@ -2441,7 +2441,7 @@ local_deployed_files:
 local_deployed_file_hashes:
   .agents/skills/builds/SKILL.md: sha256:3f1f0cc93247b71d66eb567492f81e7cbc407812bcb9316bf00f2dc5adcebbc7
   .agents/skills/code-style/SKILL.md: sha256:6f6833ffa0d2fd351b38c01178e7ba022f941d52d177d1be6fa34509f3827d08
-  .agents/skills/live-run/SKILL.md: sha256:481c00f75e671959a8522de4b97964ee2f0110ae0522cfcdc3dafa3399e747f0
+  .agents/skills/live-run/SKILL.md: sha256:eb8f63970ea70648f57eb5d3a96cfb391e0a0d537607d2e15bba6a5fb72c866d
   .agents/skills/live-run/down.sh: sha256:b35fcf715c620bd33ef0606d7b672d6bcfadad7c0fec8c96d633ec30725b2d3e
   .agents/skills/live-run/drive.py: sha256:4548f36806a8c1311e8746af9e7e705643cb3c9fb03caff3f32175c9721a0d0b
   .agents/skills/live-run/model.py: sha256:d7fe81057ceb10a9e4b0d6ac0055c5be132a9a02456be196e71c4e57a828eb3f
@@ -2451,7 +2451,7 @@ local_deployed_file_hashes:
   .agents/skills/work-in-team/SKILL.md: sha256:f816357f056f08871142b0da7e1f36a60dc0fda69ba8a83f3c50273e14c6bc2a
   .claude/skills/builds/SKILL.md: sha256:3f1f0cc93247b71d66eb567492f81e7cbc407812bcb9316bf00f2dc5adcebbc7
   .claude/skills/code-style/SKILL.md: sha256:6f6833ffa0d2fd351b38c01178e7ba022f941d52d177d1be6fa34509f3827d08
-  .claude/skills/live-run/SKILL.md: sha256:481c00f75e671959a8522de4b97964ee2f0110ae0522cfcdc3dafa3399e747f0
+  .claude/skills/live-run/SKILL.md: sha256:eb8f63970ea70648f57eb5d3a96cfb391e0a0d537607d2e15bba6a5fb72c866d
   .claude/skills/live-run/down.sh: sha256:b35fcf715c620bd33ef0606d7b672d6bcfadad7c0fec8c96d633ec30725b2d3e
   .claude/skills/live-run/drive.py: sha256:4548f36806a8c1311e8746af9e7e705643cb3c9fb03caff3f32175c9721a0d0b
   .claude/skills/live-run/model.py: sha256:d7fe81057ceb10a9e4b0d6ac0055c5be132a9a02456be196e71c4e57a828eb3f

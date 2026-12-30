@@ -33,7 +33,7 @@ fail. Keep it away for some seconds: the interesting part is what happened there
 There is no `/dev/kvm` where the agents run, but the computer has it. Run debil itself in a container that gets it, so that debil starts the emulator:
 
 - `docker run --device /dev/kvm`, an image with X, Vulkan and Xvfb, `ANDROID_HOME` on the SDK, mounted read only. Docker needs the paths of the
-  computer: `~` is `~/.local/share/t3-code/home` there.
+  computer, which differ from those here: `docker inspect "$(hostname)"` lists them under `Mounts`.
 - A virtual device of your own in `~/.android/avd` of the container. The system image is in the SDK. Never take the device of another session.
 - The emulator hangs at the start without an IPv6 address: `--cap-add NET_ADMIN --sysctl net.ipv6.conf.default.disable_ipv6=0`, then a `dummy`
   interface with any address of `fd00::/8`.
