@@ -101,6 +101,9 @@ system keyring.
 | Plan | Reads, then proposes a plan | Reads, then proposes a plan | Reads, then proposes a plan |
 | Bypass | Never asks | Never asks, no sandbox | Asks only to leave the sandbox |
 
+In Code mode the API agent and Codex also ask before they edit what can start programs later: the settings of git, editors
+and agents, and hooks.
+
 ACP agents bring their own modes. Claude and the API agent check every action against your rules. Codex and ACP
 agents decide for themselves when to ask, so there a rule only covers what they ask about.
 

@@ -2012,7 +2012,7 @@ impl Loop {
             paths: paths.iter().map(|p| p.display().to_string()).collect(),
             diff,
         };
-        let reason = "Git and agents take commands from files like these and run them later, outside the sandbox.";
+        let reason = "Git, editors and agents take commands from files like these and run them later, outside the sandbox.";
         let title = "Keep the settings this command changed?".to_owned();
         let answer = match self.ask(call, title, reason.into(), kind).await {
             Ok(answer) => answer,
@@ -2151,7 +2151,7 @@ impl Loop {
                         && !(smart && secret(path)),
                     reason: match control {
                         false if self.spec.inside(path) && self.spec.ignored(path) => IGNORED.into(),
-                        true => "Git and agents take commands from files like this and run them later without asking.".into(),
+                        true => safety::CONTROL_REASON.into(),
                         false => String::new(),
                     },
                     ..Need::new(

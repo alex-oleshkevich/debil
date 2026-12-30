@@ -106,6 +106,10 @@ fn main() {
             codex_subagent_edits_and_network_keep_to_the_rules,
         ),
         (
+            "codex_asks_before_it_changes_what_runs_later",
+            codex_asks_before_it_changes_what_runs_later,
+        ),
+        (
             "codex_is_told_about_rules_folders_and_the_model",
             codex_is_told_about_rules_folders_and_the_model,
         ),
@@ -846,6 +850,39 @@ fn codex_subagent_edits_and_network_keep_to_the_rules() {
     );
     run.allow(&request.id);
     assert_eq!(run.end(), TurnEnd::Completed);
+}
+
+fn codex_asks_before_it_changes_what_runs_later() {
+    let mut run = start(agent(Backend::Codex, "codex"), |spec| {
+        spec.mode = Mode::Code;
+        rule(spec, Effect::Allow, "Edit(.vscode/settings.json)");
+    });
+    // `end` fails on any question, so this file and the one of the rule need none.
+    run.prompt("edits of ok.txt .vscode/settings.json");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert!(run.text().contains("ok.txt accept .vscode/settings.json accept"), "{}", run.text());
+
+    for (file, asked) in [
+        (".git/hooks/pre-commit", ".git/hooks/pre-commit"),
+        (".claude/settings.json", ".claude/settings.json"),
+        (".husky/pre-commit", ".husky/pre-commit"),
+        (".vscode/tasks.json", ".vscode/tasks.json"),
+        ("plain.txt>.git/hooks/moved", ".git/hooks/moved"),
+    ] {
+        run.prompt(&format!("edits of {file}"));
+        let request = run.request();
+        assert!(
+            matches!(&request.kind, RequestKind::Edit { paths, .. } if paths.last().unwrap().ends_with(asked)),
+            "{request:?}"
+        );
+        assert!(!request.reason.is_empty());
+        run.send(Command::Answer {
+            request: request.id,
+            answer: Answer::Deny { feedback: None },
+        });
+        assert_eq!(run.end(), TurnEnd::Completed);
+        assert!(run.text().contains(&format!("{file} decline")), "{}", run.text());
+    }
 }
 
 fn codex_is_told_about_rules_folders_and_the_model() {
@@ -3424,6 +3461,31 @@ fn fake_codex(lines: Lines) {
                             ));
                             let answer = ask(
                                 10 + n as i64,
+                                "item/fileChange/requestApproval",
+                                json!({ "itemId": name }),
+                            );
+                            say(format!(
+                                "{name} {} ",
+                                answer["result"]["decision"].as_str().unwrap()
+                            ));
+                        }
+                    }
+                    text if text.starts_with("edits of ") => {
+                        for (n, name) in text["edits of ".len()..].split(' ').enumerate() {
+                            let (from, to) = name.split_once('>').map_or((name, None), |(a, b)| (a, Some(b)));
+                            let at = |name: &str| std::env::current_dir().unwrap().join(name);
+                            // The real one names the new place only here.
+                            let kind = match to {
+                                Some(to) => json!({ "type": "update", "move_path": at(to) }),
+                                None => json!({ "type": "add" }),
+                            };
+                            out(turn(
+                                "item/started",
+                                json!({ "item": { "type": "fileChange", "id": name, "status": "inProgress",
+                                "changes": [{ "path": at(from), "kind": kind, "diff": "x\n" }] } }),
+                            ));
+                            let answer = ask(
+                                40 + n as i64,
                                 "item/fileChange/requestApproval",
                                 json!({ "itemId": name }),
                             );

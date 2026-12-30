@@ -8,6 +8,7 @@ use crate::price::Tokens;
 use crate::process::Launch;
 use crate::rpc::{Message, Rpc};
 use crate::rules;
+use crate::safety::{CONTROL_REASON, is_control};
 use crate::store::Team;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
@@ -988,8 +989,8 @@ impl Codex {
             "item/fileChange/requestApproval" => {
                 let edit = self.edit(&item);
                 let diff = edit.map(|t| t.diff.clone()).unwrap_or_default();
-                // `untrusted` also asks about edits. Code mode promises that edits inside the
-                // workspace just happen, so answer those here.
+                // `untrusted` asks about every edit, also of `.git/hooks`. Code mode promises that
+                // edits inside the workspace just happen, so answer those here.
                 if self.spec.mode == Mode::Code
                     && params["grantRoot"].is_null()
                     && self.may_edit(&item)
@@ -998,12 +999,15 @@ impl Codex {
                     return;
                 }
                 title = "Apply these edits?".into();
-                let paths = self.edit(&item).and_then(|t| t.input.as_array());
-                let paths = paths.into_iter().flatten().filter_map(Value::as_str);
-                let paths: Vec<String> = paths.map(String::from).collect();
-                if paths.is_empty() && reason.is_empty() {
-                    reason = "Codex did not say which files it wants to change.".into();
+                let paths = self.edited(&item);
+                if reason.is_empty() {
+                    if paths.is_empty() {
+                        reason = "Codex did not say which files it wants to change.".into();
+                    } else if paths.iter().any(|path| is_control(path)) {
+                        reason = CONTROL_REASON.into();
+                    }
                 }
+                let paths = paths.iter().map(|path| path.display().to_string()).collect();
                 RequestKind::Edit { paths, diff }
             }
             "item/permissions/requestApproval" => {
@@ -1090,20 +1094,24 @@ impl Codex {
         matches!(effect, Some(rules::Effect::Deny | rules::Effect::Ask))
     }
 
+    /// The files of a pending change, with links followed.
+    fn edited(&self, item: &Option<String>) -> Vec<PathBuf> {
+        let paths = self.edit(item).and_then(|tool| tool.input.as_array());
+        let paths = paths.into_iter().flatten().filter_map(Value::as_str);
+        paths.map(|path| rules::resolve(&self.spec.cwd, Path::new(path))).collect()
+    }
+
     /// True when every file of the pending change is inside the workspace and no rule objects.
+    /// What can start programs later needs a rule that allows it.
     fn may_edit(&self, item: &Option<String>) -> bool {
-        let Some(tool) = self.edit(item) else {
-            return false;
-        };
-        let paths = tool.input.as_array().map(Vec::as_slice).unwrap_or_default();
-        let paths: Vec<PathBuf> = paths
-            .iter()
-            .filter_map(Value::as_str)
-            .map(PathBuf::from)
-            .collect();
+        let paths = self.edited(item);
         let inside = !paths.is_empty() && paths.iter().all(|p| self.spec.inside(p));
-        let effect = self.spec.rule(&rules::Subject::Edit(paths));
-        inside && !matches!(effect, Some(rules::Effect::Deny | rules::Effect::Ask))
+        let control = paths.iter().any(|path| is_control(path));
+        inside
+            && match self.spec.rule(&rules::Subject::Edit(paths)) {
+                Some(effect) => effect == rules::Effect::Allow,
+                None => !control,
+            }
     }
 
     fn answer(&mut self, key: &str, answer: Answer) {
@@ -1236,7 +1244,13 @@ fn tool(kind: &str, item: &Value, cwd: &Path, done: bool) -> Option<Tool> {
                     .zip(&names)
                     .map(|(c, name)| change_diff(c, name))
                     .collect(),
-                input: changes.iter().map(|c| c["path"].clone()).collect(),
+                // A file that moves changes two places.
+                input: changes
+                    .iter()
+                    .flat_map(|c| [&c["path"], &c["kind"]["move_path"]])
+                    .filter(|path| path.is_string())
+                    .cloned()
+                    .collect(),
                 status,
                 ..Tool::default()
             }

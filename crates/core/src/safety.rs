@@ -157,8 +157,13 @@ const SECRETS: &[&str] = &[
     ".envrc", ".ssh", ".aws", ".gnupg", ".netrc", ".npmrc", ".pypirc", ".kube",
 ];
 
-/// Folders of agents, whose settings can start programs.
-pub const AGENTS: &[&str] = &[".debil", ".claude", ".windsurf", ".codex", ".cursor"];
+/// Folders of agents, editors and hooks. What is in them can start programs.
+pub const CONTROL: &[&str] =
+    &[".debil", ".claude", ".windsurf", ".codex", ".cursor", ".husky", ".vscode"];
+
+/// Why a person is asked about a file for which [`is_control`] is true.
+pub const CONTROL_REASON: &str =
+    "This file can decide what runs on this computer or what agents may do.";
 
 /// Package managers and the words after them that change what is installed or published.
 const INSTALLERS: &[(&str, &[&str])] = &[
@@ -244,15 +249,24 @@ fn names_secret(text: &str) -> bool {
             })
 }
 
-/// Settings of git and of agents. What is written there can start programs later, without
-/// anybody being asked.
+/// Settings of git, editors and agents, for every kind of agent. What is written there can start
+/// programs later, without anybody being asked.
 pub fn is_control(path: &Path) -> bool {
     let names: Vec<_> = path.iter().filter_map(|name| name.to_str()).collect();
-    let (last, folders) = names.split_last().map_or(("", &[][..]), |(l, f)| (*l, f));
-    names.contains(&".git")
-        || matches!(last, ".gitconfig" | ".gitmodules" | ".mcp.json")
-        || folders.iter().any(|name| AGENTS.contains(name))
-            && [".json", ".toml"].iter().any(|end| last.ends_with(end))
+    if names.iter().any(|name| matches!(*name, ".git" | ".gitconfig" | ".gitmodules" | ".mcp.json")) {
+        return true;
+    }
+    // `..` could lead back out of a worktree.
+    let straight = !names.contains(&"..");
+    let mut rest = &names[..];
+    while let Some(at) = rest.iter().position(|name| CONTROL.contains(name)) {
+        // Agents keep worktrees in their folders, and those hold ordinary files.
+        match &rest[at + 1..] {
+            ["worktrees", _, inner @ ..] if straight => rest = inner,
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// The same for the words of a command.
@@ -808,14 +822,21 @@ mod tests {
             ".git/hooks/pre-commit",
             "a/.git/config",
             ".debil/hooks.v1.json",
+            ".debil/rules/a.md",
+            ".claude/hooks/check.sh",
+            ".claude/worktrees/a/.claude/settings.json",
+            ".claude/worktrees/a/../../settings.json",
+            ".claude/worktrees/a/.git",
+            ".husky/pre-commit",
+            ".vscode/tasks.json",
             ".mcp.json",
         ] {
             assert!(is_control(Path::new(path)), "{path}");
         }
         for path in [
             "src/git.rs",
-            ".debil/rules/a.md",
             "package.json",
+            "/w/.claude/worktrees/a/package.json",
             ".gitignore",
         ] {
             assert!(!is_control(Path::new(path)), "{path}");

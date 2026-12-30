@@ -97,7 +97,7 @@ impl Sandbox {
         self.level == Level::Offline && blocks_all()
     }
 
-    /// The files from which git and agents take commands that they run later.
+    /// The files from which git, editors and agents take commands that they run later.
     fn control(&self) -> BTreeMap<PathBuf, Kept> {
         let mut files = Vec::new();
         for git in self.repositories() {
@@ -107,9 +107,8 @@ impl Sandbox {
         }
         for folder in &self.folders {
             files.extend([folder.join(".mcp.json"), folder.join(".git")]);
-            for name in crate::safety::AGENTS {
-                let found = entries(&folder.join(name)).into_iter();
-                files.extend(found.filter(|path| crate::safety::is_control(path)));
+            for name in crate::safety::CONTROL {
+                files.extend(entries(&folder.join(name)));
             }
         }
         let read = |path: PathBuf| {

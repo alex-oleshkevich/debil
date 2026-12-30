@@ -151,9 +151,7 @@ impl Rule {
         paths.iter().all(|path| {
             let within = folders.iter().find_map(|dir| path.strip_prefix(dir).ok());
             let path = within.unwrap_or(path);
-            let settings = |name: &str| {
-                is_control(Path::new(name)) || is_control(&Path::new(name).join("a.json"))
-            };
+            let settings = |name: &str| is_control(Path::new(name));
             !is_control(path)
                 || path
                     .iter()
@@ -1378,6 +1376,8 @@ mod tests {
             (".git/config", None),
             (".git/hooks/pre-commit", None),
             (".claude/settings.json", None),
+            (".husky/pre-commit", None),
+            (".vscode/tasks.json", None),
             (".mcp.json", None),
         ] {
             assert_eq!(decide(&all, &edit(path), w, w), effect, "{path}");

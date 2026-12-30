@@ -1258,8 +1258,9 @@ impl Acp {
             let mode = self.options.modes.iter().find(|m| m.id == *id);
             mode.is_some_and(allows_everything)
         };
-        let governs =
-            write && self.governs(&path) && !self.options.mode.as_ref().is_some_and(everything);
+        let governs = write
+            && crate::safety::is_control(&path)
+            && !self.options.mode.as_ref().is_some_and(everything);
         let ask = match effect {
             Some(Effect::Ask) => true,
             Some(_) => false,
@@ -1286,32 +1287,13 @@ impl Acp {
         };
         let reason = match effect {
             Some(_) => "A rule asks for confirmation.",
-            None => "This file can decide what runs on this computer or what agents may do.",
+            None => crate::safety::CONTROL_REASON,
         };
         let about = About::File {
             write,
             params: params.clone(),
         };
         self.ask(reply, about, None, title, reason.into(), kind, vec![]);
-    }
-
-    /// Hooks, and the settings of git, editors, agents and MCP servers.
-    fn governs(&self, path: &Path) -> bool {
-        let root = crate::rules::resolve(&self.spec.cwd, &self.spec.cwd);
-        let path = path.strip_prefix(&root).unwrap_or(path);
-        path.iter().any(|part| {
-            let folders = [
-                ".git",
-                ".husky",
-                ".vscode",
-                ".claude",
-                ".codex",
-                ".cursor",
-                ".debil",
-                ".windsurf",
-            ];
-            folders.iter().any(|f| part == *f) || part == ".mcp.json"
-        })
     }
 
     fn do_file(&self, reply: Responder, params: &Value, write: bool) {
