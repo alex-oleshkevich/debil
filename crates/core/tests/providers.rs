@@ -1371,6 +1371,8 @@ fn every_agent_works_in_all_folders() {
     let other = tempfile::tempdir().unwrap();
     let dir = other.path().canonicalize().unwrap();
     let name = dir.display().to_string();
+    std::fs::write(dir.join("acp.txt"), "old").unwrap();
+    let mut old = std::fs::File::open(dir.join("acp.txt")).unwrap();
     for (backend, kind) in [
         (Backend::Claude, "claude"),
         (Backend::Codex, "codex"),
@@ -1381,7 +1383,12 @@ fn every_agent_works_in_all_folders() {
         assert_eq!(run.end(), TurnEnd::Completed);
         assert!(run.text().contains(&name), "{kind}: {}", run.text());
     }
-    assert!(dir.join("acp.txt").exists(), "written for the ACP agent");
+    let written = std::fs::read_to_string(dir.join("acp.txt")).unwrap();
+    assert_eq!(written, "x", "written for the ACP agent");
+    // Replaced, and not written over.
+    let mut text = String::new();
+    old.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "old");
 
     let args = json!({ "path": dir.join("a.txt"), "content": "x" }).to_string();
     let (agent, bodies) = server(vec![call("write_file", &args), say("Done")]);

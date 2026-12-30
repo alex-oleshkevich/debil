@@ -1615,15 +1615,9 @@ fn read_file(path: &Path, params: &Value) -> Result<Value> {
 }
 
 fn write_file(path: &Path, params: &Value) -> Result<Value> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(
-        path,
-        params["content"]
-            .as_str()
-            .ok_or_else(|| anyhow!("missing content"))?,
-    )?;
+    let content = params["content"].as_str();
+    let content = content.ok_or_else(|| anyhow!("missing content"))?;
+    crate::store::save(path, content.as_bytes())?;
     Ok(serde_json::to_value(WriteTextFileResponse::new())?)
 }
 

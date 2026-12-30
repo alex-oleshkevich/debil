@@ -246,10 +246,7 @@ pub fn prepare_edit(name: &str, args: &Value, cwd: &Path) -> Result<(PathBuf, St
 }
 
 pub fn write(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(std::fs::write(path, content)?)
+    crate::store::save(path, content.as_bytes())
 }
 
 pub fn read_file(args: &Value, cwd: &Path) -> Result<String> {

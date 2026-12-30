@@ -43,6 +43,70 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("could not write {}", path.display()))
 }
 
+/// Writes a file of the person, on this computer. What is there stays whole until all of the new
+/// text is on the disk. Links, rights and the owner stay the same.
+pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let path = &crate::rules::resolve(Path::new(""), &std::path::absolute(path)?);
+    let in_place = || -> Result<()> { Ok(std::fs::write(path, bytes)?) };
+    let old = match path.metadata() {
+        Ok(old) => Some(old),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(old) = &old {
+        // A new file would part it from its other names, and a pipe or a device is no file.
+        if !old.is_file() || old.nlink() > 1 {
+            return in_place();
+        }
+        // A file that may not be written stays as it is, though its folder would let it go.
+        std::fs::OpenOptions::new().write(true).open(path)?;
+    }
+    let mut temp = tempfile::Builder::new();
+    if old.is_none() {
+        // The rights that any new file gets. Until the old ones are set, only we may read it.
+        temp.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut temp = match temp.tempfile_in(path.parent().unwrap_or(path)) {
+        Ok(temp) => temp,
+        // The file may be written, but nothing may be put beside it.
+        Err(error)
+            if old.is_some()
+                && matches!(
+                    error.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            return in_place();
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(old) = &old {
+        let new = temp.as_file().metadata()?;
+        let owner = (old.uid(), old.gid());
+        if (new.uid(), new.gid()) != owner
+            && std::os::unix::fs::fchown(temp.as_file(), Some(owner.0), Some(owner.1)).is_err()
+        {
+            return in_place();
+        }
+    }
+    temp.write_all(bytes)?;
+    if let Some(old) = &old {
+        temp.as_file().set_permissions(old.permissions())?;
+    }
+    temp.as_file().sync_all()?;
+    match temp.persist(path) {
+        Ok(_) => Ok(()),
+        // A single file that was mounted into a container cannot be replaced.
+        Err(error) if error.error.kind() == ErrorKind::ResourceBusy => in_place(),
+        Err(error) => Err(error.error.into()),
+    }
+}
+
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let bytes = crate::host::read(path).ok()?;
     match serde_json::from_slice(&bytes) {
@@ -735,6 +799,48 @@ pub fn delete_session(dir: &Path) -> Result<Vec<String>> {
 mod tests {
     use super::*;
     use crate::event::Body;
+
+    #[test]
+    fn a_saved_file_is_whole_at_every_moment() {
+        use std::io::Read as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("a"), "old").unwrap();
+        std::fs::set_permissions(at("a"), std::fs::Permissions::from_mode(0o750)).unwrap();
+        symlink("a", at("link")).unwrap();
+        type Save = fn(&Path, &str) -> Result<()>;
+        let ways: [Save; 3] = [
+            |path, text| save(path, text.as_bytes()),
+            |path, text| crate::host::write(path, text),
+            crate::tools::write,
+        ];
+        for way in ways {
+            save(&at("a"), b"old").unwrap();
+            // Who reads the old file meanwhile gets all of it.
+            let mut open = std::fs::File::open(at("a")).unwrap();
+            way(&at("link"), "new").unwrap();
+            let mut text = String::new();
+            open.read_to_string(&mut text).unwrap();
+            assert_eq!(text, "old");
+            assert_eq!(std::fs::read_to_string(at("a")).unwrap(), "new");
+            assert!(at("link").is_symlink());
+            assert_eq!(at("a").metadata().unwrap().mode() & 0o777, 0o750);
+        }
+        // Another name of the file stays one, and a link may lead to what is not there yet.
+        std::fs::hard_link(at("a"), at("same")).unwrap();
+        save(&at("same"), b"both").unwrap();
+        assert_eq!(std::fs::read_to_string(at("a")).unwrap(), "both");
+        symlink("later", at("early")).unwrap();
+        save(&at("early"), b"x").unwrap();
+        assert!(at("early").is_symlink());
+        assert_eq!(std::fs::read_to_string(at("later")).unwrap(), "x");
+        // It has the rights of any new file, and nothing is left behind.
+        std::fs::write(at("plain"), "").unwrap();
+        let rights = |name: &str| at(name).metadata().unwrap().mode();
+        assert_eq!(rights("later"), rights("plain"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 6);
+    }
 
     #[test]
     fn knows_when_others_changed_something() {
