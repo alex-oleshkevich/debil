@@ -645,7 +645,8 @@ impl Server {
     fn once_idle(&self, ids: Vec<String>, then: impl FnOnce(&mut Self) + 'static) {
         let me = self.me.clone();
         spawn_local(async move {
-            for _ in 0..200 {
+            // An agent gets some seconds to stop, and then its files are noted.
+            for _ in 0..300 {
                 let Some(server) = me.upgrade() else { return };
                 let running = |id: &String| {
                     let server = server.borrow();

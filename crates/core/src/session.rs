@@ -118,6 +118,10 @@ pub struct Session {
     /// What earlier processes used, for agents that count from zero in each.
     used: Usage,
     interrupting: bool,
+    /// The agent is done with the turn, or gone. The end is told once the files are noted.
+    pub(crate) ending: bool,
+    /// Stop was pressed only then.
+    late_stop: bool,
     /// So many messages of the queue are sent as soon as the current turn has ended.
     after_stop: usize,
     /// The queued message that is in the message box. It waits there and holds up those after it.
@@ -193,6 +197,8 @@ impl Session {
             goal_rounds: 0,
             used: Usage::default(),
             interrupting: false,
+            ending: false,
+            late_stop: false,
             after_stop: 0,
             editing: None,
             asks_plan: false,
@@ -429,14 +435,13 @@ impl Session {
             return None;
         }
         if self.meta.in_turn {
-            let steer = when == When::Now
-                && self.commands.is_some()
-                && !self.interrupting
-                && crate::provider::can_steer(agent.backend);
-            if steer {
+            let now = when == When::Now && crate::provider::can_steer(agent.backend);
+            let steer = now && !self.interrupting && !self.ending;
+            let steer = steer.then_some(self.commands.as_ref()).flatten();
+            // It fails if the agent is gone, and nobody has heard of that yet.
+            if steer.is_some_and(|c| c.send(Command::Steer(prompt.full())).is_ok()) {
                 self.begin_goal(&prompt);
                 self.push(user_item(&prompt));
-                self.tell(Command::Steer(prompt.full()));
                 self.flush(store);
             } else {
                 if self.meta.queue.is_empty() {
@@ -448,8 +453,8 @@ impl Session {
                         self.meta.queue[n] = prompt;
                         self.editing = None;
                     }
-                    // Written after Stop, so it is what comes next.
-                    _ if self.interrupting => {
+                    // Written after Stop, or for an agent that is done, so it is what comes next.
+                    _ if now || self.interrupting => {
                         self.enqueue(self.after_stop, prompt);
                         self.after_stop += 1;
                     }
@@ -644,6 +649,7 @@ impl Session {
     pub fn stop(&mut self, store: &Store) {
         if self.meta.in_turn && !self.interrupting {
             self.interrupting = true;
+            self.late_stop = self.ending;
             self.after_stop = 0;
             self.meta.queue_paused = !self.meta.queue.is_empty();
             self.tell(Command::Interrupt);
@@ -872,7 +878,11 @@ impl Session {
                 ));
             }
         }
-        if self.commands.is_none() && !self.meta.in_turn {
+        let gone = match &self.commands {
+            Some(commands) => commands.is_closed(),
+            None => !self.meta.in_turn,
+        };
+        if gone {
             let patterns = allowed.map(|subject| subject.patterns(&self.meta.cwd));
             self.granted
                 .extend(patterns.into_iter().flatten().map(|pattern| Rule {
@@ -1149,8 +1159,7 @@ impl Session {
             }
             Event::Unheard => {
                 if self.is_heard() {
-                    self.unheard = true;
-                    self.meta.drop_turn();
+                    self.unheard = self.meta.drop_turn();
                     self.save_meta(store);
                 }
             }
@@ -1242,7 +1251,8 @@ impl Session {
                 self.tasks.clear();
                 if self.meta.in_turn {
                     let end = match error {
-                        _ if self.interrupting => TurnEnd::Interrupted,
+                        // One that failed before Stop was pressed did not fail because of that.
+                        _ if self.interrupting && !self.late_stop => TurnEnd::Interrupted,
                         Some(error) => TurnEnd::Failed(error),
                         None => TurnEnd::Interrupted,
                     };
@@ -1343,6 +1353,9 @@ impl Session {
             ToolStatus::Stopped
         });
         let end = match end {
+            // Stop came too late for the agent, but nothing may go on after it. A limit stops
+            // that by itself.
+            TurnEnd::Completed if self.interrupting && !self.meta.limit_hit => TurnEnd::Interrupted,
             TurnEnd::Failed(error) => {
                 self.unsay(&error);
                 TurnEnd::Failed(match crate::provider::needs_sign_in(&error) {
@@ -1370,6 +1383,8 @@ impl Session {
         self.meta.preview = self.preview();
         self.granted.clear();
         self.interrupting = false;
+        self.ending = false;
+        self.late_stop = false;
         self.meta.in_turn = false;
         self.note_waiting();
         self.meta.last_end = Some(end);
@@ -2229,6 +2244,88 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn a_turn_the_agent_did_nothing_in_can_tell_how_the_one_before_ended() {
+        let mut f = fixture();
+        let dir = f.session.meta.cwd.clone();
+        let end = |end| Event::TurnEnded { end };
+        f.session.meta.begin_turn(false);
+        f.session.meta.note_before(&dir, "before 1".into());
+        // The agent went on before its files were noted, and was stopped at once.
+        f.apply(end(TurnEnd::Completed));
+        f.session.at_once = true;
+        f.apply(Event::TurnStarted);
+        f.session.at_once = false;
+        f.apply(Event::Unheard);
+        assert!(f.session.is_heard(), "its end is noted");
+        f.session.end_noted(vec![(dir.clone(), "after 2".into())]);
+        f.apply(end(TurnEnd::Interrupted));
+        let others = f.session.meta.others(&dir, Some("base".into())).unwrap();
+        let expected = [("base", Some("before 1")), ("after 2", None)];
+        let expected = expected.map(|(from, to)| (from.to_owned(), to.map(String::from)));
+        assert_eq!(others, expected);
+    }
+
+    #[test]
+    fn a_message_for_an_agent_that_is_done_or_gone_comes_next() {
+        let mut agent = crate::config::Settings::default().agents.remove(0);
+        agent.backend = Backend::Claude;
+        let rules = Arc::new(RuleStore::load("/nonexistent".into()));
+        let runtime = Runtime::new();
+        let late = [Prompt::from("late")];
+        // It is done.
+        let mut f = fixture();
+        f.session.ending = true;
+        (f.session).submit("late".into(), When::Now, &agent, &f.store, &rules, &runtime);
+        assert_eq!(f.session.meta.queue, late);
+        assert!(f.sent.try_recv().is_err() && f.session.items.is_empty());
+        let end = TurnEnd::Completed;
+        f.apply(Event::TurnEnded { end });
+        assert_eq!(f.session.next_prompt(&f.store), Some("late".into()));
+        // It is gone, and the server has not even heard of that.
+        let mut f = fixture();
+        f.sent.close();
+        (f.session).submit("late".into(), When::Now, &agent, &f.store, &rules, &runtime);
+        assert_eq!(f.session.meta.queue, late);
+        let error = Some("boom".into());
+        f.apply(Event::Stopped { error });
+        assert_eq!(f.session.meta.queue, late, "it waits for the person");
+        assert!(f.session.meta.queue_paused);
+    }
+
+    #[test]
+    fn an_answer_to_an_agent_that_is_gone_is_for_the_next_one() {
+        let mut f = fixture();
+        f.apply(command("1", "make"));
+        f.sent.close();
+        let allow = Answer::Allow { command: None };
+        let once = Remember::Once;
+        let late = f.session.answer("1", allow, once, &f.store, &f.rules);
+        assert!(late.is_some());
+    }
+
+    #[test]
+    fn stop_counts_also_when_the_agent_is_done_already() {
+        let mut f = fixture();
+        f.session.begin_goal(&Session::goal("tests pass"));
+        let text = "Half done.".into();
+        f.apply(Event::item("1", Body::Assistant { text }));
+        f.session.ending = true;
+        f.session.stop(&f.store);
+        let end = TurnEnd::Completed;
+        f.apply(Event::TurnEnded { end });
+        assert_eq!(f.session.next_prompt(&f.store), None);
+        assert_eq!(f.session.meta.last_end, Some(TurnEnd::Interrupted));
+        // What it failed with before that is still said.
+        f.session.meta.in_turn = true;
+        f.session.ending = true;
+        f.session.stop(&f.store);
+        let error = Some("boom".into());
+        f.apply(Event::Stopped { error });
+        assert_eq!(f.session.meta.last_end, Some(TurnEnd::Failed("boom".into())));
+        assert_eq!(f.session.next_prompt(&f.store), None);
     }
 
     #[test]

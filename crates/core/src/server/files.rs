@@ -90,8 +90,9 @@ impl Server {
     pub(super) async fn note_end(me: &Weak<RefCell<Self>>, id: &str) -> Option<Trees> {
         let folders = {
             let server = me.upgrade()?;
-            let server = server.borrow();
-            let session = server.sessions.find(id).filter(|s| s.is_heard())?;
+            let mut server = server.borrow_mut();
+            let session = server.sessions.find_mut(id).filter(|s| s.is_heard())?;
+            session.ending = true;
             session.meta.folders()
         };
         let owner = id.to_owned();

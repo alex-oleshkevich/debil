@@ -95,6 +95,7 @@ fn main() {
         ("a_question_is_answered_by_the_copy", a_question_is_answered_by_the_copy),
         ("a_question_between_turns_ends_nothing", a_question_between_turns_ends_nothing),
         ("the_end_is_told_once_the_files_are_noted", the_end_is_told_once_the_files_are_noted),
+        ("a_message_while_the_files_are_noted_comes_next", a_message_while_the_files_are_noted_comes_next),
         ("a_message_that_was_stopped_early_leaves_no_turn", a_message_that_was_stopped_early_leaves_no_turn),
         ("copies_side_chats_and_the_end_of_them", copies_side_chats_and_the_end_of_them),
         ("what_a_full_disk_refused_is_saved_later", what_a_full_disk_refused_is_saved_later),
@@ -814,6 +815,23 @@ fn the_end_is_told_once_the_files_are_noted(mut desk: Desk) {
     assert!(after.is_some());
     let others = meta.others(&desk.dir, meta.base.clone()).unwrap();
     assert_eq!(others.last(), Some(&(after.unwrap(), None)), "what comes now is the person's");
+}
+
+fn a_message_while_the_files_are_noted_comes_next(mut desk: Desk) {
+    let id = desk.create("one");
+    desk.mock.asked.recv_timeout(PATIENCE).unwrap();
+    let (hold, waits) = hold(&desk);
+    desk.mock.say.send("1").unwrap();
+    desk.until("the note of the files", |_| waits.exists());
+    desk.submit(&id, "two", When::Now);
+    // It has arrived before this is answered.
+    desk.show(&id);
+    let queue = desk.sessions[&id].meta.queue.iter().map(|p| p.text.clone()).collect::<Vec<_>>();
+    std::fs::remove_file(hold).unwrap();
+    assert_eq!(queue, ["two"], "the agent is done and cannot be guided");
+    desk.mock.say.send("2").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    assert_eq!(desk.said(&id), ["> one", "1", "> two", "2"]);
 }
 
 fn a_message_that_was_stopped_early_leaves_no_turn(mut desk: Desk) {
