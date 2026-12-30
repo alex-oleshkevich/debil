@@ -6,7 +6,7 @@
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -105,10 +105,12 @@ impl Sandbox {
             let hooks = entries(&git.join("hooks")).into_iter();
             files.extend(hooks.filter(|path| path.extension().is_none_or(|e| e != "sample")));
         }
+        let within = self.within();
+        let mut seen = BTreeSet::new();
         for folder in &self.folders {
             files.extend([folder.join(".mcp.json"), folder.join(".git")]);
             for name in crate::safety::CONTROL {
-                files.extend(entries(&folder.join(name)));
+                control_below(&folder.join(name), &within, &mut seen, &mut files);
             }
         }
         let read = |path: PathBuf| {
@@ -130,11 +132,15 @@ impl Sandbox {
     }
 
     pub fn watch(&self) -> Watch {
-        let real = |path: &PathBuf| path.canonicalize().ok();
         Watch {
             files: self.control(),
-            within: self.write.iter().filter_map(real).collect(),
+            within: self.within(),
         }
+    }
+
+    /// Where commands may write, with links followed.
+    fn within(&self) -> Vec<PathBuf> {
+        self.write.iter().filter_map(|path| path.canonicalize().ok()).collect()
     }
 
     /// Which of these files are different now, with a diff of them.
@@ -360,7 +366,7 @@ impl Watch {
         if let Some(dir) = path.parent() {
             match old {
                 Some(_) => std::fs::create_dir_all(dir)?,
-                None if !dir.exists() => return Ok(()),
+                None if !dir.is_dir() => return Ok(()),
                 None => {}
             }
         }
@@ -419,6 +425,25 @@ fn own_dir(folder: &Path) -> Option<PathBuf> {
     match std::fs::read_to_string(&git) {
         Ok(text) => Some(git.parent()?.join(text.strip_prefix("gitdir:")?.trim())),
         Err(_) => Some(git),
+    }
+}
+
+/// All files below a folder of settings, also behind links as long as commands can write there.
+/// Sorted, so that a folder with two names is always found under the same one.
+// ponytail: they are all read before and after each command, however large they are.
+fn control_below(dir: &Path, within: &[PathBuf], seen: &mut BTreeSet<PathBuf>, files: &mut Vec<PathBuf>) {
+    let Ok(real) = dir.canonicalize() else { return };
+    if !within.iter().any(|root| real.starts_with(root)) || !seen.insert(real) {
+        return;
+    }
+    let mut found = entries(dir);
+    found.sort();
+    // The worktrees that agents keep there hold ordinary files.
+    for path in found.into_iter().filter(|path| crate::safety::is_control(path)) {
+        if path.is_dir() {
+            control_below(&path, within, seen, files);
+        }
+        files.push(path);
     }
 }
 
@@ -501,6 +526,50 @@ pub fn looks_blocked(output: &str) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_watched_at_any_depth() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().canonicalize().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+        write(".claude/hooks/check.sh", "old");
+        write(".claude/worktrees/a/main.rs", "old");
+        write(".debil/rules/a.md", "old");
+        write("shared/run.sh", "old");
+        std::os::unix::fs::symlink("../shared", dir.join(".claude/skills")).unwrap();
+        // It leads back to where it is.
+        std::os::unix::fs::symlink("..", dir.join(".claude/hooks/up")).unwrap();
+        let fence = Sandbox::new(Level::Files, std::slice::from_ref(&dir), &[]).unwrap();
+        for (name, old, found) in [
+            (".claude/hooks/check.sh", Some("old"), ".claude/hooks/check.sh"),
+            (".debil/rules/a.md", Some("old"), ".debil/rules/a.md"),
+            (".claude/commands/deep/new.md", None, ".claude/commands/deep/new.md"),
+            ("shared/run.sh", Some("old"), "run.sh"),
+        ] {
+            let before = fence.watch();
+            assert!(fence.changed(&before).0.is_empty(), "{name}");
+            write(name, "new");
+            let (paths, _) = fence.changed(&before);
+            assert!(paths.len() == 1 && paths[0].ends_with(found), "{name}: {paths:?}");
+            before.restore(&paths).unwrap();
+            assert_eq!(read(name).as_deref(), old, "{name}");
+        }
+        // A file that became a folder is a file again.
+        let before = fence.watch();
+        std::fs::remove_file(dir.join(".debil/rules/a.md")).unwrap();
+        write(".debil/rules/a.md/b", "new");
+        before.restore(&fence.changed(&before).0).unwrap();
+        assert_eq!(read(".debil/rules/a.md").as_deref(), Some("old"));
+        let before = fence.watch();
+        write(".claude/worktrees/a/main.rs", "new");
+        assert!(fence.changed(&before).0.is_empty());
+    }
 
     #[tokio::test]
     async fn commands_stay_in_their_folders_and_off_the_network() {
