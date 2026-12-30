@@ -2067,7 +2067,7 @@ fn what_agents_delete_is_checked_as_a_link() {
     run.prompt("move ../out.txt");
     let request = run.request();
     assert!(
-        matches!(&request.kind, RequestKind::Edit { paths, .. } if paths[1].ends_with("../out.txt")),
+        matches!(&request.kind, RequestKind::Edit { paths, .. } if paths[1].ends_with("out.txt") && !paths[1].contains("/work/")),
         "{request:?}"
     );
     run.deny(&request.id);
