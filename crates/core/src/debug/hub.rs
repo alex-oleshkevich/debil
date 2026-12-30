@@ -1036,7 +1036,8 @@ pub fn card(args: &Value) -> Tool {
     let about = match action {
         "start" => word("command").map(str::to_owned),
         "evaluate" => word("expression").map(str::to_owned),
-        _ => place,
+        "targets" | "break" | "unbreak" => place,
+        _ => None,
     };
     Tool {
         name: "Debugger".into(),

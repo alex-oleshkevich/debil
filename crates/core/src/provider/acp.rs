@@ -1386,10 +1386,6 @@ impl Acp {
             })
             .collect();
         safest_first(&mut options);
-        // Far more than anybody offers. The first ones allow and the last ones refuse.
-        if options.len() > 20 {
-            options.drain(10..options.len() - 10);
-        }
         let count = |kind: &str| options.iter().filter(|o| o.1 == kind).count();
         let mut reason = String::new();
         // What the title seems to say. A title is not enough to allow anything.
@@ -1399,6 +1395,15 @@ impl Acp {
             true => tool.output.clone(),
             false => serde_json::to_string_pretty(&tool.input).unwrap_or_default(),
         };
+        if matches!(tool.tool, ToolKind::Read | ToolKind::Search) && !paths.is_empty() {
+            let known = |value: &Value| paths.iter().any(|path| *value == **path);
+            let more = besides(&tool.input, |_, value| {
+                known(value) || value.as_array().is_some_and(|all| all.iter().all(known))
+            });
+            if !more.is_empty() {
+                reason = format!("It also asks for {more}");
+            }
+        }
         let kind = match tool.tool {
             ToolKind::Execute if command_text(&tool.input).is_none() => {
                 hint = Some(Subject::Exec(tool.title.trim_matches('`').into()));
@@ -1430,13 +1435,13 @@ impl Acp {
             }
             ToolKind::Edit => {
                 let paths = std::mem::take(&mut paths);
+                let name = &self.spec.agent.name;
                 if paths.is_empty() {
-                    let name = &self.spec.agent.name;
                     reason = format!("{name} did not say which files it wants to change.");
-                } else if tool.diff.is_empty() {
-                    let name = &self.spec.agent.name;
-                    reason = format!("{name} did not show the change. {}", besides(&tool.input, |_, _| false));
-                    reason.truncate(reason.trim_end().len());
+                }
+                if tool.diff.is_empty() {
+                    let raw = besides(&tool.input, |_, _| false);
+                    reason = format!("{reason} {name} did not show the change. {raw}").trim().into();
                 }
                 RequestKind::Edit {
                     paths,
@@ -1530,7 +1535,12 @@ impl Acp {
             label,
             allows: !kind.starts_with("reject"),
         });
-        self.ask(reply, about, item, title, reason, kind, options.collect());
+        let mut options: Vec<_> = options.collect();
+        // Far more than anybody offers. The first ones allow and the last ones refuse.
+        if options.len() > 20 {
+            options.drain(10..options.len() - 10);
+        }
+        self.ask(reply, about, item, title, reason, kind, options);
     }
 
     fn answer(&mut self, key: &str, answer: Answer) {
@@ -1790,21 +1800,26 @@ fn shown(tool: &Tool) -> Tool {
 
 /// `tool_call_update` carries only the fields that changed.
 fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
+    let unnamed = matches!(&*tool.name, "" | "Read" | "Edit" | "Search" | "Shell" | "Fetch" | "Tool");
     if let Some(kind) = update["kind"].as_str() {
-        (tool.tool, tool.name) = match kind {
-            "read" => (ToolKind::Read, "Read".into()),
-            "edit" | "delete" | "move" => (ToolKind::Edit, "Edit".into()),
-            "search" => (ToolKind::Search, "Search".into()),
-            "execute" => (ToolKind::Execute, "Shell".into()),
-            "fetch" => (ToolKind::Fetch, "Fetch".into()),
-            _ => (ToolKind::Other, "Tool".into()),
+        let (kind, name) = match kind {
+            "read" => (ToolKind::Read, "Read"),
+            "edit" | "delete" | "move" => (ToolKind::Edit, "Edit"),
+            "search" => (ToolKind::Search, "Search"),
+            "execute" => (ToolKind::Execute, "Shell"),
+            "fetch" => (ToolKind::Fetch, "Fetch"),
+            _ => (ToolKind::Other, "Tool"),
         };
+        tool.tool = kind;
+        if unnamed {
+            tool.name = name.into();
+        }
     }
     if let Some(name) = update["name"].as_str() {
         tool.name = name.into();
     }
     // Qwen Code says it only here.
-    let meta = update["_meta"]["toolName"].as_str().filter(|_| update["name"].is_null());
+    let meta = update["_meta"]["toolName"].as_str().filter(|_| unnamed && update["name"].is_null());
     if let Some(name) = meta.filter(|name| crate::bridge::named(name).is_some()) {
         tool.name = name.into();
     }
@@ -1882,10 +1897,13 @@ fn merge_tool(tool: &mut Tool, update: &Value, cwd: &Path) {
     let failed = tool.status == ToolStatus::Failed;
     if tool.output.is_empty() {
         tool.output = raw_text(raw, failed);
-    } else if failed && update["content"].as_array().is_none_or(Vec::is_empty) {
+    } else if failed {
         // Why it failed comes after what it said on the way.
-        let why = raw_text(raw, failed);
-        if !tool.output.contains(&why) {
+        let why = match update["content"].as_array().is_none_or(Vec::is_empty) {
+            true => raw_text(raw, failed),
+            false => crate::process::strip_ansi(raw_error(raw).unwrap_or_default()),
+        };
+        if !tool.output.contains(why.trim()) {
             tool.output = format!("{}\n{why}", tool.output);
         }
     }
@@ -1906,13 +1924,17 @@ fn raw_text(raw: &Value, failed: bool) -> String {
     if !failed {
         return text.unwrap_or_else(|| raw.to_string());
     }
-    let why = [&raw["error"], &raw["error"]["message"], &raw["stderr"]];
-    let why = why.into_iter().filter_map(Value::as_str).find(|why| !why.is_empty());
-    let all: Vec<_> = text.as_deref().filter(|text| !text.is_empty()).into_iter().chain(why).collect();
+    let text = text.as_deref().filter(|text| !text.is_empty());
+    let all: Vec<_> = text.into_iter().chain(raw_error(raw)).collect();
     match all.is_empty() {
         true => raw.to_string(),
         false => crate::process::strip_ansi(&all.join("\n")),
     }
+}
+
+fn raw_error(raw: &Value) -> Option<&str> {
+    let places = [raw, &raw["error"], &raw["error"]["message"], &raw["stderr"]];
+    places.into_iter().filter_map(Value::as_str).find(|why| !why.is_empty())
 }
 
 #[cfg(test)]
@@ -2006,6 +2028,20 @@ mod tests {
     }
 
     #[test]
+    fn a_call_keeps_the_name_it_came_with() {
+        let args = json!({ "action": "keys", "keys": ["j"] });
+        let mut tool = Tool::default();
+        for update in [
+            json!({ "name": "Send", "title": "debil_terminal_app", "rawInput": args }),
+            json!({ "kind": "other", "status": "completed" }),
+            json!({ "_meta": { "toolName": "mcp__debil__terminal_app" } }),
+        ] {
+            merge_tool(&mut tool, &update, Path::new("/w"));
+            assert_eq!((&*tool.name, &*shown(&tool).title), ("Send", "debil_terminal_app"));
+        }
+    }
+
+    #[test]
     fn a_failed_call_says_why() {
         let end = |before: &str, update: Value| {
             let mut tool = Tool { output: before.into(), ..Tool::default() };
@@ -2018,6 +2054,10 @@ mod tests {
         assert_eq!(end("Working", json!({ "status": "failed" })), failed("Working"));
         assert_eq!(end("", raw(json!({ "content": [], "error": "gone" }))), failed("gone"));
         assert_eq!(end("", raw(json!({ "stdout": "one", "stderr": "two" }))), failed("one\ntwo"));
+        let said = |text: &str| json!([{ "type": "content", "content": { "type": "text", "text": text } }]);
+        let both = |text: &str| json!({ "status": "failed", "content": said(text), "rawOutput": { "stderr": "denied\n" } });
+        assert_eq!(end("", both("Working")), failed("Working\ndenied\n"));
+        assert_eq!(end("", both("It was denied")), failed("It was denied"));
         let wrong = json!({ "result": { "isError": true, "content": [{ "type": "text", "text": "no" }] } });
         assert_eq!(end("", json!({ "status": "completed", "rawOutput": wrong })), failed("no"));
         let done = json!({ "status": "completed", "rawOutput": { "output": "" } });

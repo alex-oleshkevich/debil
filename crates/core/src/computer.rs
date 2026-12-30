@@ -117,11 +117,13 @@ pub fn card(args: &Value) -> Tool {
     };
     // Only what the action uses: a question that names something else would lie.
     let about = match action {
-        "type" => word("text"),
+        // A line break presses Enter.
+        "type" => format!("“{}”", word("text").replace(['\n', '\r'], "⏎").replace('\t', "⇥")),
         "press" => word("key"),
         "click" | "move" | "scroll" => place("x", "y"),
         "drag" => format!("{} to {}", place("x", "y"), place("to_x", "to_y")),
-        _ => word("program"),
+        "read" => word("program"),
+        _ => String::new(),
     };
     let element = args["element"].as_u64().filter(|_| matches!(action, "click" | "type" | "scroll"));
     let about = match element {
@@ -417,7 +419,9 @@ mod tests {
                 "x": 1, "y": 2, "to_x": 3, "to_y": 4 }))
         };
         assert_eq!(all("press"), "press Enter");
-        assert_eq!(all("type"), "type Escape");
+        assert_eq!(all("type"), "type “Escape”");
+        assert_eq!(all("screenshot"), "screenshot");
+        assert_eq!(title(json!({ "action": "type", "text": "ls \n" })), "type “ls ⏎”");
         assert_eq!(all("click"), "click 1, 2");
         assert_eq!(all("drag"), "drag 1, 2 to 3, 4");
     }
