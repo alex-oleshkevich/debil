@@ -179,8 +179,19 @@ pub fn plan(args: &Value) -> Vec<PlanEntry> {
         .collect()
 }
 
-/// What deleting a file takes away, as a diff. Links are not followed.
-pub fn prepare_delete(args: &Value, cwd: &Path) -> Result<(PathBuf, String)> {
+/// The file that a call changes or deletes, what will be in it, and the diff. Nothing is written yet.
+/// If the same comes out later, nobody has touched the file.
+pub fn prepare(name: &str, args: &Value, cwd: &Path) -> Result<(PathBuf, String, String)> {
+    match name {
+        "delete_file" => prepare_delete(args, cwd),
+        name => prepare_edit(name, args, cwd),
+    }
+}
+
+/// What deleting a file takes away, as a diff. Links are not followed. In place of a new content
+/// this tells which file it is and when it was last touched, as not every change is in the diff.
+fn prepare_delete(args: &Value, cwd: &Path) -> Result<(PathBuf, String, String)> {
+    use std::os::unix::fs::MetadataExt as _;
     let named = Path::new(filled(args, "path")?);
     let shown = named.display();
     ensure!(crate::store::file_name(named).is_some(), "{shown} is not a file");
@@ -195,15 +206,16 @@ pub fn prepare_delete(args: &Value, cwd: &Path) -> Result<(PathBuf, String)> {
         !about.is_dir(),
         "{shown} is a directory. Delete its files, or use a command"
     );
+    let which = (about.dev(), about.ino(), about.len(), about.ctime(), about.ctime_nsec());
     // Of other files than texts there is nothing to show.
     let shows = about.is_file() && about.len() <= MAX_FILE;
     let old = shows.then(|| std::fs::read_to_string(&path).ok()).flatten();
     let diff = old.map(|old| file_diff(&shown.to_string(), Some(&old), None));
-    Ok((path, diff.unwrap_or_default()))
+    Ok((path, format!("{which:?}"), diff.unwrap_or_default()))
 }
 
 /// New content for an edit, with the diff. Nothing is written yet.
-pub fn prepare_edit(name: &str, args: &Value, cwd: &Path) -> Result<(PathBuf, String, String)> {
+fn prepare_edit(name: &str, args: &Value, cwd: &Path) -> Result<(PathBuf, String, String)> {
     let named = Path::new(filled(args, "path")?);
     let path = resolve(cwd, named);
     reaches(cwd, named, &path).with_context(|| format!("cannot edit {}", named.display()))?;
