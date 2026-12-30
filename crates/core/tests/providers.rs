@@ -150,6 +150,10 @@ fn main() {
             openai_asks_about_the_link_it_deletes,
         ),
         (
+            "openai_asks_the_rules_where_a_page_moved_to",
+            openai_asks_the_rules_where_a_page_moved_to,
+        ),
+        (
             "openai_question_that_stood_open",
             openai_question_that_stood_open,
         ),
@@ -1876,6 +1880,58 @@ fn openai_asks_about_the_link_it_deletes() {
     assert!(root.join("work/a.txt").exists() && root.join("b.txt").exists());
     let all: Vec<Value> = bodies.try_iter().collect();
     assert!(ends(&all[2]).1.contains("forbids"), "{}", ends(&all[2]).1);
+}
+
+fn openai_asks_the_rules_where_a_page_moved_to() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+            let head: Vec<String> = lines.map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+            let path = head[0].split(' ').nth(1).unwrap().to_owned();
+            let to = match path.as_str() {
+                "/open" => Some("/private/key"),
+                "/moved" | "/docs/a" => Some("/new"),
+                _ => None,
+            };
+            let answer = match to {
+                Some(to) => format!("302 Found\r\nlocation: {to}\r\ncontent-length: 0"),
+                None => "200 OK\r\ncontent-type: text/plain\r\ncontent-length: 8".into(),
+            };
+            let text = if to.is_none() { "the page" } else { "" };
+            let _ = tx.send(path);
+            let _ = write!(stream, "HTTP/1.1 {answer}\r\nconnection: close\r\n\r\n{text}");
+        }
+    });
+    let fetch = |path: &str| call("fetch", &json!({ "url": format!("{site}{path}") }).to_string());
+    let answers = vec![fetch("/open"), fetch("/moved"), fetch("/docs/a"), say("Done")];
+    let (agent, bodies) = server(answers);
+    let mut run = start(agent, |_| {});
+    run.rule(Effect::Deny, "Fetch(127.0.0.1/private/*)");
+    run.rule(Effect::Allow, "Fetch(127.0.0.1/docs/*)");
+    run.prompt("go");
+    // The last one was allowed by a rule that says nothing about where it leads.
+    for (path, yes) in [("/open", true), ("/moved", true), ("/new", false)] {
+        let request = run.request();
+        assert!(
+            matches!(&request.kind, RequestKind::Other { detail, .. } if *detail == format!("{site}{path}")),
+            "{request:?}"
+        );
+        match yes {
+            true => run.allow(&request.id),
+            false => run.deny(&request.id),
+        }
+    }
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["/open", "/moved", "/new", "/docs/a"]);
+    let all: Vec<Value> = bodies.try_iter().collect();
+    let told: Vec<String> = all[1..].iter().map(|body| ends(body).1).collect();
+    assert!(told[0].contains("forbids"), "{told:?}");
+    assert!(told[1].contains("the page"), "{told:?}");
+    assert!(told[2].contains("declined"), "{told:?}");
 }
 
 fn openai_question_that_stood_open() {

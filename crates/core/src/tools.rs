@@ -321,31 +321,26 @@ pub fn list_dir(args: &Value, cwd: &Path) -> Result<String> {
     })
 }
 
-/// A web page as text. A redirect to another host is reported, since only `host` was approved.
-pub async fn fetch(url: &str, host: &str) -> Result<String> {
-    let host = host.to_owned();
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > 5 {
-            attempt.error("too many redirects")
-        } else if attempt.url().host_str() == Some(&host) {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    });
+/// What an address answered.
+pub enum Page {
+    Text(String),
+    /// It is at this address now.
+    Moved(String),
+}
+
+/// A web page as text. No redirect is followed here: the rules have a say about each address.
+pub async fn fetch(url: &str) -> Result<Page> {
     let client = reqwest::Client::builder()
-        .redirect(policy)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()?;
     let mut response = client.get(url).send().await?;
     let status = response.status();
-    if status.is_redirection() {
-        let to = response
-            .headers()
-            .get("location")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-        bail!("the page moved to {to}; fetch that address instead");
+    let to = response.headers().get("location").filter(|_| status.is_redirection());
+    if let Some(to) = to {
+        let to = String::from_utf8_lossy(to.as_bytes());
+        let to = response.url().join(&to).context("the page moved to an address that is broken")?;
+        return Ok(Page::Moved(to.into()));
     }
     ensure!(status.is_success(), "the server answered {status}");
     let kind = response
@@ -372,11 +367,11 @@ pub async fn fetch(url: &str, host: &str) -> Result<String> {
         text.into_owned()
     };
     if text.chars().count() <= MAX_OUTPUT {
-        return Ok(text);
+        return Ok(Page::Text(text));
     }
     let mut text: String = text.chars().take(MAX_OUTPUT).collect();
     text.push_str("\n[the rest was cut]");
-    Ok(text)
+    Ok(Page::Text(text))
 }
 
 /// HTML without markup. Rough, but enough for a model to read.

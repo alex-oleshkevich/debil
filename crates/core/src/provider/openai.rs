@@ -2609,31 +2609,53 @@ impl Loop {
                 ));
             }
         };
-        let need = Need {
-            subject: Subject::Fetch(url.into()),
-            free: false,
-            risk: Risk::Unsure,
-            title: format!("Read a page from {host}?"),
-            reason: String::new(),
-            kind: RequestKind::Other {
-                subject: format!("WebFetch {host}"),
-                detail: url.into(),
-            },
-        };
-        if let Err(refusal) = self.approve(call, &json!({ "url": url }), need).await? {
-            card.status = ToolStatus::Declined;
-            self.show(&call.id, Body::Tool(card));
-            return Ok((refusal, false));
-        }
-        let work = tools::fetch(url, &host);
-        match stoppable(&mut self.io, &mut self.waiting, work).await? {
-            Ok(text) => {
-                card.status = ToolStatus::Done;
-                card.output = text.clone();
+        // Who said yes to a page did so for its host. A rule may be only about a part of it.
+        let by_rule = self.spec.rule(&Subject::Fetch(url.into())) == Some(Effect::Allow);
+        let (mut url, mut moves) = (url.to_owned(), 0);
+        loop {
+            let need = Need {
+                subject: Subject::Fetch(url.clone()),
+                free: moves > 0 && !by_rule,
+                risk: Risk::Unsure,
+                title: format!("Read a page from {host}?"),
+                reason: match moves {
+                    0 => String::new(),
+                    _ => "The page moved to this address.".into(),
+                },
+                kind: RequestKind::Other {
+                    subject: format!("WebFetch {host}"),
+                    detail: url.clone(),
+                },
+            };
+            if let Err(refusal) = self.approve(call, &json!({ "url": url }), need).await? {
+                card.status = ToolStatus::Declined;
                 self.show(&call.id, Body::Tool(card));
-                Ok((text, false))
+                let told = match moves {
+                    0 => refusal,
+                    _ => format!("The page moved to {url}. {refusal}"),
+                };
+                return Ok((told, false));
             }
-            Err(error) => Ok((self.failed(call, card, error), false)),
+            let work = tools::fetch(&url);
+            let page = stoppable(&mut self.io, &mut self.waiting, work).await?;
+            let error = match page {
+                Ok(tools::Page::Text(text)) => {
+                    card.status = ToolStatus::Done;
+                    card.output = text.clone();
+                    self.show(&call.id, Body::Tool(card));
+                    return Ok((text, false));
+                }
+                Ok(tools::Page::Moved(_)) if moves == 5 => anyhow!("too many redirects"),
+                Ok(tools::Page::Moved(to)) if rules::host_of(&to).as_ref() == Some(&host) => {
+                    (url, moves) = (to, moves + 1);
+                    continue;
+                }
+                Ok(tools::Page::Moved(to)) => {
+                    anyhow!("the page moved to {to}; fetch that address instead")
+                }
+                Err(error) => error,
+            };
+            return Ok((self.failed(call, card, error), false));
         }
     }
 
