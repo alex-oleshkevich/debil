@@ -133,6 +133,8 @@ pub struct Session {
     plan_written: Option<String>,
     /// Allowed for one request, after the process that asked first was gone.
     granted: Vec<Rule>,
+    /// The same, if the turn of that process has still to end. They are for the one after it.
+    granted_next: Vec<Rule>,
     /// The message the current turn began with, unless the agent began it by itself.
     turn_item: Option<String>,
     /// The turn that begins now follows the end of another one at once.
@@ -205,6 +207,7 @@ impl Session {
             asks_plan: false,
             plan_written: None,
             granted: vec![],
+            granted_next: vec![],
             turn_item: None,
             at_once: false,
             unheard: false,
@@ -900,11 +903,14 @@ impl Session {
         };
         if gone {
             let patterns = allowed.map(|subject| subject.patterns(&self.meta.cwd));
-            self.granted
-                .extend(patterns.into_iter().flatten().map(|pattern| Rule {
-                    effect: Effect::Allow,
-                    pattern,
-                }));
+            let granted = match self.meta.in_turn {
+                true => &mut self.granted_next,
+                false => &mut self.granted,
+            };
+            granted.extend(patterns.into_iter().flatten().map(|pattern| Rule {
+                effect: Effect::Allow,
+                pattern,
+            }));
             if matches!(
                 (&request.kind, &answer),
                 (RequestKind::Plan { .. }, Answer::Allow { .. })
@@ -1396,7 +1402,7 @@ impl Session {
             self.meta.queue_paused = true;
         }
         self.meta.preview = self.preview();
-        self.granted.clear();
+        self.granted = std::mem::take(&mut self.granted_next);
         self.interrupting = false;
         self.ending = false;
         self.late_stop = false;
@@ -2319,6 +2325,12 @@ mod tests {
         let once = Remember::Once;
         let late = f.session.answer("1", allow, once, &f.store, &f.rules);
         assert!(late.is_some());
+        let error = Some("boom".into());
+        f.apply(Event::Stopped { error });
+        // The next one is not asked about again, but only once.
+        f.session.meta.in_turn = true;
+        assert!(!f.apply(command("2", "make")));
+        assert!(f.apply(command("3", "make")));
     }
 
     #[test]
