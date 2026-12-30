@@ -183,7 +183,7 @@ pub fn plan(args: &Value) -> Vec<PlanEntry> {
 pub fn prepare_delete(args: &Value, cwd: &Path) -> Result<(PathBuf, String)> {
     let named = Path::new(filled(args, "path")?);
     let shown = named.display();
-    ensure!(named.file_name().is_some(), "{shown} is not a file");
+    ensure!(crate::store::file_name(named).is_some(), "{shown} is not a file");
     // The folder has to be there as it is written, also in `missing/../notes.txt`.
     let folder = cwd.join(named).parent().unwrap_or(cwd).canonicalize();
     folder.with_context(|| format!("cannot delete {shown}"))?;
@@ -499,9 +499,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes.txt"), "mine").unwrap();
         std::os::unix::fs::symlink("missing/../notes.txt", dir.path().join("link")).unwrap();
-        for path in ["notes.txt/missing/..", "missing/../notes.txt"] {
+        for path in ["notes.txt/missing/..", "missing/../notes.txt", "notes.txt/.", "notes.txt/"] {
             assert!(prepare_delete(&json!({ "path": path }), dir.path()).is_err(), "{path}");
         }
+        assert!(prepare_delete(&json!({ "path": "./notes.txt" }), dir.path()).is_ok());
         // A link that leads nowhere can go.
         let link = prepare_delete(&json!({ "path": "link" }), dir.path()).unwrap().0;
         assert_eq!(link.file_name(), Some("link".as_ref()));

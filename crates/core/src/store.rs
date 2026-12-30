@@ -97,7 +97,6 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
 /// not there yet. Where the system finds no way, there is none, as by `missing/../notes.txt`.
 fn landing(path: &Path) -> std::io::Result<PathBuf> {
     use std::io::{Error, ErrorKind};
-    use std::os::unix::ffi::OsStrExt as _;
     let mut path = path.to_owned();
     // The system follows no more links than that.
     for _ in 0..=40 {
@@ -107,16 +106,20 @@ fn landing(path: &Path) -> std::io::Result<PathBuf> {
         }
         // Only the file itself may be missing.
         let folder = path.parent().unwrap_or(&path).canonicalize()?;
-        // A name with a slash behind it is one of a folder.
-        let name = path.file_name();
-        let name = name.filter(|name| path.as_os_str().as_bytes().ends_with(name.as_bytes()));
-        let file = folder.join(name.ok_or(ErrorKind::NotFound)?);
+        let file = folder.join(file_name(&path).ok_or(ErrorKind::NotFound)?);
         match file.read_link() {
             Ok(target) => path = folder.join(target),
             Err(_) => return Ok(file),
         }
     }
     Err(Error::other("too many links"))
+}
+
+/// The name of the file that a path ends with. `notes.txt/` and `notes.txt/.` name a folder, though
+/// `file_name` gives the same for them.
+pub(crate) fn file_name(path: &Path) -> Option<&std::ffi::OsStr> {
+    use std::os::unix::ffi::OsStrExt as _;
+    path.file_name().filter(|name| path.as_os_str().as_bytes().ends_with(name.as_bytes()))
 }
 
 /// An empty file beside this one, for the same people. Until it gets the old rights, only we may
