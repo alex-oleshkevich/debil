@@ -282,6 +282,17 @@ impl Request {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChange {
+    #[default]
+    Edit,
+    /// The file goes away. Of a link that is the link, and not what it leads to.
+    Delete,
+    /// The path is where a file comes from or where it goes to, and nobody said which.
+    Move,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RequestKind {
@@ -299,6 +310,9 @@ pub enum RequestKind {
     Edit {
         paths: Vec<String>,
         diff: String,
+        /// What happens to each of the paths, in the same order. What is missing is an edit.
+        #[serde(default)]
+        changes: Vec<FileChange>,
     },
     /// A file outside the workspace.
     Read {

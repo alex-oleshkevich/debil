@@ -415,6 +415,8 @@ struct Loop {
     following: Vec<Skill>,
     /// What a hook said about the current tool call.
     said: Option<(Effect, String)>,
+    /// The last thing that needed a yes got it from the person, and not from a rule or a hook.
+    person_agreed: bool,
     /// Servers that did not start, with the reason that was shown.
     broken: BTreeMap<String, String>,
     /// Servers a person switched on or off for this session.
@@ -501,6 +503,7 @@ pub async fn run(spec: SessionSpec, mut io: Io, first: Prompt) -> Result<()> {
         prompt_id: None,
         following: vec![],
         said: None,
+        person_agreed: false,
         broken: BTreeMap::new(),
         switched: BTreeMap::new(),
         crew: crew.clone(),
@@ -712,6 +715,8 @@ struct Need {
     subject: Subject,
     /// Runs without asking unless a rule says otherwise.
     free: bool,
+    /// The person said yes to what this goes on with. Rules and hooks still have their say.
+    agreed: bool,
     risk: Risk,
     title: String,
     /// Why this asks, if that is not plain.
@@ -725,11 +730,23 @@ impl Need {
         Self {
             subject,
             free: false,
+            agreed: false,
             risk: Risk::High,
             title,
             reason: String::new(),
             kind,
         }
+    }
+}
+
+/// What the rules are asked about before a file is written or deleted.
+fn changes(access: &Access, path: &Path) -> Subject {
+    match access {
+        Access::Delete(_) => Subject::Change {
+            edits: vec![],
+            deletes: vec![path.into()],
+        },
+        _ => Subject::Edit(vec![path.into()]),
     }
 }
 
@@ -1676,20 +1693,10 @@ impl Loop {
             return Ok(Step::Done(text, true));
         }
         let public = public_call(&call.name, &args).to_owned();
-        let verdict = self
-            .hooks(
-                "PreToolUse",
-                &public,
-                json!({ "tool_name": public, "tool_input": args }),
-            )
-            .await?;
+        let verdict = self.before(&public, &args).await?;
         if let Some(fields) = args.as_object_mut() {
             fields.extend(verdict.updated);
         }
-        self.said = match verdict.ask {
-            Some(reason) => Some((Effect::Ask, reason)),
-            None => (verdict.approve).then(|| (Effect::Allow, String::new())),
-        };
         let forbids = match self.skills_say(&public, None) {
             Some((Effect::Deny, skill)) => Some(format!("The skill {skill} does without it.")),
             _ => None,
@@ -1705,6 +1712,17 @@ impl Loop {
             args,
             context: verdict.context,
         })
+    }
+
+    /// Asks hooks about a call that is to happen.
+    async fn before(&mut self, public: &str, args: &Value) -> Result<Verdict, Stop> {
+        let payload = json!({ "tool_name": public, "tool_input": args });
+        let verdict = self.hooks("PreToolUse", public, payload).await?;
+        self.said = match &verdict.ask {
+            Some(reason) => Some((Effect::Ask, reason.clone())),
+            None => (verdict.approve).then(|| (Effect::Allow, String::new())),
+        };
+        Ok(verdict)
     }
 
     /// Adds what hooks have to say about a call that has happened.
@@ -1820,17 +1838,26 @@ impl Loop {
             Ok(access) => access,
             Err(error) => return Ok((self.failed(call, card, error), true)),
         };
-        if self.read_only() && matches!(access, Access::Write(_) | Access::Shell(_)) {
+        if self.read_only() && matches!(access, Access::Write(_) | Access::Delete(_) | Access::Shell(_)) {
             card.status = ToolStatus::Declined;
             self.show(&call.id, Body::Tool(card));
             return Ok(("Not allowed: you can only read right now.".into(), false));
         }
         let mut edit = None;
-        if let Access::Write(path) = &access {
-            // Before the file is read: what an edit fails with tells about its content.
-            let names = safety::names_of(&cwd, Path::new(args["path"].as_str().unwrap_or_default()));
-            if self.forbidden(&Subject::Edit(names))
-                || self.forbidden(&Subject::Read(path.clone()))
+        if let Access::Write(path) | Access::Delete(path) = &access {
+            // Before the file is read: what an edit fails with tells about its content. Of a link
+            // that goes away nothing is read, and only the link itself counts.
+            let deletes = matches!(access, Access::Delete(_));
+            let subject = match deletes {
+                true => changes(&access, path),
+                false => {
+                    let named = args["path"].as_str().unwrap_or_default();
+                    Subject::Edit(safety::names_of(&cwd, Path::new(named)))
+                }
+            };
+            let reads = !(deletes && path.is_symlink());
+            if self.forbidden(&subject)
+                || reads && self.forbidden(&Subject::Read(path.clone()))
             {
                 card.status = ToolStatus::Declined;
                 self.show(&call.id, Body::Tool(card));
@@ -1848,7 +1875,7 @@ impl Loop {
                     card.diff = prepared.2.clone();
                     edit = Some(prepared);
                 }
-                Err(_) if !self.spec.inside(path) || self.spec.ignored(path) => {
+                Err(_) if !self.spec.holds(path) || self.spec.ignored_at(path, path) => {
                     let error = anyhow!("this edit does not fit. Read the file first");
                     return Ok((self.failed(call, card, error), false));
                 }
@@ -1990,7 +2017,7 @@ impl Loop {
                     card.output = text.clone();
                 }
                 self.show(&call.id, Body::Tool(card));
-                if let Access::Read(path) | Access::Write(path) = &access {
+                if let Access::Read(path) | Access::Write(path) | Access::Delete(path) = &access {
                     text.push_str(&self.rules_for(path));
                 }
                 Ok((text, false))
@@ -2012,6 +2039,7 @@ impl Loop {
         let kind = RequestKind::Edit {
             paths: paths.iter().map(|p| p.display().to_string()).collect(),
             diff,
+            changes: vec![],
         };
         let reason = "Git, editors and agents take commands from files like these and run them later, outside the sandbox.";
         let title = "Keep the settings this command changed?".to_owned();
@@ -2143,28 +2171,41 @@ impl Loop {
                     )
                 }
             }
-            Access::Write(path) => {
-                let named = card.input["path"].as_str().unwrap_or_default();
-                let names = safety::names_of(&self.spec.cwd, Path::new(named));
+            // Links were followed as far as they matter, so the place is taken as it is. An edit
+            // through a link counts by both names.
+            Access::Write(path) | Access::Delete(path) => {
+                let deletes = matches!(access, Access::Delete(_));
+                let names = match deletes {
+                    true => vec![path.clone()],
+                    false => {
+                        let named = card.input["path"].as_str().unwrap_or_default();
+                        safety::names_of(&self.spec.cwd, Path::new(named))
+                    }
+                };
                 let control = names.iter().any(|name| safety::is_control(name));
-                let paths = names.iter().map(|name| name.display().to_string()).collect();
+                let paths: Vec<String> = names.iter().map(|name| name.display().to_string()).collect();
+                let kind = if deletes { FileChange::Delete } else { FileChange::Edit };
                 Need {
-                    free: self.spec.inside(path)
+                    free: self.spec.holds(path)
                         && !control
-                        && !self.spec.ignored(path)
+                        && !self.spec.ignored_at(path, path)
                         && !(smart && secret(path)),
                     reason: match control {
-                        false if self.spec.inside(path) && self.spec.ignored(path) => IGNORED.into(),
+                        false if self.spec.holds(path) && self.spec.ignored_at(path, path) => IGNORED.into(),
                         true => safety::CONTROL_REASON.into(),
                         false => String::new(),
                     },
                     ..Need::new(
-                        Subject::Edit(names),
+                        match deletes {
+                            true => changes(access, path),
+                            false => Subject::Edit(names),
+                        },
                         match card.name.as_str() {
                             "Delete" => format!("Delete {}?", card.title),
                             _ => format!("Edit {}?", card.title),
                         },
                         RequestKind::Edit {
+                            changes: vec![kind; paths.len()],
                             paths,
                             diff: card.diff.clone(),
                         },
@@ -2229,6 +2270,7 @@ impl Loop {
         args: &Value,
         need: Need,
     ) -> Result<Result<Option<String>, String>, Stop> {
+        self.person_agreed = false;
         let rule = self.spec.rule(&need.subject);
         // No mode and no rule for the command itself lets it out of the sandbox.
         let leaves = match &need.subject {
@@ -2276,7 +2318,7 @@ impl Loop {
             return Ok(Err(format!("Blocked by a hook: {reason}")));
         }
         // The person wants to be asked, whatever a hook thinks.
-        if verdict.approve && rule.is_none() {
+        if (verdict.approve || need.agreed) && rule.is_none() {
             return Ok(Ok(None));
         }
         let mut reason = match told.is_empty() {
@@ -2297,8 +2339,9 @@ impl Loop {
                 },
             }
         }
-        let answer = self.ask(call, need.title, reason, need.kind).await?;
-        Ok(granted(answer))
+        let answer = granted(self.ask(call, need.title, reason, need.kind).await?);
+        self.person_agreed = answer.is_ok();
+        Ok(answer)
     }
 
     /// Smart mode's second opinion. `None` if no answer came.
@@ -2602,31 +2645,76 @@ impl Loop {
                 ));
             }
         };
-        let need = Need {
-            subject: Subject::Fetch(url.into()),
-            free: false,
-            risk: Risk::Unsure,
-            title: format!("Read a page from {host}?"),
-            reason: String::new(),
-            kind: RequestKind::Other {
-                subject: format!("WebFetch {host}"),
-                detail: url.into(),
-            },
-        };
-        if let Err(refusal) = self.approve(call, &json!({ "url": url }), need).await? {
-            card.status = ToolStatus::Declined;
-            self.show(&call.id, Body::Tool(card));
-            return Ok((refusal, false));
-        }
-        let work = tools::fetch(url, &host);
-        match stoppable(&mut self.io, &mut self.waiting, work).await? {
-            Ok(text) => {
-                card.status = ToolStatus::Done;
-                card.output = text.clone();
-                self.show(&call.id, Body::Tool(card));
-                Ok((text, false))
+        // A person who said yes to a page did so for its host. What a rule or a hook allows may be
+        // only a part of it.
+        let mut agreed = false;
+        let (mut url, mut moves, mut context) = (url.to_owned(), 0, Vec::new());
+        loop {
+            if moves > 0 {
+                let args = json!({ "url": url });
+                let public = public_call(&call.name, &args).to_owned();
+                let verdict = self.before(&public, &args).await?;
+                if let Some(reason) = verdict.block {
+                    card.status = ToolStatus::Declined;
+                    self.show(&call.id, Body::Tool(card));
+                    let told = format!("The page moved to {url}. This may not run: {reason}");
+                    return Ok((told, false));
+                }
+                if !verdict.updated.is_empty() {
+                    // What the hook wants to change is changed when the call comes again.
+                    let error = anyhow!("the page moved to {url}; fetch that address instead");
+                    return Ok((self.failed(call, card, error), false));
+                }
+                context.extend(verdict.context);
             }
-            Err(error) => Ok((self.failed(call, card, error), false)),
+            let need = Need {
+                subject: Subject::Fetch(url.clone()),
+                free: false,
+                agreed,
+                risk: Risk::Unsure,
+                title: format!("Read a page from {host}?"),
+                reason: match moves {
+                    0 => String::new(),
+                    _ => "The page moved to this address.".into(),
+                },
+                kind: RequestKind::Other {
+                    subject: format!("WebFetch {host}"),
+                    detail: url.clone(),
+                },
+            };
+            if let Err(refusal) = self.approve(call, &json!({ "url": url }), need).await? {
+                card.status = ToolStatus::Declined;
+                self.show(&call.id, Body::Tool(card));
+                let told = match moves {
+                    0 => refusal,
+                    _ => format!("The page moved to {url}. {refusal}"),
+                };
+                return Ok((told, false));
+            }
+            agreed |= self.person_agreed;
+            let work = tools::fetch(&url);
+            let page = stoppable(&mut self.io, &mut self.waiting, work).await?;
+            let error = match page {
+                Ok(tools::Page::Text(mut text)) => {
+                    card.status = ToolStatus::Done;
+                    card.output = text.clone();
+                    self.show(&call.id, Body::Tool(card));
+                    for told in context {
+                        text.push_str(&format!("\n\n[{told}]"));
+                    }
+                    return Ok((text, false));
+                }
+                Ok(tools::Page::Moved(_)) if moves == 5 => anyhow!("too many redirects"),
+                Ok(tools::Page::Moved(to)) if rules::host_of(&to).as_ref() == Some(&host) => {
+                    (url, moves) = (to, moves + 1);
+                    continue;
+                }
+                Ok(tools::Page::Moved(to)) => {
+                    anyhow!("the page moved to {to}; fetch that address instead")
+                }
+                Err(error) => error,
+            };
+            return Ok((self.failed(call, card, error), false));
         }
     }
 
@@ -2653,6 +2741,7 @@ impl Loop {
         let need = Need {
             subject: Subject::Tool(format!("BrowserTab {site}")),
             free: browser.is_free(&session, &action, &site),
+            agreed: false,
             risk: Risk::Unsure,
             title: crate::browser::question(&site),
             reason: String::new(),
@@ -2731,6 +2820,7 @@ impl Loop {
         let need = Need {
             subject: Subject::Tool(subject.clone()),
             free: hub.is_free(&folder, &session, args),
+            agreed: false,
             risk: Risk::Unsure,
             title: debug::QUESTION.into(),
             reason: String::new(),
@@ -2869,6 +2959,7 @@ impl Loop {
                 let need = Need {
                     subject,
                     free: wish.free,
+                    agreed: false,
                     risk: Risk::High,
                     title: wish.title.into(),
                     reason: wish.reason.into(),
@@ -2918,6 +3009,7 @@ impl Loop {
         let need = Need {
             subject: Subject::Tool(android::SUBJECT.into()),
             free: hub.is_free(&session, &self.spec.folders(), args),
+            agreed: false,
             risk: Risk::Unsure,
             title: android::QUESTION.into(),
             reason: String::new(),
@@ -3067,6 +3159,7 @@ impl Loop {
         let need = Need {
             subject: Subject::Tool(subject.clone()),
             free: false,
+            agreed: false,
             risk: Risk::Unsure,
             title: format!("Use {tool} from {server}?"),
             reason: String::new(),
