@@ -9,6 +9,7 @@ use crate::price::Tokens;
 use crate::process::{Launch, LineProcess};
 use crate::rules::{Effect, Subject};
 use crate::runtime::{Notes, note_files};
+use crate::safety::{CONTROL_REASON, is_control, names_of};
 use crate::store::Team;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -902,6 +903,7 @@ impl Claude {
                 reason,
                 kind,
                 options: vec![],
+                must_ask: false,
             }));
             self.requests
                 .insert(id, json!({ "subtype": "elicitation", "params": params }));
@@ -933,9 +935,11 @@ impl Claude {
                     .as_str()
                     .or(input["notebook_path"].as_str())
                     .unwrap_or_default();
+                let names = names_of(cwd, Path::new(path));
                 RequestKind::Edit {
-                    paths: vec![path.into()],
+                    paths: names.iter().map(|name| name.display().to_string()).collect(),
                     diff: preview_diff(input, cwd),
+                    changes: vec![],
                 }
             }
             "ExitPlanMode" => RequestKind::Plan { text: text("plan") },
@@ -974,6 +978,7 @@ impl Claude {
                 .into(),
             kind,
             options: vec![],
+            must_ask: false,
         }));
         self.requests.insert(id, frame["request"].clone());
     }
@@ -996,7 +1001,7 @@ impl Claude {
                     .as_str()
                     .or(args["notebook_path"].as_str())
                     .unwrap_or_default();
-                Subject::Edit(vec![path.into()])
+                Subject::Edit(names_of(&self.spec.cwd, Path::new(path)))
             }
             "Read" | "NotebookRead" | "Grep" | "Glob" => {
                 let path = ["file_path", "notebook_path", "path"]
@@ -1018,6 +1023,11 @@ impl Claude {
             // The CLI counts these as edits in this mode and would not ask.
             None if self.spec.mode == Mode::Code && changes_files(&subject) => {
                 ("ask", "It changes files with a command.")
+            }
+            None if self.spec.mode == Mode::Code
+                && matches!(&subject, Subject::Edit(names) if names.iter().any(|name| is_control(name))) =>
+            {
+                ("ask", CONTROL_REASON)
             }
             _ => return json!({}),
         };

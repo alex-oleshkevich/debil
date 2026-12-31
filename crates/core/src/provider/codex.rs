@@ -8,6 +8,7 @@ use crate::price::Tokens;
 use crate::process::Launch;
 use crate::rpc::{Message, Rpc};
 use crate::rules;
+use crate::safety::{CONTROL_REASON, is_control, names_of, names_of_deleted};
 use crate::store::Team;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
@@ -230,6 +231,8 @@ struct Codex {
     tools: HashMap<String, Tool>,
     /// Edits of subagents, which only their approvals need.
     far: HashMap<String, Tool>,
+    /// The files of all these edits, and what happens to them.
+    changed: HashMap<String, (Vec<String>, Vec<FileChange>)>,
     /// The turns of subagents that run now, by thread.
     agents: BTreeMap<String, String>,
     /// What the subagents were asked to do.
@@ -270,6 +273,7 @@ pub async fn run(spec: SessionSpec, io: Io, first: Prompt) -> Result<()> {
         failure: None,
         tools: HashMap::new(),
         far: HashMap::new(),
+        changed: HashMap::new(),
         agents: BTreeMap::new(),
         names: HashMap::new(),
         requests: HashMap::new(),
@@ -848,9 +852,13 @@ impl Codex {
         match method {
             "item/started" if item["type"] == "fileChange" => {
                 let edit = tool("fileChange", item, &self.spec.cwd, false);
+                self.changed.insert(id.clone(), file_changes(item));
                 self.far.extend(edit.map(|edit| (id, edit)));
             }
-            "item/completed" => drop(self.far.remove(&id)),
+            "item/completed" => {
+                self.far.remove(&id);
+                self.changed.remove(&id);
+            }
             _ => {}
         }
     }
@@ -858,6 +866,21 @@ impl Codex {
     fn edit(&self, item: &Option<String>) -> Option<&Tool> {
         let id = item.as_ref()?;
         self.tools.get(id).or_else(|| self.far.get(id))
+    }
+
+    /// The files of a pending change and what happens to each. A file behind a link is there
+    /// under both its names, but a link that goes away is not followed.
+    fn changes(&self, item: &Option<String>) -> (Vec<String>, Vec<FileChange>) {
+        let changes = item.as_ref().and_then(|id| self.changed.get(id));
+        let changes = changes.into_iter().flat_map(|(paths, kinds)| paths.iter().zip(kinds));
+        let named = changes.flat_map(|(path, &kind)| {
+            let names = match kind {
+                FileChange::Delete => names_of_deleted(&self.spec.cwd, Path::new(path)),
+                _ => names_of(&self.spec.cwd, Path::new(path)),
+            };
+            names.into_iter().map(move |name| (name.display().to_string(), kind))
+        });
+        named.unzip()
     }
 
     fn completed(&mut self, turn: &Value) {
@@ -872,6 +895,7 @@ impl Codex {
             self.io.send(Event::RequestClosed { id });
         }
         for (id, mut tool) in self.tools.drain() {
+            self.changed.remove(&id);
             tool.status = if turn["status"] == "interrupted" {
                 ToolStatus::Stopped
             } else {
@@ -937,8 +961,12 @@ impl Codex {
                 Some(tool) => {
                     if tool.status == ToolStatus::Running {
                         self.tools.insert(id.clone(), tool.clone());
+                        if kind == "fileChange" {
+                            self.changed.insert(id.clone(), file_changes(item));
+                        }
                     } else {
                         self.tools.remove(&id);
+                        self.changed.remove(&id);
                     }
                     Body::Tool(tool)
                 }
@@ -988,8 +1016,8 @@ impl Codex {
             "item/fileChange/requestApproval" => {
                 let edit = self.edit(&item);
                 let diff = edit.map(|t| t.diff.clone()).unwrap_or_default();
-                // `untrusted` also asks about edits. Code mode promises that edits inside the
-                // workspace just happen, so answer those here.
+                // `untrusted` asks about every edit, also of `.git/hooks`. Code mode promises that
+                // edits inside the workspace just happen, so answer those here.
                 if self.spec.mode == Mode::Code
                     && params["grantRoot"].is_null()
                     && self.may_edit(&item)
@@ -997,14 +1025,19 @@ impl Codex {
                     self.rpc.respond(&id, json!({ "decision": "accept" }));
                     return;
                 }
-                title = "Apply these edits?".into();
-                let paths = self.edit(&item).and_then(|t| t.input.as_array());
-                let paths = paths.into_iter().flatten().filter_map(Value::as_str);
-                let paths: Vec<String> = paths.map(String::from).collect();
-                if paths.is_empty() && reason.is_empty() {
-                    reason = "Codex did not say which files it wants to change.".into();
+                let (paths, changes) = self.changes(&item);
+                title = match !changes.is_empty() && changes.iter().all(|c| *c == FileChange::Delete) {
+                    true => "Delete these files?".into(),
+                    false => "Apply these edits?".into(),
+                };
+                if reason.is_empty() {
+                    if paths.is_empty() {
+                        reason = "Codex did not say which files it wants to change.".into();
+                    } else if paths.iter().any(|path| is_control(Path::new(path))) {
+                        reason = CONTROL_REASON.into();
+                    }
                 }
-                RequestKind::Edit { paths, diff }
+                RequestKind::Edit { paths, diff, changes }
             }
             "item/permissions/requestApproval" => {
                 title = "Grant extra access?".into();
@@ -1065,6 +1098,7 @@ impl Codex {
             reason,
             kind,
             options: vec![],
+            must_ask: false,
         };
         // Asked only for the sake of the rules, see `policy`.
         if self.spec.mode == Mode::Bypass
@@ -1091,19 +1125,16 @@ impl Codex {
     }
 
     /// True when every file of the pending change is inside the workspace and no rule objects.
+    /// What can start programs later needs a rule that allows it.
     fn may_edit(&self, item: &Option<String>) -> bool {
-        let Some(tool) = self.edit(item) else {
-            return false;
-        };
-        let paths = tool.input.as_array().map(Vec::as_slice).unwrap_or_default();
-        let paths: Vec<PathBuf> = paths
-            .iter()
-            .filter_map(Value::as_str)
-            .map(PathBuf::from)
-            .collect();
-        let inside = !paths.is_empty() && paths.iter().all(|p| self.spec.inside(p));
-        let effect = self.spec.rule(&rules::Subject::Edit(paths));
-        inside && !matches!(effect, Some(rules::Effect::Deny | rules::Effect::Ask))
+        let (paths, changes) = self.changes(item);
+        let subject = rules::Subject::change(&paths, &changes);
+        let control = paths.iter().any(|path| is_control(Path::new(path)));
+        self.spec.holds_all(&subject)
+            && match self.spec.rule(&subject) {
+                Some(effect) => effect == rules::Effect::Allow,
+                None => !control,
+            }
     }
 
     fn answer(&mut self, key: &str, answer: Answer) {
@@ -1236,7 +1267,13 @@ fn tool(kind: &str, item: &Value, cwd: &Path, done: bool) -> Option<Tool> {
                     .zip(&names)
                     .map(|(c, name)| change_diff(c, name))
                     .collect(),
-                input: changes.iter().map(|c| c["path"].clone()).collect(),
+                // A file that moves changes two places.
+                input: changes
+                    .iter()
+                    .flat_map(|c| [&c["path"], &c["kind"]["move_path"]])
+                    .filter(|path| path.is_string())
+                    .cloned()
+                    .collect(),
                 status,
                 ..Tool::default()
             }
@@ -1287,6 +1324,20 @@ fn tool(kind: &str, item: &Value, cwd: &Path, done: bool) -> Option<Tool> {
         },
         _ => return None,
     })
+}
+
+/// The files of an edit, and what happens to them. A move takes one away and writes another.
+fn file_changes(item: &Value) -> (Vec<String>, Vec<FileChange>) {
+    let mut all = Vec::new();
+    for change in item["changes"].as_array().into_iter().flatten() {
+        let kind = &change["kind"];
+        let to = kind["move_path"].as_str().or(kind["movePath"].as_str());
+        let goes = to.is_some() || kind["type"] == "delete";
+        let here = if goes { FileChange::Delete } else { FileChange::Edit };
+        all.extend(change["path"].as_str().map(|path| (path.to_owned(), here)));
+        all.extend(to.map(|path| (path.to_owned(), FileChange::Edit)));
+    }
+    all.into_iter().unzip()
 }
 
 fn change_diff(change: &Value, name: &str) -> String {

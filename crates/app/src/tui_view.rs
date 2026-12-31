@@ -1,6 +1,7 @@
 //! A terminal program that the person and the agent of a session try out together.
 
 use crate::model::{Model, ModelEvent};
+use crate::shell::confirm;
 use crate::terminal::{Terminal, ToChat};
 use crate::theme::{HEADER, STATUS_BAR, palette};
 use crate::ui::*;
@@ -13,6 +14,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +26,8 @@ pub struct TuiView {
     model: Entity<Model>,
     to_chat: ToChat,
     command: Entity<InputState>,
+    /// What agents have started here and the person has not agreed to run, whatever is in the field.
+    agents: HashSet<String>,
     look: Option<Look>,
     terminal: Option<Entity<Terminal>>,
     /// For the next start.
@@ -103,6 +107,7 @@ impl TuiView {
             model,
             to_chat,
             command,
+            agents: HashSet::new(),
             look: None,
             terminal: None,
             size: Cells::default(),
@@ -160,11 +165,20 @@ impl TuiView {
         }
         if new {
             self.failed = None;
+            match look.agent {
+                true => self.agents.insert(look.command.clone()),
+                false => self.agents.remove(&look.command),
+            };
             // Not under the hands of somebody who writes the next one.
             let empty = self.command.read(cx).value().trim().is_empty();
             if empty || !self.command.focus_handle(cx).is_focused(window) {
                 let command = look.command.clone();
                 self.command.update(cx, |input, cx| input.set_value(command, window, cx));
+                if look.agent {
+                    // The field may show it a little differently.
+                    let shown = self.typed(cx);
+                    self.agents.insert(shown);
+                }
             }
         }
         match &self.terminal {
@@ -198,11 +212,33 @@ impl TuiView {
         Some(self.model.read(cx).session(&self.session)?.meta.cwd.clone())
     }
 
+    fn typed(&self, cx: &App) -> String {
+        self.command.read(cx).value().trim().to_owned()
+    }
+
+    /// The sandbox of an agent does not hold what a person starts, so its command needs a yes.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let command = self.command.read(cx).value().trim().to_owned();
+        let command = self.typed(cx);
         if command.is_empty() {
             return self.command.focus_handle(cx).focus(window, cx);
         }
+        if !self.agents.contains(&command) {
+            return self.run(command, window, cx);
+        }
+        let text = format!(
+            "The agent started this program. If you run it, it is not in the sandbox and can do all that you can:\n\n{}",
+            visible(&command)
+        );
+        let view = cx.weak_entity();
+        confirm("Run the command of the agent?", text, "Run it", window, cx, move |window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.agents.remove(&command);
+                this.run(command.clone(), window, cx);
+            });
+        });
+    }
+
+    fn run(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
         let what = server::App::Start { command, size: self.size, light: self.light };
         let ask = Ask::To(self.session.clone(), Do::App(what));
         let (model, session) = (self.model.clone(), self.session.clone());
@@ -524,5 +560,148 @@ impl Render for TuiView {
             .children(failed.map(|error| div().flex_none().px(px(10.)).py_1().text_color(p.red).child(error)))
             .child(div().flex_1().min_h_0().w_full().child(self.screens(cx)))
             .children(self.state(window, cx))
+    }
+}
+
+/// The panel in a window without a screen. Run with `cargo test -p debil --features driver`.
+#[cfg(all(test, feature = "driver"))]
+mod tests {
+    use super::*;
+    use debil_core::store::{SessionMeta, Store};
+    // Of the kit there is one, too, which would find itself.
+    use ::core::prelude::v1::test;
+    use gpui_kit::component::{Root, WindowExt as _};
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    struct Bench<'a> {
+        view: Entity<TuiView>,
+        cx: &'a mut VisualTestContext,
+        folder: tempfile::TempDir,
+    }
+
+    fn bench(cx: &mut TestAppContext) -> Bench<'_> {
+        cx.executor().allow_parking();
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(folder.path().join("data")).unwrap();
+        let meta = SessionMeta { id: "one".into(), cwd: dir, ..Default::default() };
+        store.save_meta(&meta).unwrap();
+        let config = folder.path().join("config");
+        let model = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::keys::bind(&Default::default(), cx);
+            cx.new(|cx| Model::new(store, config, cx))
+        });
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let to_chat: ToChat = Rc::new(|_: String, _: &mut Window, _: &mut App| {});
+            let made = cx.new(|cx| TuiView::new("one".into(), model, to_chat, window, cx));
+            view = Some(made.clone());
+            Root::new(made, window, cx)
+        });
+        let mut bench = Bench { view: view.unwrap(), cx, folder };
+        bench.settle();
+        bench
+    }
+
+    impl Bench<'_> {
+        fn settle(&mut self) {
+            self.cx.run_until_parked();
+            self.cx.executor().advance_clock(Duration::from_secs(1));
+            self.cx.run_until_parked();
+        }
+
+        /// The server tells of a program that has ended, and the keyboard is on its screen.
+        fn ended(&mut self, number: u64, command: &str, agent: bool) {
+            let (size, place) = (
+                serde_json::json!({ "columns": 80, "rows": 24 }),
+                serde_json::json!({ "line": 0, "column": 0, "wraps": false }),
+            );
+            let piece = serde_json::json!({
+                "look": { "number": number, "command": command, "size": size, "light": false,
+                    "agent": agent, "used": agent, "taken": false, "end": "Ended with code 0" },
+                "whole": { "size": size, "cursor": place, "saved": place, "odd": [] },
+                "from": 0, "said": "", "typed": 0,
+            });
+            let piece = serde_json::from_value(piece).unwrap();
+            let screens = self.view.read_with(self.cx, |view, cx| view.model.read(cx).tui.clone());
+            screens.take("one", Some(piece));
+            self.settle();
+            self.view.update_in(self.cx, |view, window, cx| view.focus(window, cx));
+            self.settle();
+        }
+
+        fn press(&mut self, key: &'static str) {
+            let keystroke = Keystroke::parse(key).unwrap();
+            self.cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            self.cx.simulate_event(KeyUpEvent { keystroke });
+            self.settle();
+        }
+
+        fn asks(&mut self) -> bool {
+            self.cx.update(|window, cx| window.has_active_dialog(cx))
+        }
+
+        /// Waits until programs have written this, and the last of them is seen to have ended.
+        fn until_written(&mut self, text: &str) {
+            let (file, start) = (self.folder.path().join("project/ran"), Instant::now());
+            loop {
+                self.settle();
+                let ran = std::fs::read_to_string(&file).unwrap_or_default();
+                // The numbers of the server are times, and those of this test are small.
+                let over = self.view.read_with(self.cx, |view, _| {
+                    view.look.as_ref().is_some_and(|look| look.number > 9 && look.end.is_some())
+                });
+                if ran == text && over {
+                    return;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "{ran:?} instead of {text:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_command_that_the_agent_ran_too_needs_a_question(cx: &mut TestAppContext) {
+        let mut bench = bench(cx);
+        bench.ended(1, "echo same >>ran", false);
+        // The person is in the field, so it is left alone when the agent starts the same.
+        bench.view.update_in(bench.cx, |view, window, cx| {
+            view.command.focus_handle(cx).focus(window, cx)
+        });
+        bench.settle();
+        bench.ended(2, "echo same >>ran", true);
+        bench.press("enter");
+        assert!(bench.asks());
+    }
+
+    #[gpui_kit::test]
+    fn the_program_of_an_agent_runs_again_only_after_a_question(cx: &mut TestAppContext) {
+        let mut bench = bench(cx);
+        bench.ended(1, "echo agent >>ran", true);
+        bench.press("enter");
+        assert!(bench.asks());
+        // The same key again says no.
+        bench.press("enter");
+        assert!(!bench.asks());
+
+        bench.ended(2, "echo person >>ran", false);
+        bench.press("enter");
+        assert!(!bench.asks());
+        bench.until_written("person\n");
+
+        bench.ended(3, "echo agent >>ran", true);
+        bench.press("enter");
+        assert!(bench.asks());
+        bench.press("tab");
+        bench.press("enter");
+        assert!(!bench.asks());
+        bench.until_written("person\nagent\n");
     }
 }

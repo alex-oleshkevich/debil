@@ -361,6 +361,8 @@ struct Call {
 struct Named {
     tool: Option<String>,
     paths: BTreeSet<String>,
+    /// What happens to them, if it is an edit.
+    change: FileChange,
 }
 
 /// A mode or model that was asked for and not confirmed yet.
@@ -686,6 +688,7 @@ impl Acp {
             reason,
             kind,
             options,
+            must_ask: false,
         }));
         let picked = loop {
             match self.io.commands.recv().await {
@@ -1196,6 +1199,13 @@ impl Acp {
         if let Some(tool) = call["name"].as_str() {
             named.tool = Some(tool.into());
         }
+        if let Some(kind) = call["kind"].as_str() {
+            named.change = match kind {
+                "delete" => FileChange::Delete,
+                "move" => FileChange::Move,
+                _ => FileChange::Edit,
+            };
+        }
     }
 
     fn request(&mut self, reply: Responder, method: &str, params: &Value) {
@@ -1251,6 +1261,7 @@ impl Acp {
             reason,
             kind,
             options,
+            must_ask: false,
         }));
     }
 
@@ -1269,8 +1280,11 @@ impl Acp {
             let mode = self.options.modes.iter().find(|m| m.id == *id);
             mode.is_some_and(allows_everything)
         };
-        let governs =
-            write && self.governs(&path) && !self.options.mode.as_ref().is_some_and(everything);
+        let named = Path::new(params["path"].as_str().unwrap_or_default());
+        let names = crate::safety::names_of(&self.spec.cwd, named);
+        let governs = write
+            && names.iter().any(|name| crate::safety::is_control(name))
+            && !self.options.mode.as_ref().is_some_and(everything);
         let ask = match effect {
             Some(Effect::Ask) => true,
             Some(_) => false,
@@ -1287,8 +1301,8 @@ impl Acp {
             true => {
                 let old = std::fs::read_to_string(&path).ok();
                 let diff = file_diff(&shown, old.as_deref(), params["content"].as_str());
-                let paths = vec![path.display().to_string()];
-                (format!("Edit {shown}?"), RequestKind::Edit { paths, diff })
+                let paths = names.iter().map(|name| name.display().to_string()).collect();
+                (format!("Edit {shown}?"), RequestKind::Edit { paths, diff, changes: vec![] })
             }
             false => {
                 let path = path.display().to_string();
@@ -1297,32 +1311,13 @@ impl Acp {
         };
         let reason = match effect {
             Some(_) => "A rule asks for confirmation.",
-            None => "This file can decide what runs on this computer or what agents may do.",
+            None => crate::safety::CONTROL_REASON,
         };
         let about = About::File {
             write,
             params: params.clone(),
         };
         self.ask(reply, about, None, title, reason.into(), kind, vec![]);
-    }
-
-    /// Hooks, and the settings of git, editors, agents and MCP servers.
-    fn governs(&self, path: &Path) -> bool {
-        let root = crate::rules::resolve(&self.spec.cwd, &self.spec.cwd);
-        let path = path.strip_prefix(&root).unwrap_or(path);
-        path.iter().any(|part| {
-            let folders = [
-                ".git",
-                ".husky",
-                ".vscode",
-                ".claude",
-                ".codex",
-                ".cursor",
-                ".debil",
-                ".windsurf",
-            ];
-            folders.iter().any(|f| part == *f) || part == ".mcp.json"
-        })
     }
 
     fn do_file(&self, reply: Responder, params: &Value, write: bool) {
@@ -1342,19 +1337,22 @@ impl Acp {
     /// The file a request is about, with links followed, so that what was checked is what
     /// gets opened.
     fn checked_path(&self, params: &Value, write: bool) -> Result<(PathBuf, Option<Effect>)> {
-        let path = params["path"]
+        let named = params["path"]
             .as_str()
             .ok_or_else(|| anyhow!("missing path"))?;
-        let path = crate::rules::resolve(&self.spec.cwd, Path::new(path));
+        let path = crate::rules::resolve(&self.spec.cwd, Path::new(named));
         if !self.spec.inside(&path) {
             bail!("{} is outside the workspace", path.display());
         }
         let effect = self.spec.rule(&match write {
-            true => Subject::Edit(vec![path.clone()]),
+            true => Subject::Edit(crate::safety::names_of(&self.spec.cwd, Path::new(named))),
             false => Subject::Read(path.clone()),
         });
         if effect == Some(Effect::Deny) {
             bail!("a rule set by the user forbids {}", path.display());
+        }
+        if write {
+            crate::rules::reaches(&self.spec.cwd, Path::new(named), &path)?;
         }
         Ok((path, effect))
     }
@@ -1382,7 +1380,8 @@ impl Acp {
         let key = item.clone().unwrap_or_default();
         self.name(&key, call);
         let named = &self.named[&key];
-        let (name, mut paths) = (named.tool.clone(), Vec::from_iter(named.paths.clone()));
+        let (name, change) = (named.tool.clone(), named.change);
+        let mut paths = Vec::from_iter(named.paths.clone());
         if item.is_none() {
             self.named.remove(&key);
         }
@@ -1456,6 +1455,7 @@ impl Acp {
                     reason = format!("{reason} It also asks for {more}").trim().into();
                 }
                 RequestKind::Edit {
+                    changes: vec![change; paths.len()],
                     paths,
                     diff: tool.diff.clone(),
                 }
@@ -1498,11 +1498,11 @@ impl Acp {
         let kind = match kind {
             kind if !is_mixed => kind,
             // Still an edit, which a session that is read-only refuses. No rule allows one without paths.
-            RequestKind::Edit { paths, diff } => {
+            RequestKind::Edit { paths, diff, .. } => {
                 if !paths.is_empty() {
                     reason = format!("It is about {}. {reason}", clipped(&paths.join(", "), 1000));
                 }
-                RequestKind::Edit { paths: vec![], diff }
+                RequestKind::Edit { paths: vec![], diff, changes: vec![] }
             }
             kind => {
                 site = None;
@@ -1538,6 +1538,7 @@ impl Acp {
             && count("allow_always") <= usize::from(!vague);
         let title = match &kind {
             RequestKind::Command { .. } => "Run this command?".into(),
+            RequestKind::Edit { .. } if change == FileChange::Delete => "Delete these files?".into(),
             RequestKind::Edit { .. } => "Apply these edits?".into(),
             RequestKind::Read { path } => {
                 format!("Read {}?", display_path(path, &self.spec.cwd))
@@ -1628,8 +1629,10 @@ impl Acp {
                 call.tool.status = ToolStatus::Declined;
                 self.io.send(Event::item(item, Body::Tool(shown(call))));
             } else {
-                let paths = self.named.get(&item).map(|n| n.paths.clone());
-                for path in paths.unwrap_or_default() {
+                // Who lets a file go away has not agreed to what may be written there.
+                let named = self.named.get(&item);
+                let named = named.filter(|n| n.change != FileChange::Delete);
+                for path in named.map(|n| n.paths.clone()).unwrap_or_default() {
                     let path = crate::rules::resolve(&self.spec.cwd, Path::new(&path));
                     self.allowed.insert((call.tool.tool == ToolKind::Edit, path));
                 }
@@ -1673,15 +1676,9 @@ fn read_file(path: &Path, params: &Value) -> Result<Value> {
 }
 
 fn write_file(path: &Path, params: &Value) -> Result<Value> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(
-        path,
-        params["content"]
-            .as_str()
-            .ok_or_else(|| anyhow!("missing content"))?,
-    )?;
+    let content = params["content"].as_str();
+    let content = content.ok_or_else(|| anyhow!("missing content"))?;
+    crate::store::save(path, content.as_bytes())?;
     Ok(serde_json::to_value(WriteTextFileResponse::new())?)
 }
 

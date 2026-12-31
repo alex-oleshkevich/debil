@@ -32,10 +32,7 @@ pub fn content(path: &Path) -> Result<Bytes> {
 }
 
 pub fn put(path: &Path, content: &Bytes) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    Ok(std::fs::write(path, &content.0)?)
+    crate::store::save(path, &content.0)
 }
 
 pub fn size(path: &Path) -> Result<u64> {

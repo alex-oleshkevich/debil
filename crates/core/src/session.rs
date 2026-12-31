@@ -1331,7 +1331,7 @@ impl Session {
                 Some(deny("This session is read-only right now."))
             }
             (Some(Effect::Deny), _) => Some(deny("A rule set by the user forbids this.")),
-            (Some(Effect::Allow), _) if !read_only => Some(Answer::Allow { command: None }),
+            (Some(Effect::Allow), _) if !read_only && !request.must_ask => Some(Answer::Allow { command: None }),
             _ => None,
         };
         if let Some(answer) = answer {
@@ -1813,6 +1813,7 @@ mod tests {
                 editable: true,
             },
             options: vec![],
+            must_ask: false,
         })
     }
 

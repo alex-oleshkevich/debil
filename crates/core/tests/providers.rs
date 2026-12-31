@@ -27,13 +27,14 @@ fn main() {
     // SAFETY: nothing else runs yet.
     unsafe {
         std::env::set_var("HOME", home.path());
-        for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "COPILOT_HOME"] {
+        for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "DEBIL_CONFIG_DIR", "DEBIL_DATA_DIR", "COPILOT_HOME"] {
             std::env::remove_var(name);
         }
     }
     // For `hold`.
     let config = "[filter \"hold\"]\n\tclean = \"while [ -e .git/hold ]; do sleep 0.05; done; cat\"\n";
     std::fs::write(home.path().join(".gitconfig"), config).unwrap();
+    assert!(debil_core::config::data_dir().starts_with(home.path()));
     let filter = std::env::args()
         .skip(1)
         .find(|a| !a.starts_with('-'))
@@ -117,11 +118,28 @@ fn main() {
             codex_subagent_edits_and_network_keep_to_the_rules,
         ),
         (
+            "codex_asks_before_it_changes_what_runs_later",
+            codex_asks_before_it_changes_what_runs_later,
+        ),
+        (
+            "codex_asks_about_a_link_by_both_names",
+            codex_asks_about_a_link_by_both_names,
+        ),
+        (
             "codex_is_told_about_rules_folders_and_the_model",
             codex_is_told_about_rules_folders_and_the_model,
         ),
         ("acp_titles_allow_nothing", acp_titles_allow_nothing),
         ("acp_files_ask_first", acp_files_ask_first),
+        ("a_link_is_checked_by_both_names", a_link_is_checked_by_both_names),
+        (
+            "deleting_settings_through_a_link_is_asked_about",
+            deleting_settings_through_a_link_is_asked_about,
+        ),
+        (
+            "claude_asks_before_it_edits_settings",
+            claude_asks_before_it_edits_settings,
+        ),
         ("acp_sign_in_in_the_middle", acp_sign_in_in_the_middle),
         ("acp_terminal_sign_in", acp_terminal_sign_in),
         (
@@ -148,6 +166,10 @@ fn main() {
             openai_leaves_the_sandbox_by_rule,
         ),
         (
+            "openai_is_told_when_settings_could_not_be_put_back",
+            openai_is_told_when_settings_could_not_be_put_back,
+        ),
+        (
             "openai_sandbox_keeps_settings_and_secrets",
             openai_sandbox_keeps_settings_and_secrets,
         ),
@@ -157,8 +179,36 @@ fn main() {
         ),
         ("openai_deletes_a_file", openai_deletes_a_file),
         (
+            "openai_asks_about_the_link_it_deletes",
+            openai_asks_about_the_link_it_deletes,
+        ),
+        (
+            "openai_deletes_a_link_without_reading_what_it_leads_to",
+            openai_deletes_a_link_without_reading_what_it_leads_to,
+        ),
+        (
+            "what_agents_delete_is_checked_as_a_link",
+            what_agents_delete_is_checked_as_a_link,
+        ),
+        (
+            "openai_asks_the_rules_where_a_page_moved_to",
+            openai_asks_the_rules_where_a_page_moved_to,
+        ),
+        (
+            "openai_asks_hooks_where_a_page_moved_to",
+            openai_asks_hooks_where_a_page_moved_to,
+        ),
+        (
+            "openai_asks_the_person_when_a_hook_wants_that",
+            openai_asks_the_person_when_a_hook_wants_that,
+        ),
+        (
             "openai_question_that_stood_open",
             openai_question_that_stood_open,
+        ),
+        (
+            "openai_question_of_a_hook_that_stood_open",
+            openai_question_of_a_hook_that_stood_open,
         ),
         (
             "openai_denied_rule_and_broken_calls",
@@ -936,6 +986,70 @@ fn codex_subagent_edits_and_network_keep_to_the_rules() {
     assert_eq!(run.end(), TurnEnd::Completed);
 }
 
+fn codex_asks_before_it_changes_what_runs_later() {
+    let mut run = start(agent(Backend::Codex, "codex"), |spec| {
+        spec.mode = Mode::Code;
+        rule(spec, Effect::Allow, "Edit(.vscode/settings.json)");
+    });
+    // `end` fails on any question, so this file and the one of the rule need none.
+    run.prompt("edits of ok.txt .vscode/settings.json");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert!(run.text().contains("ok.txt accept .vscode/settings.json accept"), "{}", run.text());
+
+    for (file, asked) in [
+        (".git/hooks/pre-commit", ".git/hooks/pre-commit"),
+        (".claude/settings.json", ".claude/settings.json"),
+        (".husky/pre-commit", ".husky/pre-commit"),
+        (".vscode/tasks.json", ".vscode/tasks.json"),
+        ("plain.txt>.git/hooks/moved", ".git/hooks/moved"),
+    ] {
+        run.prompt(&format!("edits of {file}"));
+        let request = run.request();
+        assert!(
+            matches!(&request.kind, RequestKind::Edit { paths, .. } if paths.last().unwrap().ends_with(asked)),
+            "{request:?}"
+        );
+        assert!(!request.reason.is_empty());
+        run.send(Command::Answer {
+            request: request.id,
+            answer: Answer::Deny { feedback: None },
+        });
+        assert_eq!(run.end(), TurnEnd::Completed);
+        assert!(run.text().contains(&format!("{file} decline")), "{}", run.text());
+    }
+}
+
+fn codex_asks_about_a_link_by_both_names() {
+    let mut run = start(agent(Backend::Codex, "codex"), |spec| {
+        spec.mode = Mode::Code;
+        rule(spec, Effect::Deny, "Edit(notes.txt)");
+        for (link, to) in [(".claude/settings.json", "../config/shared.json"), ("notes.txt", "plain.txt")] {
+            let link = spec.cwd.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, link).unwrap();
+        }
+    });
+    write(run.dir.path(), "config/shared.json", "{}");
+    write(run.dir.path(), "plain.txt", "one");
+    for (link, real) in [(".claude/settings.json", "config/shared.json"), ("notes.txt", "plain.txt")] {
+        run.prompt(&format!("edits of {link}"));
+        let request = run.request();
+        let RequestKind::Edit { paths, .. } = &request.kind else { panic!("{request:?}") };
+        assert!(paths.iter().any(|path| path.ends_with(link)), "{paths:?}");
+        assert!(paths.iter().any(|path| path.ends_with(real)), "{paths:?}");
+        // The rule is found from what the request says, which is where a session looks for it.
+        let subject = debil_core::rules::Subject::of(&request).unwrap();
+        let work = run.dir.path().join("work");
+        let found = debil_core::rules::decide(&run.rules.for_project(&work), &subject, &work, &work);
+        assert_eq!(found, (link == "notes.txt").then_some(Effect::Deny));
+        run.send(Command::Answer {
+            request: request.id,
+            answer: Answer::Deny { feedback: None },
+        });
+        assert_eq!(run.end(), TurnEnd::Completed);
+    }
+}
+
 fn codex_is_told_about_rules_folders_and_the_model() {
     let mut run = start(agent(Backend::Codex, "codex"), |spec| {
         spec.model = None;
@@ -1045,6 +1159,102 @@ fn acp_titles_allow_nothing() {
     }
 }
 
+/// The built-in agent and one over ACP. Codex has a test of its own.
+fn a_link_is_checked_by_both_names() {
+    let write_file = |path: &str| call("write_file", &json!({ "path": path, "content": "x" }).to_string());
+    let (own, _bodies) = server(vec![
+        write_file(".vscode/tasks.json"),
+        say("One"),
+        write_file("notes.txt"),
+        say("Two"),
+    ]);
+    for agent in [own, agent(Backend::Acp, "acp")] {
+        let mut run = start(agent, |spec| {
+            spec.mode = Mode::Code;
+            rule(spec, Effect::Deny, "Edit(notes.txt)");
+        });
+        write(run.dir.path(), "config/shared.json", "old");
+        write(run.dir.path(), "plain.txt", "old");
+        let work = run.dir.path().join("work");
+        std::fs::create_dir(work.join(".vscode")).unwrap();
+        std::os::unix::fs::symlink("../config/shared.json", work.join(".vscode/tasks.json")).unwrap();
+        std::os::unix::fs::symlink("plain.txt", work.join("notes.txt")).unwrap();
+
+        run.prompt("write .vscode/tasks.json");
+        let request = run.request();
+        let RequestKind::Edit { paths, .. } = &request.kind else { panic!("{request:?}") };
+        for name in [".vscode/tasks.json", "config/shared.json"] {
+            assert!(paths.iter().any(|path| path.ends_with(name)), "{paths:?}");
+        }
+        assert_eq!(std::fs::read_to_string(work.join("config/shared.json")).unwrap(), "old");
+        run.allow(&request.id);
+        assert_eq!(run.end(), TurnEnd::Completed);
+        assert_eq!(std::fs::read_to_string(work.join("config/shared.json")).unwrap(), "x");
+
+        // `end` fails on any question: the rule for the name of the link says no by itself.
+        run.prompt("write notes.txt");
+        assert_eq!(run.end(), TurnEnd::Completed);
+        assert_eq!(std::fs::read_to_string(work.join("plain.txt")).unwrap(), "old");
+    }
+}
+
+fn deleting_settings_through_a_link_is_asked_about() {
+    let delete = |path: &str| call("delete_file", &json!({ "path": path }).to_string());
+    let (own, _bodies) = server(vec![
+        delete("alias/settings.json"),
+        say("One"),
+        delete(".vscode/tasks.json"),
+        say("Two"),
+        delete("link"),
+        say("Three"),
+    ]);
+    for agent in [own, agent(Backend::Codex, "codex")] {
+        let mut run = start(agent, |spec| spec.mode = Mode::Code);
+        write(run.dir.path(), ".claude/settings.json", "{}");
+        write(run.dir.path(), "config/tasks.json", "{}");
+        let work = run.dir.path().join("work");
+        let link = |to: &str, at: &str| std::os::unix::fs::symlink(to, work.join(at)).unwrap();
+        link(".claude", "alias");
+        link("config", ".vscode");
+        link(".claude/settings.json", "link");
+        // One is a setting by its real name, the other by the given one.
+        for (path, real) in [
+            ("alias/settings.json", ".claude/settings.json"),
+            (".vscode/tasks.json", "config/tasks.json"),
+        ] {
+            run.prompt(&format!("delete {path}"));
+            let request = run.request();
+            let RequestKind::Edit { paths, changes, .. } = &request.kind else { panic!("{request:?}") };
+            assert!(paths[0].ends_with(path) && paths[1].ends_with(real), "{paths:?}");
+            assert_eq!(*changes, [FileChange::Delete; 2]);
+            assert!(!request.reason.is_empty());
+            run.deny(&request.id);
+            assert_eq!(run.end(), TurnEnd::Completed);
+            assert!(work.join(real).exists());
+        }
+        // `end` fails on any question: only a link goes away here.
+        run.prompt("delete link");
+        assert_eq!(run.end(), TurnEnd::Completed);
+    }
+}
+
+fn claude_asks_before_it_edits_settings() {
+    for all in [false, true] {
+        let mut run = start(agent(Backend::Claude, "claude"), |spec| {
+            spec.mode = Mode::Code;
+            if all {
+                rule(spec, Effect::Allow, "Edit(**)");
+            }
+        });
+        write(run.dir.path(), ".claude/settings.json", "{}");
+        let link = run.dir.path().join("work/x");
+        std::os::unix::fs::symlink(".claude/settings.json", link).unwrap();
+        run.prompt("settings");
+        assert_eq!(run.end(), TurnEnd::Completed);
+        assert!(run.text().contains("[ask][ask][none]"), "{}", run.text());
+    }
+}
+
 fn acp_files_ask_first() {
     let mut run = start(agent(Backend::Acp, "acp"), |spec| {
         rule(spec, Effect::Ask, "Edit(careful.txt)");
@@ -1053,7 +1263,7 @@ fn acp_files_ask_first() {
         run.prompt(prompt);
         let request = run.request();
         assert!(
-            matches!(&request.kind, RequestKind::Edit { paths, .. } if paths.len() == 1),
+            matches!(&request.kind, RequestKind::Edit { paths, .. } if !paths.is_empty()),
             "{request:?}"
         );
         if twice {
@@ -1073,6 +1283,15 @@ fn acp_files_ask_first() {
     run.prompt("read missing.txt");
     assert_eq!(run.end(), TurnEnd::Completed);
     assert!(run.text().ends_with("-32002 -32002 "), "{}", run.text());
+    // What the system does not find is not another file either.
+    write(run.dir.path(), "notes.txt", "mine");
+    let link = run.dir.path().join("work/link");
+    std::os::unix::fs::symlink("missing/../notes.txt", link).unwrap();
+    run.prompt("write link");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(run.text().matches("-32002 ").count(), 4, "{}", run.text());
+    let notes = std::fs::read_to_string(run.dir.path().join("work/notes.txt"));
+    assert_eq!(notes.unwrap(), "mine");
 }
 
 fn acp_sign_in_in_the_middle() {
@@ -1481,6 +1700,8 @@ fn every_agent_works_in_all_folders() {
     let other = tempfile::tempdir().unwrap();
     let dir = other.path().canonicalize().unwrap();
     let name = dir.display().to_string();
+    std::fs::write(dir.join("acp.txt"), "old").unwrap();
+    let mut old = std::fs::File::open(dir.join("acp.txt")).unwrap();
     for (backend, kind) in [
         (Backend::Claude, "claude"),
         (Backend::Codex, "codex"),
@@ -1491,7 +1712,12 @@ fn every_agent_works_in_all_folders() {
         assert_eq!(run.end(), TurnEnd::Completed);
         assert!(run.text().contains(&name), "{kind}: {}", run.text());
     }
-    assert!(dir.join("acp.txt").exists(), "written for the ACP agent");
+    let written = std::fs::read_to_string(dir.join("acp.txt")).unwrap();
+    assert_eq!(written, "x", "written for the ACP agent");
+    // Replaced, and not written over.
+    let mut text = String::new();
+    old.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "old");
 
     let args = json!({ "path": dir.join("a.txt"), "content": "x" }).to_string();
     let (agent, bodies) = server(vec![call("write_file", &args), say("Done")]);
@@ -1849,6 +2075,32 @@ fn openai_leaves_the_sandbox_by_rule() {
     );
 }
 
+fn openai_is_told_when_settings_could_not_be_put_back() {
+    if !sandbox::blocks_all() {
+        return;
+    }
+    let (mut agent, bodies) = server(vec![
+        call("bash", r#"{"command":"rm shared/current; ln -s v2 shared/current"}"#),
+        say("Done"),
+    ]);
+    agent.sandbox = sandbox::Level::Offline;
+    let mut run = start(agent, |_| {});
+    write(run.dir.path(), "shared/v1", "one");
+    write(run.dir.path(), "shared/v2", "two");
+    write(run.dir.path(), ".claude/hooks/other", "other");
+    let work = run.dir.path().join("work");
+    std::os::unix::fs::symlink("v1", work.join("shared/current")).unwrap();
+    std::os::unix::fs::symlink("../../shared/current", work.join(".claude/hooks/run")).unwrap();
+    run.prompt("go");
+    let request = run.request();
+    assert_eq!(request.title, "Keep the settings this command changed?");
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+    let all: Vec<Value> = bodies.try_iter().collect();
+    let told = ends(&all[1]).1;
+    assert!(told.contains("could be put back") && !told.contains("as before"), "{told}");
+}
+
 fn openai_sandbox_keeps_settings_and_secrets() {
     if !sandbox::blocks_all() {
         return;
@@ -1886,7 +2138,7 @@ fn openai_sandbox_keeps_settings_and_secrets() {
     let request = run.request();
     assert_eq!(request.title, "Keep the settings this command changed?");
     assert!(
-        matches!(&request.kind, RequestKind::Edit { paths, diff } if paths.len() == 1 && diff.contains("touch y")),
+        matches!(&request.kind, RequestKind::Edit { paths, diff, .. } if paths.len() == 1 && diff.contains("touch y")),
         "{request:?}"
     );
     run.deny(&request.id);
@@ -1958,6 +2210,237 @@ fn openai_deletes_a_file() {
     assert!(run.tools().iter().any(|t| t.diff.contains("-one")));
 }
 
+fn openai_asks_about_the_link_it_deletes() {
+    let (agent, bodies) = server(vec![
+        call("delete_file", r#"{"path":"../link"}"#),
+        call("delete_file", r#"{"path":"kept"}"#),
+        call("delete_file", r#"{"path":"away"}"#),
+        say("Done"),
+    ]);
+    let mut run = start(agent, |_| {});
+    let root = run.dir.path().to_owned();
+    write(&root, "a.txt", "one");
+    std::fs::write(root.join("b.txt"), "two").unwrap();
+    let link = |to: &str, at: &str| std::os::unix::fs::symlink(root.join(to), root.join(at)).unwrap();
+    link("work/a.txt", "link");
+    link("work/a.txt", "work/kept");
+    link("b.txt", "work/away");
+    // It leads into the folder, but is not in it.
+    run.rule(Effect::Allow, "Edit(**)");
+    run.rule(Effect::Deny, "Edit(kept)");
+    run.prompt("go");
+    let request = run.request();
+    assert_eq!(request.title, "Delete ../link?");
+    assert!(
+        matches!(&request.kind, RequestKind::Edit { paths, changes, .. } if paths[0].ends_with("/link") && changes[0] == FileChange::Delete),
+        "{request:?}"
+    );
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert!(root.join("link").is_symlink() && root.join("work/kept").is_symlink());
+    assert!(!root.join("work/away").is_symlink());
+    assert!(root.join("work/a.txt").exists() && root.join("b.txt").exists());
+    let all: Vec<Value> = bodies.try_iter().collect();
+    assert!(ends(&all[2]).1.contains("forbids"), "{}", ends(&all[2]).1);
+}
+
+fn openai_deletes_a_link_without_reading_what_it_leads_to() {
+    let (agent, _bodies) = server(vec![
+        call("delete_file", r#"{"path":"pipe-link"}"#),
+        call("delete_file", r#"{"path":"key-link"}"#),
+        call("delete_file", r#"{"path":"text-link"}"#),
+        say("Done"),
+    ]);
+    let mut run = start(agent, |_| {});
+    let work = run.dir.path().join("work");
+    // Whoever reads this waits for somebody who writes.
+    let made = std::process::Command::new("mkfifo").arg(work.join("pipe")).status();
+    assert!(made.unwrap().success());
+    write(run.dir.path(), "key", "secret");
+    write(run.dir.path(), "text", "one");
+    for name in ["pipe", "key", "text"] {
+        std::os::unix::fs::symlink(name, work.join(format!("{name}-link"))).unwrap();
+    }
+    run.rule(Effect::Deny, "Read(key)");
+    run.prompt("go");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    for name in ["pipe", "key", "text"] {
+        assert!(!work.join(format!("{name}-link")).is_symlink(), "{name}");
+        assert!(work.join(name).exists(), "{name}");
+    }
+    assert!(run.tools().iter().all(|tool| tool.diff.is_empty()));
+}
+
+fn what_agents_delete_is_checked_as_a_link() {
+    for (backend, kind) in [(Backend::Codex, "codex"), (Backend::Acp, "acp")] {
+        let mut run = start(agent(backend, kind), |_| {});
+        let root = run.dir.path().to_owned();
+        write(&root, "a.txt", "one");
+        std::os::unix::fs::symlink(root.join("work/a.txt"), root.join("link")).unwrap();
+        run.prompt("delete ../link");
+        let request = run.request();
+        assert_eq!(request.title, "Delete these files?", "{kind}");
+        assert!(
+            matches!(&request.kind, RequestKind::Edit { changes, .. } if *changes == [FileChange::Delete]),
+            "{kind}: {request:?}"
+        );
+        // The session decides by the request. The link leads into the folder, but is not in it.
+        let subject = debil_core::rules::Subject::of(&request).unwrap();
+        let allow = [Rule::parse(Effect::Allow, "Edit(**)").unwrap()];
+        let work = root.join("work");
+        assert_eq!(debil_core::rules::decide(&allow, &subject, &work, &work), None, "{kind}");
+        run.deny(&request.id);
+        assert_eq!(run.end(), TurnEnd::Completed);
+    }
+    // A rule about the link also holds when the call has a command.
+    let mut run = start(agent(Backend::Acp, "acp"), |_| {});
+    let root = run.dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one");
+    std::os::unix::fs::symlink(root.join("work/a.txt"), root.join("link")).unwrap();
+    run.rule(Effect::Deny, &format!("Edit({})", root.join("link").display()));
+    run.prompt("delete with a command");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert!(run.text().contains("picked no"), "{}", run.text());
+    // A move writes a file as well, and that one is outside.
+    let mut run = start(agent(Backend::Codex, "codex"), |_| {});
+    run.prompt("move ../out.txt");
+    let request = run.request();
+    assert!(
+        matches!(&request.kind, RequestKind::Edit { paths, .. } if paths[1].ends_with("out.txt") && !paths[1].contains("/work/")),
+        "{request:?}"
+    );
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+}
+
+/// A site of which some pages have moved. Tells what it was asked for.
+fn moving_site() -> (String, std::sync::mpsc::Receiver<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+            let head: Vec<String> = lines.map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+            let path = head[0].split(' ').nth(1).unwrap().to_owned();
+            let to = match path.as_str() {
+                "/open" => Some("/private/key"),
+                "/moved" | "/docs/a" => Some("/new"),
+                "/docs/b" => Some("/private/key"),
+                _ => None,
+            };
+            let answer = match to {
+                Some(to) => format!("302 Found\r\nlocation: {to}\r\ncontent-length: 0"),
+                None => "200 OK\r\ncontent-type: text/plain\r\ncontent-length: 8".into(),
+            };
+            let text = if to.is_none() { "the page" } else { "" };
+            let _ = tx.send(path);
+            let _ = write!(stream, "HTTP/1.1 {answer}\r\nconnection: close\r\n\r\n{text}");
+        }
+    });
+    (site, asked)
+}
+
+fn openai_asks_the_rules_where_a_page_moved_to() {
+    let (site, asked) = moving_site();
+    let fetch = |path: &str| call("fetch", &json!({ "url": format!("{site}{path}") }).to_string());
+    let answers = vec![fetch("/open"), fetch("/moved"), fetch("/docs/a"), say("Done")];
+    let (agent, bodies) = server(answers);
+    let mut run = start(agent, |_| {});
+    run.rule(Effect::Deny, "Fetch(127.0.0.1/private/*)");
+    run.rule(Effect::Allow, "Fetch(127.0.0.1/docs/*)");
+    run.prompt("go");
+    // The last one was allowed by a rule that says nothing about where it leads.
+    for (path, yes) in [("/open", true), ("/moved", true), ("/new", false)] {
+        let request = run.request();
+        assert!(
+            matches!(&request.kind, RequestKind::Other { detail, .. } if *detail == format!("{site}{path}")),
+            "{request:?}"
+        );
+        match yes {
+            true => run.allow(&request.id),
+            false => run.deny(&request.id),
+        }
+    }
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["/open", "/moved", "/new", "/docs/a"]);
+    let all: Vec<Value> = bodies.try_iter().collect();
+    let told: Vec<String> = all[1..].iter().map(|body| ends(body).1).collect();
+    assert!(told[0].contains("forbids"), "{told:?}");
+    assert!(told[1].contains("the page"), "{told:?}");
+    assert!(told[2].contains("declined"), "{told:?}");
+}
+
+fn openai_asks_hooks_where_a_page_moved_to() {
+    let allow = r#"echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#;
+    let hook = format!(
+        r#"case "$(cat)" in *"/docs/"*) {allow};; *"/private/key"*) echo hands off >&2; exit 2;; esac"#
+    );
+    for event in ["PermissionRequest", "PreToolUse"] {
+        let (site, asked) = moving_site();
+        let fetch = |path: &str| call("fetch", &json!({ "url": format!("{site}{path}") }).to_string());
+        let (agent, bodies) = server(vec![fetch("/docs/a"), fetch("/docs/b"), fetch("/open"), say("Done")]);
+        let mut run = start(agent, |spec| {
+            let hooks = json!({ event: [{ "hooks": [{ "command": hook }] }] });
+            std::fs::create_dir_all(spec.cwd.join(".debil")).unwrap();
+            std::fs::write(spec.cwd.join(".debil/hooks.v1.json"), hooks.to_string()).unwrap();
+        });
+        run.prompt("go");
+        // The hook allowed only the page that sent us there, and the person only their own one.
+        for path in ["/new", "/open"] {
+            let request = run.request();
+            assert!(
+                matches!(&request.kind, RequestKind::Other { detail, .. } if *detail == format!("{site}{path}")),
+                "{event}: {request:?}"
+            );
+            run.allow(&request.id);
+        }
+        assert_eq!(run.end(), TurnEnd::Completed);
+        let asked: Vec<String> = asked.try_iter().collect();
+        assert_eq!(asked, ["/docs/a", "/new", "/docs/b", "/open"], "{event}");
+        let all: Vec<Value> = bodies.try_iter().collect();
+        for body in &all[2..4] {
+            assert!(ends(body).1.contains("hands off"), "{event}: {}", ends(body).1);
+        }
+    }
+}
+
+fn openai_asks_the_person_when_a_hook_wants_that() {
+    let ask = r#"{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"look first"}}"#;
+    let hook = format!(r#"case "$(cat)" in *"/private/key"*) echo '{ask}';; esac"#);
+    let allow = r#"echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#;
+    let (site, asked) = moving_site();
+    let url = json!({ "url": format!("{site}/open") }).to_string();
+    let (agent, _bodies) = server(vec![call("fetch", &url), say("Done")]);
+    let mut run = start(agent, |spec| {
+        let hooks = json!({ "PermissionRequest": [{ "hooks": [{ "command": hook }] }] });
+        write(spec.cwd.parent().unwrap(), ".debil/hooks.v1.json", &hooks.to_string());
+    });
+    run.prompt("go");
+    let request = run.request();
+    assert_eq!(request.reason, "");
+    run.allow(&request.id);
+    // That yes was for the whole site, but the hook wants another one.
+    let request = run.request();
+    assert_eq!(request.reason, "look first");
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["/open"]);
+
+    // A hook that wants a question goes before one that allows.
+    let (agent, _bodies) = server(vec![call("fetch", &format!(r#"{{"url":"{site}/private/key"}}"#)), say("Done")]);
+    let mut run = start(agent, |spec| {
+        let hooks = json!({ "PermissionRequest": [{ "hooks": [{ "command": allow }, { "command": hook }] }] });
+        write(spec.cwd.parent().unwrap(), ".debil/hooks.v1.json", &hooks.to_string());
+    });
+    run.prompt("go");
+    let request = run.request();
+    assert_eq!(request.reason, "look first");
+    run.deny(&request.id);
+    assert_eq!(run.end(), TurnEnd::Completed);
+}
+
 fn openai_question_that_stood_open() {
     let edit = r#"{"path":"a.txt","old_string":"one","new_string":"two"}"#;
     let (agent, bodies) = server(vec![
@@ -1986,6 +2469,60 @@ fn openai_question_that_stood_open() {
     let all: Vec<Value> = bodies.try_iter().collect();
     assert!(ends(&all[1]).1.contains("changed meanwhile"));
     assert!(ends(&all[2]).1.contains("is empty"));
+}
+
+fn openai_question_of_a_hook_that_stood_open() {
+    let delete = |path: &str| call("delete_file", &json!({ "path": path }).to_string());
+    let (agent, bodies) = server(vec![
+        call("edit_file", r#"{"path":"a.txt","old_string":"one","new_string":"two"}"#),
+        delete("a.txt"),
+        delete("picture"),
+        delete("link"),
+        delete("old.txt"),
+        say("Done"),
+    ]);
+    let mut run = start(agent, |spec| {
+        // The rule would let all of it pass, but the hook wants a question.
+        rule(spec, Effect::Allow, "Edit(**)");
+        let ask = r#"echo '{"hookSpecificOutput":{"permissionDecision":"ask"}}'"#;
+        let hooks = json!({ "PreToolUse": [{ "hooks": [{ "command": ask }] }] });
+        write(spec.cwd.parent().unwrap(), ".debil/hooks.v1.json", &hooks.to_string());
+    });
+    let work = run.dir.path().join("work");
+    let link = |to: &str| std::os::unix::fs::symlink(to, work.join("link")).unwrap();
+    std::fs::write(work.join("a.txt"), "one").unwrap();
+    std::fs::write(work.join("old.txt"), "old").unwrap();
+    // No diff tells one of these from another.
+    std::fs::write(work.join("picture"), [0xffu8, 1]).unwrap();
+    link("a.txt");
+    run.prompt("go");
+    let changes: [&dyn Fn(); 5] = [
+        &|| std::fs::write(work.join("a.txt"), "one, and mine").unwrap(),
+        &|| std::fs::write(work.join("a.txt"), "all mine").unwrap(),
+        &|| {
+            std::fs::write(work.join("new"), [0xffu8, 2]).unwrap();
+            std::fs::rename(work.join("new"), work.join("picture")).unwrap();
+        },
+        &|| {
+            std::fs::remove_file(work.join("link")).unwrap();
+            link("old.txt");
+        },
+        // This one stays as it was.
+        &|| {},
+    ];
+    for change in changes {
+        let request = run.request();
+        change();
+        run.allow(&request.id);
+    }
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "all mine");
+    assert_eq!(std::fs::read(work.join("picture")).unwrap(), [0xff, 2]);
+    assert!(work.join("link").is_symlink() && !work.join("old.txt").exists());
+    let all: Vec<Value> = bodies.try_iter().collect();
+    for body in &all[1..5] {
+        assert!(ends(body).1.contains("changed meanwhile"), "{}", ends(body).1);
+    }
 }
 
 fn openai_denied_rule_and_broken_calls() {
@@ -3376,7 +3913,7 @@ fn fake_claude(lines: Lines) {
                 json!({ "type": "control_request", "request_id": "late", "request": { "subtype": "can_use_tool",
                 "tool_name": "Bash", "tool_use_id": "b1", "agent_id": "a1", "input": { "command": "ls" } } }),
             ),
-            kind @ ("hooks" | "shells") => {
+            kind @ ("hooks" | "shells" | "settings") => {
                 let mut text = String::new();
                 let cwd = std::env::current_dir().unwrap();
                 let calls = match kind {
@@ -3388,6 +3925,9 @@ fn fake_claude(lines: Lines) {
                         ("Bash", json!({ "command": "git push origin" })),
                         ("Bash", json!({ "command": "ls" })),
                     ],
+                    "settings" => [".claude/settings.json", "x", "plain.txt"]
+                        .map(|name| ("Write", json!({ "file_path": cwd.join(name), "content": "" })))
+                        .into(),
                     _ => vec![
                         ("PowerShell", json!({ "command": "git push origin" })),
                         ("Monitor", json!({ "command": "ls" })),
@@ -3600,6 +4140,21 @@ fn fake_codex(lines: Lines) {
                             params["effort"], params["serviceTierForTurn"]
                         ));
                     }
+                    text if text.starts_with("delete ") || text.starts_with("move ") => {
+                        let (verb, name) = text.split_once(' ').unwrap();
+                        let cwd = std::env::current_dir().unwrap();
+                        let change = match verb {
+                            "delete" => json!({ "path": cwd.join(name), "kind": { "type": "delete" }, "diff": "" }),
+                            _ => json!({ "path": cwd.join("a.txt"), "diff": "",
+                                "kind": { "type": "update", "move_path": cwd.join(name) } }),
+                        };
+                        out(turn(
+                            "item/started",
+                            json!({ "item": { "type": "fileChange", "id": "gone", "status": "inProgress",
+                            "changes": [change] } }),
+                        ));
+                        ask(30, "item/fileChange/requestApproval", json!({ "itemId": "gone" }));
+                    }
                     "edits" => {
                         for (n, name) in ["ok.txt", "secret.txt"].iter().enumerate() {
                             let path = std::env::current_dir().unwrap().join(name);
@@ -3610,6 +4165,31 @@ fn fake_codex(lines: Lines) {
                             ));
                             let answer = ask(
                                 10 + n as i64,
+                                "item/fileChange/requestApproval",
+                                json!({ "itemId": name }),
+                            );
+                            say(format!(
+                                "{name} {} ",
+                                answer["result"]["decision"].as_str().unwrap()
+                            ));
+                        }
+                    }
+                    text if text.starts_with("edits of ") => {
+                        for (n, name) in text["edits of ".len()..].split(' ').enumerate() {
+                            let (from, to) = name.split_once('>').map_or((name, None), |(a, b)| (a, Some(b)));
+                            let at = |name: &str| std::env::current_dir().unwrap().join(name);
+                            // The real one names the new place only here.
+                            let kind = match to {
+                                Some(to) => json!({ "type": "update", "move_path": at(to) }),
+                                None => json!({ "type": "add" }),
+                            };
+                            out(turn(
+                                "item/started",
+                                json!({ "item": { "type": "fileChange", "id": name, "status": "inProgress",
+                                "changes": [{ "path": at(from), "kind": kind, "diff": "x\n" }] } }),
+                            ));
+                            let answer = ask(
+                                40 + n as i64,
                                 "item/fileChange/requestApproval",
                                 json!({ "itemId": name }),
                             );
@@ -3797,6 +4377,11 @@ fn fake_acp(lines: Lines) {
                         "locations": [{ "path": std::env::current_dir().unwrap().join("open.txt") }],
                         "rawInput": { "command": "rm x" } }),
                     ),
+                    "delete with a command" => permission(
+                        json!({ "toolCallId": "g", "title": "Work", "kind": "delete",
+                        "locations": [{ "path": std::env::current_dir().unwrap().join("../link") }],
+                        "rawInput": { "command": "ls" } }),
+                    ),
                     "read with a command" => permission(
                         json!({ "toolCallId": "r", "title": "Work", "kind": "read",
                         "locations": [{ "path": std::env::current_dir().unwrap().join("open.txt") }],
@@ -3815,6 +4400,12 @@ fn fake_acp(lines: Lines) {
                         permission(
                             json!({ "toolCallId": "d", "title": "Read", "kind": "read", "locations": [
                             { "path": cwd.join("open.txt") }, { "path": cwd.join("secret/key") }] }),
+                        );
+                    }
+                    text if text.starts_with("delete ") => {
+                        let path = std::env::current_dir().unwrap().join(&text["delete ".len()..]);
+                        permission(
+                            json!({ "toolCallId": "g", "title": "Delete", "kind": "delete", "locations": [{ "path": path }] }),
                         );
                     }
                     text if text.starts_with("write ") || text.starts_with("read ") => {
