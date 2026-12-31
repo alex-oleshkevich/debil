@@ -1280,8 +1280,11 @@ impl Acp {
             let mode = self.options.modes.iter().find(|m| m.id == *id);
             mode.is_some_and(allows_everything)
         };
-        let governs =
-            write && self.governs(&path) && !self.options.mode.as_ref().is_some_and(everything);
+        let named = Path::new(params["path"].as_str().unwrap_or_default());
+        let names = crate::safety::names_of(&self.spec.cwd, named);
+        let governs = write
+            && names.iter().any(|name| crate::safety::is_control(name))
+            && !self.options.mode.as_ref().is_some_and(everything);
         let ask = match effect {
             Some(Effect::Ask) => true,
             Some(_) => false,
@@ -1298,7 +1301,7 @@ impl Acp {
             true => {
                 let old = std::fs::read_to_string(&path).ok();
                 let diff = file_diff(&shown, old.as_deref(), params["content"].as_str());
-                let paths = vec![path.display().to_string()];
+                let paths = names.iter().map(|name| name.display().to_string()).collect();
                 (format!("Edit {shown}?"), RequestKind::Edit { paths, diff, changes: vec![] })
             }
             false => {
@@ -1308,32 +1311,13 @@ impl Acp {
         };
         let reason = match effect {
             Some(_) => "A rule asks for confirmation.",
-            None => "This file can decide what runs on this computer or what agents may do.",
+            None => crate::safety::CONTROL_REASON,
         };
         let about = About::File {
             write,
             params: params.clone(),
         };
         self.ask(reply, about, None, title, reason.into(), kind, vec![]);
-    }
-
-    /// Hooks, and the settings of git, editors, agents and MCP servers.
-    fn governs(&self, path: &Path) -> bool {
-        let root = crate::rules::resolve(&self.spec.cwd, &self.spec.cwd);
-        let path = path.strip_prefix(&root).unwrap_or(path);
-        path.iter().any(|part| {
-            let folders = [
-                ".git",
-                ".husky",
-                ".vscode",
-                ".claude",
-                ".codex",
-                ".cursor",
-                ".debil",
-                ".windsurf",
-            ];
-            folders.iter().any(|f| part == *f) || part == ".mcp.json"
-        })
     }
 
     fn do_file(&self, reply: Responder, params: &Value, write: bool) {
@@ -1361,7 +1345,7 @@ impl Acp {
             bail!("{} is outside the workspace", path.display());
         }
         let effect = self.spec.rule(&match write {
-            true => Subject::Edit(vec![path.clone()]),
+            true => Subject::Edit(crate::safety::names_of(&self.spec.cwd, Path::new(named))),
             false => Subject::Read(path.clone()),
         });
         if effect == Some(Effect::Deny) {

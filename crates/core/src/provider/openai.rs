@@ -739,14 +739,19 @@ impl Need {
     }
 }
 
-/// What the rules are asked about before a file is written or deleted.
-fn changes(access: &Access, path: &Path) -> Subject {
+/// The names of a file that is written or deleted, and what the rules are asked about before.
+fn changes(access: &Access, cwd: &Path, args: &Value) -> (Vec<PathBuf>, Subject) {
+    let path = Path::new(args["path"].as_str().unwrap_or_default());
     match access {
-        Access::Delete(_) => Subject::Change {
-            edits: vec![],
-            deletes: vec![path.into()],
-        },
-        _ => Subject::Edit(vec![path.into()]),
+        Access::Delete(_) => {
+            let names = safety::names_of_deleted(cwd, path);
+            let deletes = names.clone();
+            (names, Subject::Change { edits: vec![], deletes })
+        }
+        _ => {
+            let names = safety::names_of(cwd, path);
+            (names.clone(), Subject::Edit(names))
+        }
     }
 }
 
@@ -1846,9 +1851,11 @@ impl Loop {
         let mut edit = None;
         if let Access::Write(path) | Access::Delete(path) = &access {
             // Before the file is read: what an edit fails with tells about its content. Of a link
-            // that goes away nothing is read.
-            let reads = !(matches!(access, Access::Delete(_)) && path.is_symlink());
-            if self.forbidden(&changes(&access, path))
+            // that goes away nothing is read, and only the link itself counts.
+            let deletes = matches!(access, Access::Delete(_));
+            let (_, subject) = changes(&access, &cwd, args);
+            let reads = !(deletes && path.is_symlink());
+            if self.forbidden(&subject)
                 || reads && self.forbidden(&Subject::Read(path.clone()))
             {
                 card.status = ToolStatus::Declined;
@@ -2020,7 +2027,7 @@ impl Loop {
             diff,
             changes: vec![],
         };
-        let reason = "Git and agents take commands from files like these and run them later, outside the sandbox.";
+        let reason = "Git, editors and agents take commands from files like these and run them later, outside the sandbox.";
         let title = "Keep the settings this command changed?".to_owned();
         let answer = match self.ask(call, title, reason.into(), kind).await {
             Ok(answer) => answer,
@@ -2032,29 +2039,42 @@ impl Loop {
         if granted(answer).is_ok() {
             return Ok(String::new());
         }
-        self.put_back(before);
+        let done = self.put_back(before);
         let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-        Ok(format!(
-            "\n[The user did not want these files changed, so they are as before: {}]",
-            paths.join(", ")
-        ))
+        let paths = paths.join(", ");
+        Ok(match done {
+            true => format!("\n[The user did not want these files changed, so they are as before: {paths}]"),
+            false => format!(
+                "\n[The user did not want these files changed, but not all of them could be put back: {paths}. \
+                 The user knows. Leave them alone and do not use git here until the user has looked at them]"
+            ),
+        })
     }
 
-    fn put_back(&self, before: &Watch) {
-        let Some(sandbox) = &self.sandbox else { return };
+    /// Whether all is as before.
+    fn put_back(&self, before: &Watch) -> bool {
+        let Some(sandbox) = &self.sandbox else {
+            return true;
+        };
         let (paths, _) = sandbox.changed(before);
         if paths.is_empty() {
-            return;
+            return true;
         }
         let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         let names = names.join(", ");
-        self.io.send(match before.restore(&paths) {
-            Ok(()) => Event::notice(Level::Info, format!("Put back what a command changed: {names}")),
+        let result = before.restore(&paths);
+        let done = result.is_ok();
+        self.io.send(match result {
+            Ok(kept) => Event::notice(
+                Level::Info,
+                format!("Put back what a command changed: {names}{}", sandbox::moved_text(&kept)),
+            ),
             Err(error) => Event::notice(
                 Level::Error,
                 format!("A command changed {names}, and this could not be undone: {error:#}. Look at them before you use git here."),
             ),
         });
+        done
     }
 
     /// Rules for matching files, and those of the folders on the way to this one.
@@ -2150,9 +2170,14 @@ impl Loop {
                     )
                 }
             }
-            // Links were followed as far as they matter, so the place is taken as it is.
+            // Links were followed as far as they matter, so the place is taken as it is. For the
+            // rules a file behind a link counts by both names.
             Access::Write(path) | Access::Delete(path) => {
-                let control = safety::is_control(path);
+                let deletes = matches!(access, Access::Delete(_));
+                let (names, subject) = changes(access, &self.spec.cwd, &card.input);
+                let control = names.iter().any(|name| safety::is_control(name));
+                let paths: Vec<String> = names.iter().map(|name| name.display().to_string()).collect();
+                let kind = if deletes { FileChange::Delete } else { FileChange::Edit };
                 Need {
                     free: self.spec.holds(path)
                         && !control
@@ -2160,22 +2185,19 @@ impl Loop {
                         && !(smart && secret(path)),
                     reason: match control {
                         false if self.spec.holds(path) && self.spec.ignored_at(path, path) => IGNORED.into(),
-                        true => "Git and agents take commands from files like this and run them later without asking.".into(),
+                        true => safety::CONTROL_REASON.into(),
                         false => String::new(),
                     },
                     ..Need::new(
-                        changes(access, path),
+                        subject,
                         match card.name.as_str() {
                             "Delete" => format!("Delete {}?", card.title),
                             _ => format!("Edit {}?", card.title),
                         },
                         RequestKind::Edit {
-                            paths: vec![path.display().to_string()],
+                            changes: vec![kind; paths.len()],
+                            paths,
                             diff: card.diff.clone(),
-                            changes: vec![match access {
-                                Access::Delete(_) => FileChange::Delete,
-                                _ => FileChange::Edit,
-                            }],
                         },
                     )
                 }

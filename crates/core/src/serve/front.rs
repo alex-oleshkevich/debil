@@ -1,6 +1,6 @@
 //! What ssh starts. It finds the server or starts one, and then only carries lines.
 
-use super::daemon::{home, open_only_to_us, version};
+use super::daemon::{closed_home, version};
 use super::{Down, PROTOCOL, READY, Up};
 use anyhow::{Context as _, Result, bail};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -15,8 +15,7 @@ use std::time::{Duration, Instant};
 const PATIENCE: Duration = Duration::from_secs(15);
 
 pub fn front() -> Result<()> {
-    let home = home();
-    open_only_to_us(&home)?;
+    let home = closed_home()?;
     let mut stream = meet(&home)?;
     let keys = std::env::var_os("SSH_AUTH_SOCK").map(Into::into);
     writeln!(stream, "{}", serde_json::to_string(&Down::From { keys })?)?;

@@ -8,6 +8,7 @@ use crate::price::Tokens;
 use crate::process::Launch;
 use crate::rpc::{Message, Rpc};
 use crate::rules;
+use crate::safety::{CONTROL_REASON, is_control, names_of, names_of_deleted};
 use crate::store::Team;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
@@ -867,9 +868,19 @@ impl Codex {
         self.tools.get(id).or_else(|| self.far.get(id))
     }
 
+    /// The files of a pending change and what happens to each. A file behind a link is there
+    /// under both its names, but a link that goes away is not followed.
     fn changes(&self, item: &Option<String>) -> (Vec<String>, Vec<FileChange>) {
         let changes = item.as_ref().and_then(|id| self.changed.get(id));
-        changes.cloned().unwrap_or_default()
+        let changes = changes.into_iter().flat_map(|(paths, kinds)| paths.iter().zip(kinds));
+        let named = changes.flat_map(|(path, &kind)| {
+            let names = match kind {
+                FileChange::Delete => names_of_deleted(&self.spec.cwd, Path::new(path)),
+                _ => names_of(&self.spec.cwd, Path::new(path)),
+            };
+            names.into_iter().map(move |name| (name.display().to_string(), kind))
+        });
+        named.unzip()
     }
 
     fn completed(&mut self, turn: &Value) {
@@ -1005,8 +1016,8 @@ impl Codex {
             "item/fileChange/requestApproval" => {
                 let edit = self.edit(&item);
                 let diff = edit.map(|t| t.diff.clone()).unwrap_or_default();
-                // `untrusted` also asks about edits. Code mode promises that edits inside the
-                // workspace just happen, so answer those here.
+                // `untrusted` asks about every edit, also of `.git/hooks`. Code mode promises that
+                // edits inside the workspace just happen, so answer those here.
                 if self.spec.mode == Mode::Code
                     && params["grantRoot"].is_null()
                     && self.may_edit(&item)
@@ -1019,8 +1030,12 @@ impl Codex {
                     true => "Delete these files?".into(),
                     false => "Apply these edits?".into(),
                 };
-                if paths.is_empty() && reason.is_empty() {
-                    reason = "Codex did not say which files it wants to change.".into();
+                if reason.is_empty() {
+                    if paths.is_empty() {
+                        reason = "Codex did not say which files it wants to change.".into();
+                    } else if paths.iter().any(|path| is_control(Path::new(path))) {
+                        reason = CONTROL_REASON.into();
+                    }
                 }
                 RequestKind::Edit { paths, diff, changes }
             }
@@ -1110,11 +1125,16 @@ impl Codex {
     }
 
     /// True when every file of the pending change is inside the workspace and no rule objects.
+    /// What can start programs later needs a rule that allows it.
     fn may_edit(&self, item: &Option<String>) -> bool {
         let (paths, changes) = self.changes(item);
         let subject = rules::Subject::change(&paths, &changes);
-        let effect = self.spec.rule(&subject);
-        self.spec.holds_all(&subject) && !matches!(effect, Some(rules::Effect::Deny | rules::Effect::Ask))
+        let control = paths.iter().any(|path| is_control(Path::new(path)));
+        self.spec.holds_all(&subject)
+            && match self.spec.rule(&subject) {
+                Some(effect) => effect == rules::Effect::Allow,
+                None => !control,
+            }
     }
 
     fn answer(&mut self, key: &str, answer: Answer) {
@@ -1247,7 +1267,13 @@ fn tool(kind: &str, item: &Value, cwd: &Path, done: bool) -> Option<Tool> {
                     .zip(&names)
                     .map(|(c, name)| change_diff(c, name))
                     .collect(),
-                input: changes.iter().map(|c| c["path"].clone()).collect(),
+                // A file that moves changes two places.
+                input: changes
+                    .iter()
+                    .flat_map(|c| [&c["path"], &c["kind"]["move_path"]])
+                    .filter(|path| path.is_string())
+                    .cloned()
+                    .collect(),
                 status,
                 ..Tool::default()
             }

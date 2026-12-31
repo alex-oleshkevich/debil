@@ -1,7 +1,7 @@
 //! What Smart mode may run without asking. Known-harmless commands run, risky kinds always
 //! ask, and a fast model looks at the rest.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,8 +157,13 @@ const SECRETS: &[&str] = &[
     ".envrc", ".ssh", ".aws", ".gnupg", ".netrc", ".npmrc", ".pypirc", ".kube",
 ];
 
-/// Folders of agents, whose settings can start programs.
-pub const AGENTS: &[&str] = &[".debil", ".claude", ".windsurf", ".codex", ".cursor"];
+/// Folders of agents, editors and hooks. What is in them can start programs.
+pub const CONTROL: &[&str] =
+    &[".debil", ".claude", ".windsurf", ".codex", ".cursor", ".husky", ".vscode"];
+
+/// Why a person is asked about a file for which [`is_control`] is true.
+pub const CONTROL_REASON: &str =
+    "This file can decide what runs on this computer or what agents may do.";
 
 /// Package managers and the words after them that change what is installed or published.
 const INSTALLERS: &[(&str, &[&str])] = &[
@@ -244,18 +249,50 @@ fn names_secret(text: &str) -> bool {
             })
 }
 
-/// Settings of git and of agents. What is written there can start programs later, without
-/// anybody being asked.
+/// Settings of git, editors and agents, for every kind of agent. What is written there can start
+/// programs later, without anybody being asked.
 pub fn is_control(path: &Path) -> bool {
     let names: Vec<_> = path.iter().filter_map(|name| name.to_str()).collect();
-    let (last, folders) = names.split_last().map_or(("", &[][..]), |(l, f)| (*l, f));
-    names.contains(&".git")
-        || matches!(last, ".gitconfig" | ".gitmodules" | ".mcp.json")
-        || folders.iter().any(|name| AGENTS.contains(name))
-            && [".json", ".toml"].iter().any(|end| last.ends_with(end))
+    if names.iter().any(|name| matches!(*name, ".git" | ".gitconfig" | ".gitmodules" | ".mcp.json")) {
+        return true;
+    }
+    // `..` could lead back out of a worktree.
+    let straight = !names.contains(&"..");
+    let mut rest = &names[..];
+    while let Some(at) = rest.iter().position(|name| CONTROL.contains(name)) {
+        // Agents keep worktrees in their folders, and those hold ordinary files.
+        match &rest[at + 1..] {
+            ["worktrees", _, inner @ ..] if straight => rest = inner,
+            _ => return true,
+        }
+    }
+    false
 }
 
-/// The same for the words of a command.
+/// A file as it was written, if that is through a link, and then as what is really there. Either
+/// may be a setting or named by a rule.
+pub fn names_of(cwd: &Path, path: &Path) -> Vec<PathBuf> {
+    both_names(cwd, path, crate::rules::resolve(cwd, path))
+}
+
+/// The same for a file that goes away. If that is a link itself, it is not followed.
+pub fn names_of_deleted(cwd: &Path, path: &Path) -> Vec<PathBuf> {
+    both_names(cwd, path, crate::rules::entry(cwd, path))
+}
+
+fn both_names(cwd: &Path, path: &Path, real: PathBuf) -> Vec<PathBuf> {
+    let mut named = PathBuf::new();
+    for part in cwd.join(path).components() {
+        match part {
+            Component::ParentDir => drop(named.pop()),
+            Component::CurDir => {}
+            part => named.push(part),
+        }
+    }
+    if named == real { vec![real] } else { vec![named, real] }
+}
+
+/// [`is_control`] for the words of a command.
 fn names_control(command: &str) -> bool {
     command
         .split(|c: char| c.is_whitespace() || "'\"`=:;()<>|&".contains(c))
@@ -816,14 +853,21 @@ mod tests {
             ".git/hooks/pre-commit",
             "a/.git/config",
             ".debil/hooks.v1.json",
+            ".debil/rules/a.md",
+            ".claude/hooks/check.sh",
+            ".claude/worktrees/a/.claude/settings.json",
+            ".claude/worktrees/a/../../settings.json",
+            ".claude/worktrees/a/.git",
+            ".husky/pre-commit",
+            ".vscode/tasks.json",
             ".mcp.json",
         ] {
             assert!(is_control(Path::new(path)), "{path}");
         }
         for path in [
             "src/git.rs",
-            ".debil/rules/a.md",
             "package.json",
+            "/w/.claude/worktrees/a/package.json",
             ".gitignore",
         ] {
             assert!(!is_control(Path::new(path)), "{path}");
