@@ -826,8 +826,11 @@ impl SessionView {
             .then_some(id)
     }
 
-    /// What could be allowed from now on. Nothing if a rule asks about it every time.
+    /// What could be allowed from now on. Nothing if a rule or a hook asks about it every time.
     fn lasting(&self, request: &Request, cx: &App) -> Option<Subject> {
+        if request.must_ask {
+            return None;
+        }
         let meta = &self.session(cx)?.meta;
         let rules = self.model.read(cx).rules.for_project(meta.project());
         let subject = Subject::of(request)?;
@@ -1606,7 +1609,7 @@ impl SessionView {
                     )
                     .into_any_element(),
             ),
-            RequestKind::Edit { diff, paths } => (
+            RequestKind::Edit { diff, paths, .. } => (
                 "Permission required",
                 v_flex()
                     .gap_1()
@@ -1860,7 +1863,7 @@ impl SessionView {
                     };
                     let what = rule_text(request);
                     // A path means another file elsewhere.
-                    let everywhere = !matches!(subject, Subject::Edit(_) | Subject::Read(_));
+                    let everywhere = !matches!(subject, Subject::Edit(_) | Subject::Change { .. } | Subject::Read(_));
                     let page = matches!(subject, Subject::Fetch(_));
                     let (view, menu_id) = (cx.weak_entity(), id.clone());
                     let more = solid("allow-more", cx)

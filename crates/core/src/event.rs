@@ -271,6 +271,9 @@ pub struct Request {
     /// Answers only this agent understands, used when yes/no does not cover its choices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<Choice>,
+    /// A hook or a skill wants the person to decide, whatever they allowed before.
+    #[serde(default)]
+    pub must_ask: bool,
 }
 
 impl Request {
@@ -280,6 +283,17 @@ impl Request {
     pub fn is_sign_in(&self) -> bool {
         self.id == Self::SIGN_IN
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChange {
+    #[default]
+    Edit,
+    /// The file goes away. Of a link that is the link, and not what it leads to.
+    Delete,
+    /// The path is where a file comes from or where it goes to, and nobody said which.
+    Move,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -299,6 +313,9 @@ pub enum RequestKind {
     Edit {
         paths: Vec<String>,
         diff: String,
+        /// What happens to each of the paths, in the same order. What is missing is an edit.
+        #[serde(default)]
+        changes: Vec<FileChange>,
     },
     /// A file outside the workspace.
     Read {

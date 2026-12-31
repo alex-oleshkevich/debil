@@ -2,7 +2,7 @@
 
 use crate::diff::{display_path, file_diff};
 use crate::event::{PlanEntry, PlanStatus, Tool, ToolKind};
-use crate::rules::resolve;
+use crate::rules::{entry, reaches, resolve};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,8 @@ pub enum Access {
     None,
     Read(PathBuf),
     Write(PathBuf),
+    /// Of a link this is the link, and not what it leads to.
+    Delete(PathBuf),
     Shell(String),
 }
 
@@ -122,10 +124,11 @@ pub fn access(name: &str, args: &Value, cwd: &Path) -> Result<Access> {
             Access::Read(path("path"))
         }
         "list_dir" | "grep" => Access::Read(path("path")),
-        "edit_file" | "write_file" | "delete_file" => {
+        "edit_file" | "write_file" => {
             filled(args, "path")?;
             Access::Write(path("path"))
         }
+        "delete_file" => Access::Delete(entry(cwd, Path::new(filled(args, "path")?))),
         "bash" => Access::Shell(filled(args, "command")?.to_owned()),
         "update_plan" => Access::None,
         _ => bail!("there is no tool named `{name}`"),
@@ -176,31 +179,46 @@ pub fn plan(args: &Value) -> Vec<PlanEntry> {
         .collect()
 }
 
-/// What deleting a file takes away, as a diff. Links are not followed.
-pub fn prepare_delete(args: &Value, cwd: &Path) -> Result<(PathBuf, String)> {
+/// The file that a call changes or deletes, what will be in it, and the diff. Nothing is written yet.
+/// If the same comes out later, nobody has touched the file.
+pub fn prepare(name: &str, args: &Value, cwd: &Path) -> Result<(PathBuf, String, String)> {
+    match name {
+        "delete_file" => prepare_delete(args, cwd),
+        name => prepare_edit(name, args, cwd),
+    }
+}
+
+/// What deleting a file takes away, as a diff. Links are not followed. In place of a new content
+/// this tells which file it is and when it was last touched, as not every change is in the diff.
+fn prepare_delete(args: &Value, cwd: &Path) -> Result<(PathBuf, String, String)> {
+    use std::os::unix::fs::MetadataExt as _;
     let named = Path::new(filled(args, "path")?);
     let shown = named.display();
+    ensure!(crate::store::file_name(named).is_some(), "{shown} is not a file");
+    // The folder has to be there as it is written, also in `missing/../notes.txt`.
+    let folder = cwd.join(named).parent().unwrap_or(cwd).canonicalize();
+    folder.with_context(|| format!("cannot delete {shown}"))?;
     // The link itself goes, not what it leads to.
-    let path = match (cwd.join(named).parent(), named.file_name()) {
-        (Some(folder), Some(name)) => resolve(cwd, folder).join(name),
-        _ => bail!("{shown} is not a file"),
-    };
+    let path = entry(cwd, named);
     let about = path.symlink_metadata();
     let about = about.with_context(|| format!("cannot delete {shown}"))?;
     ensure!(
         !about.is_dir(),
         "{shown} is a directory. Delete its files, or use a command"
     );
+    let which = (about.dev(), about.ino(), about.len(), about.ctime(), about.ctime_nsec());
     // Of other files than texts there is nothing to show.
-    let old = std::fs::read_to_string(&path).ok();
-    let old = old.filter(|_| about.is_file() && about.len() <= MAX_FILE);
+    let shows = about.is_file() && about.len() <= MAX_FILE;
+    let old = shows.then(|| std::fs::read_to_string(&path).ok()).flatten();
     let diff = old.map(|old| file_diff(&shown.to_string(), Some(&old), None));
-    Ok((path, diff.unwrap_or_default()))
+    Ok((path, format!("{which:?}"), diff.unwrap_or_default()))
 }
 
 /// New content for an edit, with the diff. Nothing is written yet.
-pub fn prepare_edit(name: &str, args: &Value, cwd: &Path) -> Result<(PathBuf, String, String)> {
-    let path = resolve(cwd, Path::new(filled(args, "path")?));
+fn prepare_edit(name: &str, args: &Value, cwd: &Path) -> Result<(PathBuf, String, String)> {
+    let named = Path::new(filled(args, "path")?);
+    let path = resolve(cwd, named);
+    reaches(cwd, named, &path).with_context(|| format!("cannot edit {}", named.display()))?;
     let shown = display_path(&path.display().to_string(), &resolve(cwd, cwd));
     let old = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
@@ -246,10 +264,7 @@ pub fn prepare_edit(name: &str, args: &Value, cwd: &Path) -> Result<(PathBuf, St
 }
 
 pub fn write(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(std::fs::write(path, content)?)
+    crate::store::save(path, content.as_bytes())
 }
 
 pub fn read_file(args: &Value, cwd: &Path) -> Result<String> {
@@ -321,31 +336,26 @@ pub fn list_dir(args: &Value, cwd: &Path) -> Result<String> {
     })
 }
 
-/// A web page as text. A redirect to another host is reported, since only `host` was approved.
-pub async fn fetch(url: &str, host: &str) -> Result<String> {
-    let host = host.to_owned();
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > 5 {
-            attempt.error("too many redirects")
-        } else if attempt.url().host_str() == Some(&host) {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    });
+/// What an address answered.
+pub enum Page {
+    Text(String),
+    /// It is at this address now.
+    Moved(String),
+}
+
+/// A web page as text. No redirect is followed here: the rules have a say about each address.
+pub async fn fetch(url: &str) -> Result<Page> {
     let client = reqwest::Client::builder()
-        .redirect(policy)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()?;
     let mut response = client.get(url).send().await?;
     let status = response.status();
-    if status.is_redirection() {
-        let to = response
-            .headers()
-            .get("location")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-        bail!("the page moved to {to}; fetch that address instead");
+    let to = response.headers().get("location").filter(|_| status.is_redirection());
+    if let Some(to) = to {
+        let to = String::from_utf8_lossy(to.as_bytes());
+        let to = response.url().join(&to).context("the page moved to an address that is broken")?;
+        return Ok(Page::Moved(to.into()));
     }
     ensure!(status.is_success(), "the server answered {status}");
     let kind = response
@@ -372,11 +382,11 @@ pub async fn fetch(url: &str, host: &str) -> Result<String> {
         text.into_owned()
     };
     if text.chars().count() <= MAX_OUTPUT {
-        return Ok(text);
+        return Ok(Page::Text(text));
     }
     let mut text: String = text.chars().take(MAX_OUTPUT).collect();
     text.push_str("\n[the rest was cut]");
-    Ok(text)
+    Ok(Page::Text(text))
 }
 
 /// HTML without markup. Rough, but enough for a model to read.
@@ -494,6 +504,39 @@ mod tests {
             .1,
             ""
         );
+    }
+
+    #[test]
+    fn a_path_that_leads_nowhere_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "mine").unwrap();
+        std::os::unix::fs::symlink("missing/../notes.txt", dir.path().join("link")).unwrap();
+        for path in ["notes.txt/missing/..", "missing/../notes.txt", "notes.txt/.", "notes.txt/"] {
+            assert!(prepare_delete(&json!({ "path": path }), dir.path()).is_err(), "{path}");
+        }
+        assert!(prepare_delete(&json!({ "path": "./notes.txt" }), dir.path()).is_ok());
+        // A link that leads nowhere can go.
+        let link = prepare_delete(&json!({ "path": "link" }), dir.path()).unwrap().0;
+        assert_eq!(link.file_name(), Some("link".as_ref()));
+    }
+
+    #[test]
+    fn a_path_that_leads_nowhere_writes_no_other_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "mine").unwrap();
+        let edit = |path: &str| {
+            let args = json!({ "path": path, "content": "x" });
+            prepare_edit("write_file", &args, dir.path())
+        };
+        std::os::unix::fs::symlink("missing/../notes.txt", dir.path().join("link")).unwrap();
+        for path in ["notes.txt/missing/..", "missing/../notes.txt", "link"] {
+            assert!(edit(path).is_err(), "{path}");
+        }
+        // What is new may be written, also by a link or in a new folder.
+        std::os::unix::fs::symlink("new.txt", dir.path().join("early")).unwrap();
+        for path in ["early", "folder/new.txt"] {
+            assert!(edit(path).is_ok(), "{path}");
+        }
     }
 
     #[test]
