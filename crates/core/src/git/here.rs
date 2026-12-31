@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 same!(Put);
 
@@ -747,8 +748,18 @@ pub fn forget(dir: &Path, owner: &str) -> Result<()> {
     git(dir, &["update-ref", "-d", &kept(owner)]).map(drop)
 }
 
+/// Whoever puts files of a repository back waits here for the one before. Git reads a file, and
+/// writes it later as a whole, so what somebody else put back in between would be lost.
+fn in_turn(root: &Path) -> Arc<Mutex<()>> {
+    static TURNS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    turns.entry(root.into()).or_default().clone()
+}
+
 pub fn restore(dir: &Path, tree: Option<&str>, paths: Option<&[String]>) -> Result<Put> {
     let root = need_root(dir)?;
+    let turn = in_turn(&root);
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
     let tree = match tree {
         Some(tree) => tree.to_owned(),
         // Going back to nothing would delete the whole project.
@@ -869,6 +880,8 @@ pub fn reject(
     paths: &[String],
 ) -> Result<Put> {
     let root = need_root(dir)?;
+    let turn = in_turn(&root);
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
     let base = match base {
         Some(base) => base.to_owned(),
         None => head(&root).context("there is no commit to go back to")?,
@@ -962,7 +975,10 @@ pub fn undo(dir: &Path, what: &Undo) -> Result<Put> {
     if !what.place.is_dir() {
         bail!("{} is not there any more", what.place.display());
     }
-    let mut safe = Safe::new(&need_root(dir)?)?;
+    let root = need_root(dir)?;
+    let turn = in_turn(&root);
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut safe = Safe::new(&root)?;
     let was = |path: &&String| std::fs::symlink_metadata(what.place.join(path)).is_ok();
     // First what goes, since it may stand where something else was.
     for path in what.paths.iter().filter(|p| !was(p)) {
@@ -976,6 +992,8 @@ pub fn undo(dir: &Path, what: &Undo) -> Result<Put> {
 
 pub fn undo_part(dir: &Path, part: &Part) -> Result<Put> {
     let root = need_root(dir)?;
+    let turn = in_turn(&root);
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
     with_patch(&part.undo, |patch| {
         let apply = ["apply", "-R", "--whitespace=nowarn", patch];
         let check = [&apply[..], &["--check"]].concat();
@@ -2288,6 +2306,81 @@ pub(crate) mod tests {
         let tree = take_files(p, Some(&base), &full.tree, &[name.into()]).unwrap();
         let left = changes(p, Some(&tree)).unwrap();
         assert!(left.contains("empty.txt") && !left.contains("eight"));
+    }
+
+    #[test]
+    fn who_puts_files_back_waits_for_the_one_before() {
+        use crate::diff::{parts, split_files};
+        // The same twice: in the first one somebody else is at work, in the second one nobody is.
+        let (dir, free) = (repo(), repo());
+        let (p, free) = (dir.path(), free.path());
+        for p in [p, free] {
+            write(p, "a.txt", "old\n");
+            commit_all(p, "first").unwrap();
+        }
+        let base = snapshot(p, "test").unwrap();
+        assert_eq!(snapshot(free, "test").unwrap(), base);
+        write(p, "a.txt", "new\n");
+        let part = parts(&split_files(&changes(p, None).unwrap())[0].1).remove(0);
+        let put = restore(p, None, None).unwrap();
+        let paths = ["a.txt".to_owned()];
+        let check = |before: &str, after: &str, work: &(dyn Fn(&Path) -> Result<Put> + Sync)| {
+            write(p, "a.txt", before);
+            let turn = in_turn(&root(p).unwrap());
+            let held = turn.lock().unwrap();
+            std::thread::scope(|scope| {
+                let other = scope.spawn(move || work(p).unwrap().count);
+                // The third one who knows of the turn is the other one, just before it waits.
+                while Arc::strong_count(&turn) < 3 && !other.is_finished() {
+                    std::thread::yield_now();
+                }
+                // However slow the computer is, this is time enough for it to get through.
+                for _ in 0..10 {
+                    write(free, "a.txt", before);
+                    assert_eq!(work(free).unwrap().count, 1);
+                    assert_eq!(read(free, "a.txt"), after);
+                }
+                assert!(!other.is_finished(), "it did not wait");
+                assert_eq!(read(p, "a.txt"), before);
+                drop(held);
+                assert_eq!(other.join().unwrap(), 1);
+            });
+            assert_eq!(read(p, "a.txt"), after);
+        };
+        check("new\n", "old\n", &|p| undo_part(p, &part));
+        check("new\n", "old\n", &|p| reject(p, Some(&base), &[], &paths));
+        check("new\n", "old\n", &|p| restore(p, None, None));
+        check("old\n", "new\n", &|p| undo(p, &put.undo));
+    }
+
+    #[test]
+    fn parts_that_are_put_back_at_once_all_go() {
+        use crate::diff::{parts, split_files};
+        let dir = repo();
+        let p = dir.path();
+        let old: String = (0..60).map(|n| format!("line {n}\n")).collect();
+        let new = ["line 5\n", "line 25\n", "line 45\n"]
+            .iter()
+            .fold(old.clone(), |text, line| text.replace(line, "changed\n"));
+        std::fs::write(p.join("a.txt"), &old).unwrap();
+        commit_all(p, "first").unwrap();
+        for round in 0..25 {
+            std::fs::write(p.join("a.txt"), &new).unwrap();
+            let text = changes(p, None).unwrap();
+            let all = parts(&split_files(&text)[0].1);
+            assert_eq!(all.len(), 3);
+            let start = std::sync::Barrier::new(all.len());
+            std::thread::scope(|scope| {
+                for part in &all {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        assert_eq!(undo_part(p, part).unwrap().count, 1);
+                    });
+                }
+            });
+            assert_eq!(read(p, "a.txt"), old, "round {round}");
+        }
     }
 
     #[test]

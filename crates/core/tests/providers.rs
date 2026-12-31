@@ -31,6 +31,9 @@ fn main() {
             std::env::remove_var(name);
         }
     }
+    // For `hold`.
+    let config = "[filter \"hold\"]\n\tclean = \"while [ -e .git/hold ]; do sleep 0.05; done; cat\"\n";
+    std::fs::write(home.path().join(".gitconfig"), config).unwrap();
     assert!(debil_core::config::data_dir().starts_with(home.path()));
     let filter = std::env::args()
         .skip(1)
@@ -100,6 +103,14 @@ fn main() {
         (
             "claude_keeps_requests_of_background_agents",
             claude_keeps_requests_of_background_agents,
+        ),
+        (
+            "claude_waits_with_its_tools_until_the_files_are_noted",
+            claude_waits_with_its_tools_until_the_files_are_noted,
+        ),
+        (
+            "claude_does_nothing_if_it_is_stopped_before_the_files_are_noted",
+            claude_does_nothing_if_it_is_stopped_before_the_files_are_noted,
         ),
         ("one_subagent_can_be_stopped", one_subagent_can_be_stopped),
         (
@@ -282,6 +293,10 @@ fn main() {
         (
             "openai_a_subagent_reports_from_the_background",
             openai_a_subagent_reports_from_the_background,
+        ),
+        (
+            "openai_a_report_that_is_stopped_early_leaves_no_turn",
+            openai_a_report_that_is_stopped_early_leaves_no_turn,
         ),
         (
             "openai_questions_of_two_subagents_are_answered_in_any_order",
@@ -669,6 +684,73 @@ fn claude_keeps_requests_of_background_agents() {
     }
 }
 
+/// Git reads the file `slow` only once this is gone, and `z.txt` after it. Only the person's own
+/// configuration can do that.
+fn hold(work: &Path) -> std::path::PathBuf {
+    std::fs::write(work.join(".gitattributes"), "slow filter=hold\n").unwrap();
+    std::fs::write(work.join("slow"), "x").unwrap();
+    let hold = work.join(".git/hold");
+    std::fs::write(&hold, "").unwrap();
+    hold
+}
+
+fn unheard(run: &Run) -> usize {
+    run.seen.iter().filter(|e| **e == Event::Unheard).count()
+}
+
+/// An agent that has gone on by itself and asks whether it may write `z.txt`, while the files are
+/// being noted.
+fn awake() -> (Run, std::path::PathBuf, std::path::PathBuf) {
+    let mut run = start(agent(Backend::Claude, "claude"), |_| {});
+    let work = make_repo(&run);
+    run.prompt("wake");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    let hold = hold(&work);
+    std::fs::write(work.join("z.txt"), "person\n").unwrap();
+    std::fs::write(work.join(".git/wake"), "").unwrap();
+    while !matches!(run.next(), Event::TurnStarted) {}
+    let start = Instant::now();
+    while !work.join(".git/asked").exists() {
+        assert!(start.elapsed() < Duration::from_secs(15), "it did not ask");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (run, work, hold)
+}
+
+fn claude_waits_with_its_tools_until_the_files_are_noted() {
+    let (mut run, work, hold) = awake();
+    // Time enough to write, if nothing held it back.
+    std::thread::sleep(Duration::from_millis(500));
+    let early = std::fs::read_to_string(work.join("z.txt")).unwrap();
+    std::fs::remove_file(hold).unwrap();
+    assert_eq!(early, "person\n");
+    assert_eq!(run.end(), TurnEnd::Completed);
+    assert_eq!(std::fs::read_to_string(work.join("z.txt")).unwrap(), "agent\n");
+    let trees = run.seen.iter().filter_map(|event| match event {
+        Event::Snapshot { tree, .. } => Some(tree.clone()),
+        _ => None,
+    });
+    let trees: Vec<String> = trees.collect();
+    assert_eq!(trees.len(), 2);
+    assert_eq!(git(&work, &["show", &format!("{}:z.txt", trees[1])]), "person\n");
+    assert_eq!(unheard(&run), 0);
+}
+
+fn claude_does_nothing_if_it_is_stopped_before_the_files_are_noted() {
+    let (mut run, work, hold) = awake();
+    run.send(Command::Interrupt);
+    assert_eq!(run.end(), TurnEnd::Interrupted);
+    assert_eq!(unheard(&run), 1);
+    assert_eq!(std::fs::read_to_string(work.join("z.txt")).unwrap(), "person\n");
+    std::fs::remove_file(hold).unwrap();
+    // The same if all of it ends.
+    let (mut run, _work, hold) = awake();
+    run.send(Command::Shutdown);
+    assert_eq!(run.stopped(), None);
+    assert_eq!(unheard(&run), 1);
+    std::fs::remove_file(hold).unwrap();
+}
+
 fn claude_starts_over_when_the_session_is_gone() {
     let mut run = start(agent(Backend::Claude, "claude"), |spec| {
         spec.resume = Some("missing".into())
@@ -738,6 +820,12 @@ fn stop_is_heard_while_the_files_are_noted() {
     assert_eq!(run.end(), TurnEnd::Completed);
     let noted = |e: &Event| matches!(e, Event::Snapshot { .. });
     assert_eq!(run.seen.iter().filter(|e| noted(e)).count(), 1);
+    assert_eq!(unheard(&run), 1);
+    // The same if all of it ends.
+    run.prompt("hi");
+    run.send(Command::Shutdown);
+    assert_eq!(run.stopped(), None);
+    assert_eq!(unheard(&run), 2);
 }
 
 fn a_crash_shows_stderr() {
@@ -3210,11 +3298,21 @@ fn openai_a_subagent_reports_from_the_background() {
         }
     }
     let request = request.unwrap();
+    // The person works on between the turns.
+    std::fs::write(work.join("mine.txt"), "mine\n").unwrap();
     assert!(request.reason.contains("general (“CHECK”)"), "{request:?}");
     assert!(!work.join("made.txt").exists());
     run.allow(&request.id);
     assert_eq!(run.end(), TurnEnd::Completed, "it goes on by itself");
     assert!(run.text().ends_with("It says fine"));
+    let trees = run.seen.iter().filter_map(|event| match event {
+        Event::Snapshot { tree, .. } => Some(git(&work, &["ls-tree", "--name-only", tree])),
+        _ => None,
+    });
+    let trees: Vec<String> = trees.collect();
+    let mine: Vec<bool> = trees.iter().map(|files| files.contains("mine.txt")).collect();
+    assert_eq!(mine, [false, true], "what the person did is noted before the agent goes on");
+    assert!(!trees[1].contains("made.txt"), "what the subagent did is not the person's");
     assert_eq!(std::fs::read_to_string(work.join("made.txt")).unwrap(), "from\n");
     let all: Vec<_> = bodies.try_iter().collect();
     let report = heard(&all, "go");
@@ -3226,6 +3324,39 @@ fn openai_a_subagent_reports_from_the_background() {
     assert!(old["messages"].to_string().contains("from\\n"), "it knows what it did");
     assert!(heard(&all, "check").contains("once more"));
     assert!(heard(&all, "go").contains("there is no subagent agent-7"));
+}
+
+fn openai_a_report_that_is_stopped_early_leaves_no_turn() {
+    let mut behind = hire("general", "check");
+    behind.1["background"] = true.into();
+    let (agent, _bodies) = crowd(
+        1,
+        &[
+            ("go", vec![calls(&[behind]), say("I wait"), say("It says fine")]),
+            (
+                "check",
+                vec![calls(&[("bash", json!({ "command": "echo from >made.txt" }))]), say("fine")],
+            ),
+        ],
+    );
+    let mut run = start(agent, |_| {});
+    let work = make_repo(&run);
+    run.prompt("go");
+    let (mut request, mut ended) = (None, false);
+    while request.is_none() || !ended {
+        match run.next() {
+            Event::Request(asked) => request = Some(asked),
+            Event::TurnEnded { .. } => ended = true,
+            _ => {}
+        }
+    }
+    let hold = hold(&work);
+    run.allow(&request.unwrap().id);
+    while !matches!(run.next(), Event::TurnStarted) {}
+    run.send(Command::Interrupt);
+    assert_eq!(run.end(), TurnEnd::Interrupted);
+    std::fs::remove_file(hold).unwrap();
+    assert_eq!(unheard(&run), 1);
 }
 
 fn openai_questions_of_two_subagents_are_answered_in_any_order() {
@@ -3689,6 +3820,12 @@ fn fake_claude(lines: Lines) {
             { "type": "content_block_delta", "index": 0, "delta": { "text": text } } }),
         );
     };
+    let done = || {
+        out(
+            json!({ "type": "result", "subtype": "success", "is_error": false, "total_cost_usd": 0.5,
+            "usage": { "input_tokens": 3, "output_tokens": 4 }, "modelUsage": { "x": { "contextWindow": 1000 } } }),
+        )
+    };
     let mode =
         std::env::args().find_map(|a| Some(a.strip_prefix("--permission-mode=")?.to_owned()));
     while let Some(frame) = lines.next() {
@@ -3858,12 +3995,31 @@ fn fake_claude(lines: Lines) {
                     std::thread::sleep(Duration::from_secs(60));
                 }
             }
+            // The turn ends, and later it goes on by itself.
+            "wake" => {
+                delta("asleep");
+                done();
+                while !Path::new(".git/wake").exists() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                delta("awake");
+                out(
+                    json!({ "type": "control_request", "request_id": "w", "request": { "subtype": "hook_callback",
+                    "callback_id": "rules", "input": { "tool_name": "Write", "tool_input": { "file_path": "z.txt", "content": "" } } } }),
+                );
+                std::fs::write(".git/asked", "").unwrap();
+                let mut answer = lines.next().unwrap();
+                while answer["response"]["request_id"] != "w" {
+                    answer = lines.next().unwrap();
+                }
+                let answer = &answer["response"]["response"]["hookSpecificOutput"];
+                if answer["permissionDecision"] != "deny" {
+                    std::fs::write("z.txt", "agent\n").unwrap();
+                }
+            }
             _ => delta("hello"),
         }
-        out(
-            json!({ "type": "result", "subtype": "success", "is_error": false, "total_cost_usd": 0.5,
-            "usage": { "input_tokens": 3, "output_tokens": 4 }, "modelUsage": { "x": { "contextWindow": 1000 } } }),
-        );
+        done();
     }
 }
 

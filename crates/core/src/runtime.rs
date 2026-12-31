@@ -23,10 +23,20 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const EXIT_GRACE: Duration = Duration::from_millis(3500);
 
 /// A very large repository may take longer; then going back to a message is not offered.
-const SNAPSHOT: Duration = Duration::from_secs(20);
+pub(crate) const SNAPSHOT: Duration = Duration::from_secs(20);
 
-/// How the folders are now, for going back to it later. Says why if it could not be noted.
-async fn note_files(folders: Vec<PathBuf>, owner: String) -> Vec<Event> {
+/// What was noted about the files, once that is done.
+pub(crate) type Notes = Pin<Box<dyn Future<Output = Vec<Event>> + Send>>;
+
+/// How the folders are now, for going back to it later and for telling what the agent does from
+/// what others did. Says why if it could not be noted. `alone` means that the agent goes on
+/// without a message; then it calls this itself, and changes nothing until it is done.
+pub(crate) fn note_files(spec: &SessionSpec, alone: bool) -> Notes {
+    let folders = std::iter::once(&spec.cwd).chain(&spec.extra);
+    Box::pin(note_folders(folders.cloned().collect(), spec.session.clone(), alone))
+}
+
+async fn note_folders(folders: Vec<PathBuf>, owner: String, alone: bool) -> Vec<Event> {
     let mut events = Vec::new();
     for dir in folders {
         let work = tokio::task::spawn_blocking({
@@ -45,10 +55,11 @@ async fn note_files(folders: Vec<PathBuf>, owner: String) -> Vec<Event> {
             Err(_) => "it took too long".into(),
         };
         let dir = dir.display();
-        events.push(Event::notice(
-            Level::Warning,
-            format!("The files in {dir} were not noted before this message, so they cannot be put back later: {error}"),
-        ));
+        let text = match alone {
+            true => format!("The files in {dir} were not noted when the agent went on by itself, so its changes cannot be told from yours and Reject will refuse them: {error}"),
+            false => format!("The files in {dir} were not noted before this message, so they cannot be put back later: {error}"),
+        };
+        events.push(Event::notice(Level::Warning, text));
     }
     events
 }
@@ -238,8 +249,10 @@ async fn supervise(
     let mut ending = false;
     let mut finished = false;
     let mut working = false;
+    // The agent itself is in a turn. It can begin one while a message still waits.
+    let mut awake = false;
     // While the files are noted, the message waits, and what is sent after it.
-    let mut notes: Option<Pin<Box<dyn Future<Output = Vec<Event>>>>> = None;
+    let mut notes: Option<Notes> = None;
     let mut held: Vec<Command> = Vec::new();
     loop {
         tokio::select! {
@@ -255,6 +268,9 @@ async fn supervise(
             }
             event = event_rx.recv() => match event {
                 Some(Event::Stopped { error }) => {
+                    if notes.is_some() && !awake {
+                        let _ = events.send(Event::Unheard);
+                    }
                     let error = if ending { None } else { error };
                     let _ = events.send(Event::Stopped { error });
                     return;
@@ -262,12 +278,14 @@ async fn supervise(
                 Some(event) => {
                     if matches!(event, Event::TurnStarted) {
                         working = true;
+                        awake = true;
                         if let Some(bridge) = &mut bridge {
                             bridge.begin_turn();
                         }
                     }
                     if let Event::TurnEnded { end } = &event {
                         working = false;
+                        awake = false;
                         if !ending {
                             deadline = None;
                         }
@@ -313,14 +331,21 @@ async fn supervise(
                         }
                         // The agent has not heard of the message yet, and never will.
                         Command::Interrupt if notes.take().is_some() => {
-                            working = false;
                             held.retain(|c| !matches!(c, Command::Prompt(_) | Command::Steer(_)));
                             for command in held.drain(..) {
                                 let _ = inner_tx.send(command);
                             }
+                            if awake {
+                                // It has gone on by itself, and that is what stops.
+                                deadline = Some(Instant::now() + STOP_GRACE);
+                                let _ = inner_tx.send(Command::Interrupt);
+                                continue;
+                            }
+                            working = false;
                             if let Some(bridge) = &mut bridge {
                                 bridge.end_turn(&events);
                             }
+                            let _ = events.send(Event::Unheard);
                             let _ = events.send(Event::TurnEnded { end: TurnEnd::Interrupted });
                             continue;
                         }
@@ -328,7 +353,9 @@ async fn supervise(
                             deadline = deadline.or(Some(Instant::now() + STOP_GRACE))
                         }
                         Command::Shutdown => {
-                            notes = None;
+                            if notes.take().is_some() && !awake {
+                                let _ = events.send(Event::Unheard);
+                            }
                             held.clear();
                             ending = true;
                             deadline = Some(Instant::now() + EXIT_GRACE);
@@ -338,9 +365,7 @@ async fn supervise(
                     // A short job changes nothing.
                     if matches!(command, Command::Prompt(_)) && !spec.short && notes.is_none() {
                         // Before the agent can change anything.
-                        let folders = std::iter::once(&spec.cwd).chain(&spec.extra);
-                        let folders = folders.cloned().collect();
-                        notes = Some(Box::pin(note_files(folders, spec.session.clone())));
+                        notes = Some(note_files(&spec, false));
                     }
                     if notes.is_some() {
                         held.push(command);

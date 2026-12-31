@@ -44,6 +44,8 @@ use std::sync::{Arc, Mutex};
 const MAX_DIFF: usize = 4_000_000;
 /// The list of files stands beside the diff if there is this much room.
 const LIST_ROOM: f32 = 860.;
+/// Why nothing is rejected if some turns of the agent were not noted.
+pub const UNKNOWN: &str = "It was not noted how the files were each time the agent began or ended its work, so your own changes cannot be told from its changes. You can reject single parts, or choose “Uncommitted” in Changes to go back to the last commit.";
 const STILL: &str = "The changes are still being read. Try again in a moment.";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1202,19 +1204,21 @@ impl Changes {
         }
         let model = self.model.read(cx);
         let others = match self.since {
-            Since::Commit | Since::Unstaged => vec![],
-            _ => (model.session(&id)).map_or(vec![], |s| s.meta.others(&dir, shown.base.clone())),
+            Since::Commit | Since::Unstaged => Some(vec![]),
+            _ => (model.session(&id)).map_or(Some(vec![]), |s| s.meta.others(&dir, shown.base.clone())),
         };
         let problem = if shown.base.is_none() && matches!(self.since, Since::Start | Since::Seen) {
             let text = "It is not known how this folder was when the session began, so the agent's changes cannot be told from yours. Choose “Uncommitted” to go back to the last commit.";
             Some(text.to_owned())
         } else {
-            model.busy(&id, std::slice::from_ref(&dir))
+            let busy = model.busy(&id, std::slice::from_ref(&dir));
+            busy.or_else(|| others.is_none().then(|| UNKNOWN.to_owned()))
         };
         if let Some(text) = problem {
             let text = format!("Nothing was rejected. {text}");
             return (self.model).update(cx, |model, cx| model.message(Level::Warning, text, cx));
         }
+        let others = others.unwrap_or_default();
         if paths.is_empty() {
             return;
         }

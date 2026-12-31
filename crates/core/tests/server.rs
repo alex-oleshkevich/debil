@@ -40,6 +40,11 @@ shift 2
 exec sh -c \"$*\"
 ";
 
+/// Git reads a file with this filter only once `.git/hold` is gone.
+const HOLD: &str = "[filter \"hold\"]
+\tclean = \"touch .git/waits; while [ -e .git/hold ]; do sleep 0.05; done; cat\"
+";
+
 /// How a test reaches the server.
 #[derive(Clone, Copy, PartialEq)]
 enum Way {
@@ -68,6 +73,7 @@ fn main() {
         assert!(debil_core::config::data_dir().starts_with(home.path()));
         let bin = home.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
+        std::fs::write(home.path().join(".gitconfig"), HOLD).unwrap();
         std::fs::write(bin.join("ssh"), SSH).unwrap();
         std::fs::set_permissions(bin.join("ssh"), PermissionsExt::from_mode(0o755)).unwrap();
         for machine in ["x86_64", "aarch64"] {
@@ -82,6 +88,7 @@ fn main() {
         std::env::set_var("DEBIL_SERVER_REST", "60");
     }
     the_list_knows_who_is_where();
+    a_computer_that_is_not_there_leaves_no_turn(home.path());
     // The part for other computers is only built for Linux.
     let has_far = cfg!(target_os = "linux");
     if has_far {
@@ -95,8 +102,13 @@ fn main() {
         ("a_conversation_and_what_is_left_of_it", a_conversation_and_what_is_left_of_it),
         ("the_queue_goes_on_without_a_window", the_queue_goes_on_without_a_window),
         ("a_question_is_answered_by_the_copy", a_question_is_answered_by_the_copy),
+        ("a_question_between_turns_ends_nothing", a_question_between_turns_ends_nothing),
+        ("the_end_is_told_once_the_files_are_noted", the_end_is_told_once_the_files_are_noted),
+        ("a_message_while_the_files_are_noted_comes_next", a_message_while_the_files_are_noted_comes_next),
+        ("a_message_that_was_stopped_early_leaves_no_turn", a_message_that_was_stopped_early_leaves_no_turn),
         ("a_hook_asks_in_spite_of_a_yes_for_the_session", a_hook_asks_in_spite_of_a_yes_for_the_session),
         ("copies_side_chats_and_the_end_of_them", copies_side_chats_and_the_end_of_them),
+        ("what_a_full_disk_refused_is_saved_later", what_a_full_disk_refused_is_saved_later),
         ("a_worktree_comes_and_goes", a_worktree_comes_and_goes),
         ("what_cannot_be_sent_comes_back", what_cannot_be_sent_comes_back),
         ("tests_run_where_the_folder_is", tests_run_where_the_folder_is),
@@ -115,6 +127,7 @@ fn main() {
         ("a_server_that_was_killed_starts_again", a_server_that_was_killed_starts_again),
         ("a_server_keeps_its_folder_from_other_people", a_server_keeps_its_folder_from_other_people),
         ("two_windows_see_the_same", two_windows_see_the_same),
+        ("a_later_window_hears_of_the_full_disk", a_later_window_hears_of_the_full_disk),
         ("a_key_is_only_sent_where_its_agent_is_used", a_key_is_only_sent_where_its_agent_is_used),
         ("a_newer_server_takes_over", a_newer_server_takes_over),
         ("older_sessions_move_to_their_server", older_sessions_move_to_their_server),
@@ -171,6 +184,8 @@ fn kill(processes: &[String]) {
 struct Mock {
     url: String,
     say: Sender<&'static str>,
+    /// What it says to a subagent.
+    say_behind: Sender<&'static str>,
     asked: Receiver<String>,
 }
 
@@ -178,17 +193,18 @@ fn mock() -> Mock {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let ((say, says), (tell, asked)) = (channel::<&str>(), channel());
-    let says = Arc::new(Mutex::new(says));
+    let (say_behind, behind) = channel::<&str>();
+    let says = Arc::new([Mutex::new(says), Mutex::new(behind)]);
     std::thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
             let (says, tell) = (says.clone(), tell.clone());
             std::thread::spawn(move || talk(stream, &says, &tell));
         }
     });
-    Mock { url, say, asked }
+    Mock { url, say, say_behind, asked }
 }
 
-fn talk(mut stream: TcpStream, says: &Mutex<Receiver<&str>>, tell: &Sender<String>) {
+fn talk(mut stream: TcpStream, says: &[Mutex<Receiver<&str>>; 2], tell: &Sender<String>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let (mut line, mut size, mut post) = (String::new(), 0, None);
     while reader.read_line(&mut line).unwrap_or(0) > 2 {
@@ -204,10 +220,13 @@ fn talk(mut stream: TcpStream, says: &Mutex<Receiver<&str>>, tell: &Sender<Strin
     }
     let mut body = vec![0; size];
     reader.read_exact(&mut body).unwrap();
-    let _ = tell.send(String::from_utf8(body).unwrap());
+    let body = String::from_utf8(body).unwrap();
+    // It only knows its task.
+    let behind = body.contains("from the parent") && !body.contains("from the person");
+    let _ = tell.send(body);
     let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
     let _ = stream.write_all(head.as_bytes());
-    let Ok(answer) = says.lock().unwrap().recv() else { return };
+    let Ok(answer) = says[usize::from(behind)].lock().unwrap().recv() else { return };
     let mut chunk = |delta: serde_json::Value, end: Option<&str>| {
         let chunk = serde_json::json!({"choices": [{"index": 0, "delta": delta, "finish_reason": end}]});
         let _ = write!(stream, "data: {chunk}\n\n");
@@ -218,6 +237,7 @@ fn talk(mut stream: TcpStream, says: &Mutex<Receiver<&str>>, tell: &Sender<Strin
         Some(("fetch", url)) => Some(("fetch", serde_json::json!({"url": url}).to_string())),
         Some(("app", args)) => Some((tui::NAME, args.to_owned())),
         Some(("computer", args)) => Some((computer::NAME, args.to_owned())),
+        Some(("hire", args)) => Some(("run_subagent", args.to_owned())),
         _ => None,
     };
     match call {
@@ -670,6 +690,27 @@ fn a_conversation_and_what_is_left_of_it(mut desk: Desk) {
     assert_eq!(desk.sessions[&id].title(), "Greetings");
 }
 
+fn what_a_full_disk_refused_is_saved_later(mut desk: Desk) {
+    let id = desk.create("Say hello");
+    desk.mock.asked.recv_timeout(PATIENCE).unwrap();
+    // A folder in place of the file fails like a disk that is full.
+    let file = desk.kept.join(&id).join("events.jsonl");
+    let aside = file.with_extension("aside");
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    desk.mock.say.send("Hello to all of you").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    let warned = |n: &News| matches!(n, News::Message(Level::Warning, text) if text.contains("could not be saved"));
+    desk.until("the warning", |d| d.news.iter().any(warned));
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    // Nobody does anything, and it is saved.
+    desk.until("the good news", |d| d.messages().iter().any(|text| text.contains("saved again")));
+    let saved = desk.file(&id);
+    assert!(saved.contains("Say hello") && saved.contains("Hello to all of you"), "{saved}");
+    assert_eq!(desk.news.iter().filter(|n| warned(n)).count(), 1, "it is said once");
+}
+
 fn the_queue_goes_on_without_a_window(mut desk: Desk) {
     let id = desk.create("one");
     for text in ["two", "three", "four"] {
@@ -690,6 +731,11 @@ fn the_queue_goes_on_without_a_window(mut desk: Desk) {
     desk.mock.say.send("3").unwrap();
     desk.until("the end", |d| d.ended(&id) == 1);
     assert_eq!(desk.said(&id), ["> one", "1", "> two", "2", "> 4", "3"]);
+    // Nobody could do anything between those turns, so a Reject still knows whose changes are whose.
+    desk.until("the note of the files", |d| {
+        let meta = &d.sessions[&id].meta;
+        meta.turns.list.len() == 3 && meta.others(&d.dir, meta.base.clone()).is_some()
+    });
     // One is stopped, and the rest waits.
     desk.submit(&id, "five", When::Next);
     desk.submit(&id, "six", When::Next);
@@ -730,6 +776,91 @@ fn a_question_is_answered_by_the_copy(mut desk: Desk) {
         if text == "1 file was put back." && undo.len() == 1);
     desk.until("the way back", |d| d.news.iter().any(put));
     assert!(!desk.real.join("made").exists());
+}
+
+fn a_question_between_turns_ends_nothing(mut desk: Desk) {
+    let id = desk.create("A task from the person");
+    let hire = r#"hire {"profile":"general","title":"Work","task":"A task from the parent","background":true}"#;
+    desk.mock.say.send(hire).unwrap();
+    desk.mock.say.send("I wait").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    let turns = desk.sessions[&id].meta.turns.clone();
+    assert!(turns.list.len() == 1 && turns.list[0].after.is_some(), "{turns:?}");
+    std::fs::write(desk.real.join("a.txt"), "one\nmine\n").unwrap();
+    desk.mock.say_behind.send("$ touch made").unwrap();
+    desk.until("the question", |d| !d.sessions[&id].requests.is_empty());
+    // Whatever was told with it is here after this answer.
+    desk.show(&id);
+    assert!(!desk.sessions[&id].is_running());
+    assert_eq!(desk.ended(&id), 1, "a question is not the end of a turn");
+    assert_eq!(desk.sessions[&id].meta.turns, turns);
+}
+
+/// Git waits from now on, in the repository of the desk, while the first of these files is
+/// there. The second one comes once it waits.
+fn hold(desk: &Desk) -> (PathBuf, PathBuf) {
+    if desk.way == Way::Far {
+        std::fs::write(desk.real.with_file_name(".gitconfig"), HOLD).unwrap();
+    }
+    let place = desk.real.join(".git");
+    std::fs::write(place.join("hold"), "").unwrap();
+    std::fs::write(desk.real.join("slow"), "x").unwrap();
+    std::fs::write(desk.real.join(".gitattributes"), "slow filter=hold\n").unwrap();
+    (place.join("hold"), place.join("waits"))
+}
+
+fn the_end_is_told_once_the_files_are_noted(mut desk: Desk) {
+    let id = desk.create("one");
+    // The files before the message are noted by now.
+    desk.mock.asked.recv_timeout(PATIENCE).unwrap();
+    let (hold, waits) = hold(&desk);
+    desk.mock.say.send("1").unwrap();
+    desk.until("the note of the files", |_| waits.exists());
+    // Whatever was told before is here after this answer.
+    desk.show(&id);
+    let (running, ended) = (desk.sessions[&id].is_running(), desk.ended(&id));
+    std::fs::remove_file(hold).unwrap();
+    assert!(running && ended == 0, "nobody may think that it has ended: {running} {ended}");
+    desk.until("the end", |d| d.ended(&id) == 1);
+    let meta = &desk.sessions[&id].meta;
+    let after = meta.turns.list[0].after.clone();
+    assert!(after.is_some());
+    let others = meta.others(&desk.dir, meta.base.clone()).unwrap();
+    assert_eq!(others.last(), Some(&(after.unwrap(), None)), "what comes now is the person's");
+}
+
+fn a_message_while_the_files_are_noted_comes_next(mut desk: Desk) {
+    let id = desk.create("one");
+    desk.mock.asked.recv_timeout(PATIENCE).unwrap();
+    let (hold, waits) = hold(&desk);
+    desk.mock.say.send("1").unwrap();
+    desk.until("the note of the files", |_| waits.exists());
+    desk.submit(&id, "two", When::Now);
+    // It has arrived before this is answered.
+    desk.show(&id);
+    let queue = desk.sessions[&id].meta.queue.iter().map(|p| p.text.clone()).collect::<Vec<_>>();
+    std::fs::remove_file(hold).unwrap();
+    assert_eq!(queue, ["two"], "the agent is done and cannot be guided");
+    desk.mock.say.send("2").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    assert_eq!(desk.said(&id), ["> one", "1", "> two", "2"]);
+}
+
+fn a_message_that_was_stopped_early_leaves_no_turn(mut desk: Desk) {
+    let id = desk.create("one");
+    desk.mock.say.send("1").unwrap();
+    desk.until("the end", |d| d.ended(&id) == 1);
+    let turns = desk.sessions[&id].meta.turns.clone();
+    let (hold, waits) = hold(&desk);
+    desk.submit(&id, "two", When::Next);
+    desk.until("the turn", |d| d.sessions[&id].is_running());
+    desk.until("the note of the files", |_| waits.exists());
+    desk.to(&id, Do::Stop);
+    desk.until("the stop", |d| !d.sessions[&id].is_running());
+    std::fs::remove_file(hold).unwrap();
+    let meta = &desk.sessions[&id].meta;
+    assert_eq!(meta.turns, turns);
+    assert!(meta.others(&desk.dir, meta.base.clone()).is_some(), "Reject still works");
 }
 
 fn a_hook_asks_in_spite_of_a_yes_for_the_session(mut desk: Desk) {
@@ -956,7 +1087,7 @@ fn agents_go_on_without_a_connection(mut desk: Desk) {
     desk.to(&id, Do::Open);
     desk.back();
     desk.until("the transcript", |d| d.said(&id) == ["> Run it", "It is done"]);
-    assert!(!desk.sessions[&id].is_running());
+    desk.until("the end of the turn", |d| !d.sessions[&id].is_running());
     // The key was only lent.
     let home = desk.real.parent().unwrap();
     let find = std::process::Command::new("grep").args(["-rl", "secret"]).arg(home).output();
@@ -1129,6 +1260,25 @@ fn two_windows_see_the_same(mut desk: Desk) {
     other.until("the name", |d| d.sessions[&id].title() == "One");
     other.until("the counts", |d| d.tallies.contains_key(&id));
     assert_eq!(servers(desk.real.parent().unwrap()).len(), 1);
+}
+
+fn a_later_window_hears_of_the_full_disk(mut desk: Desk) {
+    let id = desk.create("one");
+    desk.mock.asked.recv_timeout(PATIENCE).unwrap();
+    // A folder in place of the file fails like a disk that is full.
+    let file = desk.kept.join(&id).join("events.jsonl");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    desk.mock.say.send("1").unwrap();
+    let warned = |d: &Desk| d.messages().iter().filter(|text| text.contains("could not be saved")).count();
+    desk.until("the warning", |d| warned(d) == 1);
+    let mut other = from_elsewhere(&desk);
+    other.client.meet(&other.host.clone().unwrap());
+    other.until("the warning in the other window", |d| warned(d) == 1);
+    // The first one is not told again.
+    desk.to(&id, Do::Rename("One".into()));
+    desk.until("the name", |d| d.sessions[&id].title() == "One");
+    assert_eq!(warned(&desk), 1);
 }
 
 /// One that fails, one that passes, and one that waits for a file.
@@ -1472,6 +1622,31 @@ fn its_sessions_can_leave_the_list(mut desk: Desk) {
     // It is all there once the computer is used again.
     desk.client.meet(&host);
     desk.until("the session", |d| d.sessions.contains_key(&id));
+}
+
+/// The agent of a session there never gets the message.
+fn a_computer_that_is_not_there_leaves_no_turn(home: &Path) {
+    std::fs::create_dir(home.join("nowhere")).unwrap();
+    std::fs::write(home.join("nowhere/offline"), "").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path().join("data")).unwrap();
+    let rules = Arc::new(RuleStore::load(root.path().join("rules.json")));
+    let runtime = Runtime::new();
+    let mut session = Session::new(SessionMeta {
+        cwd: Host::ssh("nowhere").unwrap().join("/work"),
+        base: Some("base".into()),
+        ..SessionMeta::default()
+    });
+    let agent = Agent { backend: Backend::OpenAi, ..Agent::default() };
+    let events = session.submit("hi".into(), When::Next, &agent, &store, &rules, &runtime);
+    let mut events = events.unwrap();
+    assert_eq!(session.meta.turns.list.len(), 1);
+    while session.is_running() {
+        let event = events.blocking_recv().expect("it says that it has stopped");
+        session.apply(event, &store, &rules);
+    }
+    assert!(matches!(session.meta.last_end, Some(TurnEnd::Failed(_))));
+    assert!(session.meta.turns.list.is_empty(), "{:?}", session.meta.turns);
 }
 
 fn the_list_knows_who_is_where() {

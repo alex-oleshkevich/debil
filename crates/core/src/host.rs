@@ -927,6 +927,10 @@ pub(crate) async fn relay(
     let stop = |error: Option<String>| {
         let _ = events.send(Event::Stopped { error });
     };
+    let unheard = |error: Option<String>| {
+        let _ = events.send(Event::Unheard);
+        stop(error);
+    };
     // Nothing starts before the first message, so a window full of sessions connects to nobody.
     let mut early = Vec::new();
     loop {
@@ -956,10 +960,10 @@ pub(crate) async fn relay(
     let (link, servers) = tokio::select! {
         prepared = prepared => match prepared {
             Ok(Ok(prepared)) => prepared,
-            Ok(Err(error)) => return stop(Some(format!("{error:#}"))),
-            Err(error) => return stop(Some(error.to_string())),
+            Ok(Err(error)) => return unheard(Some(format!("{error:#}"))),
+            Err(error) => return unheard(Some(error.to_string())),
         },
-        _ = stopped.wait_for(|s| *s) => return stop(None),
+        _ = stopped.wait_for(|s| *s) => return unheard(None),
     };
     let used = servers.into_iter().filter(|s| !s.config.disabled);
     let mut servers: Vec<_> = used.filter(|_| !spec.clean && !spec.short).collect();
@@ -975,10 +979,10 @@ pub(crate) async fn relay(
             tokio::select! {
                 _ = &mut renewed => break,
                 command = commands.recv() => match command {
-                    Some(Command::Shutdown | Command::Interrupt) | None => return stop(None),
+                    Some(Command::Shutdown | Command::Interrupt) | None => return unheard(None),
                     Some(command) => early.push(command),
                 },
-                _ = stopped.wait_for(|s| *s) => return stop(None),
+                _ = stopped.wait_for(|s| *s) => return unheard(None),
             }
         }
     }

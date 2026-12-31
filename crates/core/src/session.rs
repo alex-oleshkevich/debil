@@ -118,7 +118,12 @@ pub struct Session {
     /// What earlier processes used, for agents that count from zero in each.
     used: Usage,
     interrupting: bool,
-    /// So many messages of the queue are sent as soon as the current turn has ended.
+    /// The agent is done with the turn, or gone. The end is told once the files are noted.
+    pub(crate) ending: bool,
+    /// Stop was pressed only then.
+    late_stop: bool,
+    /// So many messages at the start of the queue are sent as soon as the current turn has ended,
+    /// also if the rest waits. There are never fewer in it: whatever takes some out counts here.
     after_stop: usize,
     /// The queued message that is in the message box. It waits there and holds up those after it.
     editing: Option<usize>,
@@ -128,14 +133,23 @@ pub struct Session {
     plan_written: Option<String>,
     /// Allowed for one request, after the process that asked first was gone.
     granted: Vec<Rule>,
-    /// The message the current turn began with.
+    /// The same, if the turn of that process has still to end. They are for the one after it.
+    granted_next: Vec<Rule>,
+    /// The message the current turn began with, unless the agent began it by itself.
     turn_item: Option<String>,
+    /// The turn that begins now follows the end of another one at once.
+    pub(crate) at_once: bool,
+    /// The agent never got the message of the current turn.
+    unheard: bool,
     commands: Option<UnboundedSender<Command>>,
     /// In a copy: whether the original has an agent.
     live: bool,
     untold: copy::Untold,
     dirty: BTreeSet<usize>,
     plan_dirty: bool,
+    /// Why the conversation, and what else is known of the session, could not be saved last time.
+    items_unsaved: Option<String>,
+    meta_unsaved: Option<String>,
     last_flush: Instant,
     loaded: bool,
 }
@@ -186,17 +200,24 @@ impl Session {
             goal_rounds: 0,
             used: Usage::default(),
             interrupting: false,
+            ending: false,
+            late_stop: false,
             after_stop: 0,
             editing: None,
             asks_plan: false,
             plan_written: None,
             granted: vec![],
+            granted_next: vec![],
             turn_item: None,
+            at_once: false,
+            unheard: false,
             commands: None,
             live: false,
             untold: Default::default(),
             dirty: BTreeSet::new(),
             plan_dirty: false,
+            items_unsaved: None,
+            meta_unsaved: None,
             last_flush: Instant::now(),
             loaded: true,
         }
@@ -246,6 +267,11 @@ impl Session {
 
     pub fn is_running(&self) -> bool {
         self.meta.in_turn
+    }
+
+    /// It runs, and the agent knows of it.
+    pub(crate) fn is_heard(&self) -> bool {
+        self.meta.in_turn && !self.unheard
     }
 
     /// Also when the turn is over and a subagent goes on by itself.
@@ -345,6 +371,13 @@ impl Session {
         self.save_meta(store);
     }
 
+    /// The history of the files goes on with a turn. After one that was dropped from it, what
+    /// others did since the turn before that one is still in between.
+    fn note_begin(&mut self) {
+        self.meta.begin_turn(self.at_once && !self.unheard);
+        self.unheard = false;
+    }
+
     fn begin_turn(&mut self) {
         self.meta.limit_hit = false;
         self.turn_started = Some(Instant::now());
@@ -413,14 +446,13 @@ impl Session {
             return None;
         }
         if self.meta.in_turn {
-            let steer = when == When::Now
-                && self.commands.is_some()
-                && !self.interrupting
-                && crate::provider::can_steer(agent.backend);
-            if steer {
+            let now = when == When::Now && crate::provider::can_steer(agent.backend);
+            let steer = now && !self.interrupting && !self.ending;
+            let steer = steer.then_some(self.commands.as_ref()).flatten();
+            // It fails if the agent is gone, and nobody has heard of that yet.
+            if steer.is_some_and(|c| c.send(Command::Steer(prompt.full())).is_ok()) {
                 self.begin_goal(&prompt);
                 self.push(user_item(&prompt));
-                self.tell(Command::Steer(prompt.full()));
                 self.flush(store);
             } else {
                 if self.meta.queue.is_empty() {
@@ -432,8 +464,8 @@ impl Session {
                         self.meta.queue[n] = prompt;
                         self.editing = None;
                     }
-                    // Written after Stop, so it is what comes next.
-                    _ if self.interrupting => {
+                    // Written after Stop, or for an agent that is done, so it is what comes next.
+                    _ if now || self.interrupting => {
                         self.enqueue(self.after_stop, prompt);
                         self.after_stop += 1;
                     }
@@ -471,12 +503,22 @@ impl Session {
             Some(n) if n > at => Some(n - 1),
             other => other,
         };
+        if at < self.after_stop {
+            self.after_stop -= 1;
+        }
         Some(self.meta.queue.remove(at))
+    }
+
+    pub fn clear_queue(&mut self) {
+        self.meta.queue.clear();
+        self.editing = None;
+        self.after_stop = 0;
     }
 
     /// Puts back what could not be sent. Nothing else is sent before a person has looked.
     pub fn put_back(&mut self, prompt: Prompt, store: &Store) {
         self.enqueue(0, prompt);
+        self.after_stop = 0;
         self.meta.queue_paused = true;
         self.save_meta(store);
     }
@@ -525,7 +567,7 @@ impl Session {
         self.begin_turn();
         self.meta.last_end = None;
         self.meta.updated = now();
-        self.meta.begin_turn();
+        self.note_begin();
         self.interrupting = false;
         self.asks_plan = agent.backend == Backend::Claude;
         self.flush(store);
@@ -627,6 +669,7 @@ impl Session {
     pub fn stop(&mut self, store: &Store) {
         if self.meta.in_turn && !self.interrupting {
             self.interrupting = true;
+            self.late_stop = self.ending;
             self.after_stop = 0;
             self.meta.queue_paused = !self.meta.queue.is_empty();
             self.tell(Command::Interrupt);
@@ -659,8 +702,7 @@ impl Session {
         if self.editing == Some(0) && !self.meta.queue.is_empty() {
             return None;
         }
-        if self.after_stop > 0 && !self.meta.queue.is_empty() {
-            self.after_stop -= 1;
+        if self.after_stop > 0 {
             return self.unqueue(0);
         }
         if self.meta.queue_paused || self.meta.queue.is_empty() {
@@ -855,13 +897,20 @@ impl Session {
                 ));
             }
         }
-        if self.commands.is_none() && !self.meta.in_turn {
+        let gone = match &self.commands {
+            Some(commands) => commands.is_closed(),
+            None => !self.meta.in_turn,
+        };
+        if gone {
             let patterns = allowed.map(|subject| subject.patterns(&self.meta.cwd));
-            self.granted
-                .extend(patterns.into_iter().flatten().map(|pattern| Rule {
-                    effect: Effect::Allow,
-                    pattern,
-                }));
+            let granted = match self.meta.in_turn {
+                true => &mut self.granted_next,
+                false => &mut self.granted,
+            };
+            granted.extend(patterns.into_iter().flatten().map(|pattern| Rule {
+                effect: Effect::Allow,
+                pattern,
+            }));
             if matches!(
                 (&request.kind, &answer),
                 (RequestKind::Plan { .. }, Answer::Allow { .. })
@@ -1090,6 +1139,17 @@ impl Session {
 
     // ---- Things the agent does ----
 
+    /// How the agent left the files in the turn that ends now.
+    pub(crate) fn end_noted(&mut self, trees: Vec<(PathBuf, String)>) {
+        let folders = self.meta.folders();
+        for (dir, tree) in trees {
+            // A folder may have been taken away meanwhile.
+            if folders.contains(&dir) {
+                self.meta.end_turn(&dir, tree);
+            }
+        }
+    }
+
     /// Applies one event. Returns true if it deserves attention: a finished turn or a question.
     pub fn apply(&mut self, event: Event, store: &Store, rules: &RuleStore) -> bool {
         let mut notable = false;
@@ -1097,6 +1157,9 @@ impl Session {
             Event::TurnStarted => {
                 if !self.meta.in_turn {
                     self.meta.in_turn = true;
+                    // What a person did since the last turn is not the work of the agent.
+                    self.note_begin();
+                    self.turn_item = None;
                     self.begin_turn();
                     self.meta.last_end = None;
                     self.save_meta(store);
@@ -1109,8 +1172,15 @@ impl Session {
             }
             Event::Snapshot { dir, tree } => {
                 // Not to a message that came in while it was taken.
-                if let Some(item) = self.turn_item.clone() {
-                    self.meta.add_snapshot(&dir, &item, tree);
+                match self.turn_item.clone() {
+                    Some(item) => self.meta.add_snapshot(&dir, &item, tree),
+                    None => self.meta.note_before(&dir, tree),
+                }
+                self.save_meta(store);
+            }
+            Event::Unheard => {
+                if self.is_heard() {
+                    self.unheard = self.meta.drop_turn();
                     self.save_meta(store);
                 }
             }
@@ -1202,7 +1272,8 @@ impl Session {
                 self.tasks.clear();
                 if self.meta.in_turn {
                     let end = match error {
-                        _ if self.interrupting => TurnEnd::Interrupted,
+                        // One that failed before Stop was pressed did not fail because of that.
+                        _ if self.interrupting && !self.late_stop => TurnEnd::Interrupted,
                         Some(error) => TurnEnd::Failed(error),
                         None => TurnEnd::Interrupted,
                     };
@@ -1303,6 +1374,9 @@ impl Session {
             ToolStatus::Stopped
         });
         let end = match end {
+            // Stop came too late for the agent, but nothing may go on after it. A limit stops
+            // that by itself.
+            TurnEnd::Completed if self.interrupting && !self.meta.limit_hit => TurnEnd::Interrupted,
             TurnEnd::Failed(error) => {
                 self.unsay(&error);
                 TurnEnd::Failed(match crate::provider::needs_sign_in(&error) {
@@ -1328,8 +1402,10 @@ impl Session {
             self.meta.queue_paused = true;
         }
         self.meta.preview = self.preview();
-        self.granted.clear();
+        self.granted = std::mem::take(&mut self.granted_next);
         self.interrupting = false;
+        self.ending = false;
+        self.late_stop = false;
         self.meta.in_turn = false;
         self.note_waiting();
         self.meta.last_end = Some(end);
@@ -1461,25 +1537,37 @@ impl Session {
         }
     }
 
-    /// Writes changed items and the metadata.
+    /// Writes changed items and the metadata. What cannot be written stays for the next time.
     pub fn flush(&mut self, store: &Store) {
         self.last_flush = Instant::now();
-        let mut events: Vec<Event> = std::mem::take(&mut self.dirty)
-            .into_iter()
-            .map(|i| Event::Item(self.items[i].clone()))
+        let mut events: Vec<Event> = (self.dirty.iter())
+            .map(|i| Event::Item(self.items[*i].clone()))
             .collect();
-        if std::mem::take(&mut self.plan_dirty) {
+        if self.plan_dirty {
             events.push(Event::Plan {
                 entries: self.plan.clone(),
             });
         }
-        if let Err(error) = store.append(&self.meta.id, &events) {
-            log::error!("could not save the transcript: {error:#}");
-        }
+        self.items_unsaved = match store.append(&self.meta.id, &events) {
+            Ok(()) => {
+                self.dirty.clear();
+                self.plan_dirty = false;
+                None
+            }
+            Err(error) => {
+                log::error!("could not save the transcript: {error:#}");
+                Some(format!("{error:#}"))
+            }
+        };
         self.save_meta(store);
     }
 
-    pub fn save_meta(&self, store: &Store) {
+    /// Why something of the session is not on the disk, if it could not be written.
+    pub fn unsaved(&self) -> Option<&str> {
+        self.items_unsaved.as_deref().or(self.meta_unsaved.as_deref())
+    }
+
+    pub fn save_meta(&mut self, store: &Store) {
         // A page to open belongs to a server that is gone by the next start.
         let open = self.requests.iter();
         let open = open.filter(|r| !matches!(r.kind, RequestKind::Link { .. }));
@@ -1487,9 +1575,10 @@ impl Session {
             open: open.cloned().collect(),
             ..self.meta.clone()
         };
-        if let Err(error) = store.save_meta(&meta) {
+        self.meta_unsaved = store.save_meta(&meta).err().map(|error| {
             log::error!("could not save the session: {error:#}");
-        }
+            format!("{error:#}")
+        });
     }
 }
 
@@ -1774,6 +1863,43 @@ mod tests {
     }
 
     #[test]
+    fn what_could_not_be_saved_is_saved_later() {
+        let mut f = fixture();
+        let said = |id: &str| Event::item(id, Body::Assistant { text: id.into() });
+        f.apply(said("a"));
+        assert_eq!(f.session.unsaved(), None);
+        // A folder in place of the file fails like a disk that is full.
+        let file = f.store.session_dir(&f.session.meta.id).join("events.jsonl");
+        let aside = file.with_extension("aside");
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        f.apply(said("b"));
+        f.apply(Event::Plan {
+            entries: vec![PlanEntry {
+                text: "x".into(),
+                status: PlanStatus::Done,
+            }],
+        });
+        f.apply(Event::TurnEnded {
+            end: TurnEnd::Completed,
+        });
+        assert!(f.session.unsaved().is_some());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        f.session.flush(&f.store);
+        assert_eq!(f.session.unsaved(), None);
+        let mut again = Session::restore(f.store.sessions().remove(0), &f.store);
+        again.load(&f.store);
+        assert_eq!(again.items, f.session.items);
+        assert_eq!(again.items.len(), 2);
+        assert_eq!(again.plan, f.session.plan);
+        // Nothing is written twice.
+        let size = file.metadata().unwrap().len();
+        f.session.flush(&f.store);
+        assert_eq!(file.metadata().unwrap().len(), size);
+    }
+
+    #[test]
     fn a_copy_follows_its_original() {
         let mut f = fixture();
         let mut copy = Session::copy(sent(f.session.everything()));
@@ -2023,6 +2149,280 @@ mod tests {
         };
         f.apply(Event::Request(request));
         assert_eq!(f.session.plan_text().unwrap(), "# Plan\n1. a\n");
+    }
+
+    #[test]
+    fn what_a_person_did_before_the_agent_woke_up_survives_a_reject() {
+        use crate::git;
+        let mut f = fixture();
+        let repo = git::tests::repo();
+        let dir = repo.path();
+        let write = |text: &str| std::fs::write(dir.join("a.txt"), text).unwrap();
+        let read = || std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        let tree = || git::snapshot(dir, "s").unwrap();
+        let noted = || Event::Snapshot {
+            dir: dir.into(),
+            tree: tree(),
+        };
+        let end = || Event::TurnEnded {
+            end: TurnEnd::Completed,
+        };
+        write("1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+        git::commit_all(dir, "first").unwrap();
+        f.session.meta.cwd = dir.into();
+        f.session.meta.base = git::head(dir);
+        f.session.push(user_item(&"hi".into()));
+        f.session.turn_item = Some(f.session.items[0].id.clone());
+        f.session.meta.begin_turn(false);
+        f.apply(noted());
+        let first = f.session.meta.snapshots.clone();
+        write("agent\n2\n3\n4\n5\n6\n7\n8\n9\n");
+        f.apply(end());
+        f.session.meta.end_turn(dir, tree());
+        write("agent\n2\n3\n4\nperson\n6\n7\n8\n9\n");
+        // A command in the background is done, and the agent goes on by itself.
+        f.apply(Event::TurnStarted);
+        f.apply(noted());
+        write("agent\n2\n3\n4\nperson\n6\n7\n8\nagent\n");
+        f.apply(end());
+        f.session.meta.end_turn(dir, tree());
+        assert_eq!(f.session.meta.turns.list.len(), 2);
+        assert_eq!(f.session.meta.snapshots, first, "the message goes back to the same files");
+        let base = f.session.meta.base.clone();
+        let others = f.session.meta.others(dir, base.clone()).unwrap();
+        git::reject(dir, base.as_deref(), &others, &["a.txt".into()]).unwrap();
+        assert_eq!(read(), "1\n2\n3\n4\nperson\n6\n7\n8\n9\n");
+    }
+
+    #[test]
+    fn nothing_is_rejected_if_a_moment_between_turns_was_not_noted() {
+        // The first one is what the files were at the end, the second how the agent woke up.
+        for (ended, woke) in [(true, true), (false, true), (true, false)] {
+            let mut f = fixture();
+            let dir = f.session.meta.cwd.clone();
+            let noted = |tree: &str| Event::Snapshot {
+                dir: dir.clone(),
+                tree: tree.into(),
+            };
+            let end = || Event::TurnEnded {
+                end: TurnEnd::Completed,
+            };
+            f.session.meta.begin_turn(false);
+            f.apply(noted("before 1"));
+            f.apply(end());
+            if ended {
+                f.session.meta.end_turn(&dir, "after 1".into());
+            }
+            f.apply(Event::TurnStarted);
+            if woke {
+                f.apply(noted("before 2"));
+            }
+            f.apply(end());
+            f.session.meta.end_turn(&dir, "after 2".into());
+            let others = f.session.meta.others(&dir, Some("base".into()));
+            assert_eq!(others.is_some(), ended && woke, "{ended} {woke}");
+        }
+    }
+
+    #[test]
+    fn a_message_the_agent_never_got_leaves_no_turn() {
+        // The person may also have looked at everything meanwhile.
+        for looked in [false, true] {
+            let mut f = fixture();
+            let dir = f.session.meta.cwd.clone();
+            let noted = |tree: &str| Event::Snapshot {
+                dir: dir.clone(),
+                tree: tree.into(),
+            };
+            let end = |end| Event::TurnEnded { end };
+            f.session.meta.begin_turn(false);
+            f.apply(noted("before 1"));
+            f.session.meta.end_turn(&dir, "after 1".into());
+            f.apply(end(TurnEnd::Completed));
+            f.session.meta.in_turn = true;
+            f.session.meta.begin_turn(false);
+            let mut base = "base";
+            if looked {
+                base = "seen";
+                f.session.meta.seen_all(&dir, base.into());
+            }
+            f.apply(Event::Unheard);
+            assert!(!f.session.is_heard() && f.session.is_running());
+            f.apply(end(TurnEnd::Interrupted));
+            assert_eq!(f.session.meta.turns.list.len(), 1);
+            f.apply(Event::TurnStarted);
+            assert!(f.session.is_heard());
+            f.apply(noted("before 2"));
+            f.session.meta.end_turn(&dir, "after 2".into());
+            f.apply(end(TurnEnd::Completed));
+            let others = f.session.meta.others(&dir, Some(base.into())).unwrap();
+            let others: Vec<_> = others.iter().map(|(from, to)| (from.as_str(), to.as_deref())).collect();
+            let last = ("after 2", None);
+            match looked {
+                true => assert_eq!(others, [("seen", Some("before 2")), last]),
+                false => assert_eq!(
+                    others,
+                    [("base", Some("before 1")), ("after 1", Some("before 2")), last]
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_the_agent_did_nothing_in_can_tell_how_the_one_before_ended() {
+        let mut f = fixture();
+        let dir = f.session.meta.cwd.clone();
+        let end = |end| Event::TurnEnded { end };
+        f.session.meta.begin_turn(false);
+        f.session.meta.note_before(&dir, "before 1".into());
+        // The agent went on before its files were noted, and was stopped at once.
+        f.apply(end(TurnEnd::Completed));
+        f.session.at_once = true;
+        f.apply(Event::TurnStarted);
+        f.session.at_once = false;
+        f.apply(Event::Unheard);
+        assert!(f.session.is_heard(), "its end is noted");
+        f.session.end_noted(vec![(dir.clone(), "after 2".into())]);
+        f.apply(end(TurnEnd::Interrupted));
+        let others = f.session.meta.others(&dir, Some("base".into())).unwrap();
+        let expected = [("base", Some("before 1")), ("after 2", None)];
+        let expected = expected.map(|(from, to)| (from.to_owned(), to.map(String::from)));
+        assert_eq!(others, expected);
+    }
+
+    #[test]
+    fn a_message_for_an_agent_that_is_done_or_gone_comes_next() {
+        let mut agent = crate::config::Settings::default().agents.remove(0);
+        agent.backend = Backend::Claude;
+        let rules = Arc::new(RuleStore::load("/nonexistent".into()));
+        let runtime = Runtime::new();
+        let late = [Prompt::from("late")];
+        // It is done.
+        let mut f = fixture();
+        f.session.ending = true;
+        (f.session).submit("late".into(), When::Now, &agent, &f.store, &rules, &runtime);
+        assert_eq!(f.session.meta.queue, late);
+        assert!(f.sent.try_recv().is_err() && f.session.items.is_empty());
+        let end = TurnEnd::Completed;
+        f.apply(Event::TurnEnded { end });
+        assert_eq!(f.session.next_prompt(&f.store), Some("late".into()));
+        // It is gone, and the server has not even heard of that.
+        let mut f = fixture();
+        f.sent.close();
+        (f.session).submit("late".into(), When::Now, &agent, &f.store, &rules, &runtime);
+        assert_eq!(f.session.meta.queue, late);
+        let error = Some("boom".into());
+        f.apply(Event::Stopped { error });
+        assert_eq!(f.session.meta.queue, late, "it waits for the person");
+        assert!(f.session.meta.queue_paused);
+    }
+
+    #[test]
+    fn an_answer_to_an_agent_that_is_gone_is_for_the_next_one() {
+        let mut f = fixture();
+        f.apply(command("1", "make"));
+        f.sent.close();
+        let allow = Answer::Allow { command: None };
+        let once = Remember::Once;
+        let late = f.session.answer("1", allow, once, &f.store, &f.rules);
+        assert!(late.is_some());
+        let error = Some("boom".into());
+        f.apply(Event::Stopped { error });
+        // The next one is not asked about again, but only once.
+        f.session.meta.in_turn = true;
+        assert!(!f.apply(command("2", "make")));
+        assert!(f.apply(command("3", "make")));
+    }
+
+    #[test]
+    fn stop_counts_also_when_the_agent_is_done_already() {
+        let mut f = fixture();
+        f.session.begin_goal(&Session::goal("tests pass"));
+        let text = "Half done.".into();
+        f.apply(Event::item("1", Body::Assistant { text }));
+        f.session.ending = true;
+        f.session.stop(&f.store);
+        let end = TurnEnd::Completed;
+        f.apply(Event::TurnEnded { end });
+        assert_eq!(f.session.next_prompt(&f.store), None);
+        assert_eq!(f.session.meta.last_end, Some(TurnEnd::Interrupted));
+        // What it failed with before that is still said.
+        f.session.meta.in_turn = true;
+        f.session.ending = true;
+        f.session.stop(&f.store);
+        let error = Some("boom".into());
+        f.apply(Event::Stopped { error });
+        assert_eq!(f.session.meta.last_end, Some(TurnEnd::Failed("boom".into())));
+        assert_eq!(f.session.next_prompt(&f.store), None);
+    }
+
+    #[test]
+    fn messages_that_come_next_can_leave_the_queue() {
+        let mut f = fixture();
+        let mut agent = crate::config::Settings::default().agents.remove(0);
+        agent.backend = Backend::Claude;
+        let rules = Arc::new(RuleStore::load("/nonexistent".into()));
+        let runtime = Runtime::new();
+        let late = |f: &mut Fixture, text: &str| {
+            f.session.meta.in_turn = true;
+            f.session.ending = true;
+            (f.session).submit(text.into(), When::Now, &agent, &f.store, &rules, &runtime);
+        };
+        let end = || Event::TurnEnded {
+            end: TurnEnd::Completed,
+        };
+        // The person takes it out, and sends another one.
+        late(&mut f, "a");
+        assert_eq!(f.session.unqueue(0), Some("a".into()));
+        late(&mut f, "b");
+        assert_eq!(f.session.meta.queue, [Prompt::from("b")]);
+        late(&mut f, "c");
+        // One that waits does not move up when one of them goes.
+        f.session.meta.queue.push("rest".into());
+        f.session.meta.queue_paused = true;
+        f.session.unqueue(0);
+        f.apply(end());
+        assert_eq!(f.session.next_prompt(&f.store), Some("c".into()));
+        assert_eq!(f.session.next_prompt(&f.store), None);
+        // Nothing follows one that could not be sent.
+        late(&mut f, "d");
+        late(&mut f, "e");
+        f.apply(end());
+        let next = f.session.next_prompt(&f.store).unwrap();
+        f.session.put_back(next, &f.store);
+        assert_eq!(f.session.next_prompt(&f.store), None);
+        assert_eq!(f.session.meta.queue, ["d", "e", "rest"].map(Prompt::from));
+        // All of them go.
+        late(&mut f, "f");
+        f.session.clear_queue();
+        late(&mut f, "g");
+        assert_eq!(f.session.meta.queue, [Prompt::from("g")]);
+    }
+
+    #[test]
+    fn a_turn_after_one_that_was_dropped_does_not_follow_at_once() {
+        for dropped in [true, false] {
+            let mut f = fixture();
+            let dir = f.session.meta.cwd.clone();
+            let end = |end| Event::TurnEnded { end };
+            f.session.meta.begin_turn(false);
+            f.session.meta.note_before(&dir, "before 1".into());
+            f.session.end_noted(vec![(dir.clone(), "after 1".into())]);
+            f.apply(end(TurnEnd::Completed));
+            // The person works on, and then sends a message that the agent never gets.
+            if dropped {
+                f.apply(Event::TurnStarted);
+                f.apply(Event::Unheard);
+                f.apply(end(TurnEnd::Interrupted));
+            }
+            // The next one follows at once, and the files before it cannot be noted.
+            f.session.at_once = true;
+            f.apply(Event::TurnStarted);
+            f.session.end_noted(vec![(dir.clone(), "after 2".into())]);
+            f.apply(end(TurnEnd::Completed));
+            let others = f.session.meta.others(&dir, Some("base".into()));
+            assert_eq!(others.is_none(), dropped, "{others:?}");
+        }
     }
 
     #[test]

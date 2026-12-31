@@ -8,11 +8,12 @@ use crate::event::*;
 use crate::price::Tokens;
 use crate::process::{Launch, LineProcess};
 use crate::rules::{Effect, Subject};
+use crate::runtime::{Notes, note_files};
 use crate::safety::{CONTROL_REASON, is_control, names_of};
 use crate::store::Team;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Duration;
 
@@ -323,6 +324,21 @@ struct Claude {
     /// Set when a mode change has to relaunch the CLI once the turn is over.
     restart: bool,
     models: Vec<ModelInfo>,
+    /// The files are being noted, since the CLI goes on by itself.
+    notes: Option<Notes>,
+    /// What it asked for meanwhile, and everything after that. It asks before each tool, so
+    /// nothing changes until there is an answer.
+    held: VecDeque<Value>,
+    /// It was stopped before the files were noted, so it may not begin with anything any more.
+    refuses: bool,
+}
+
+/// What came of the notes. Never if there are none.
+async fn noted(notes: &mut Option<Notes>) -> Vec<Event> {
+    match notes {
+        Some(notes) => notes.await,
+        None => std::future::pending().await,
+    }
 }
 
 fn tokens(usage: &Value) -> Tokens {
@@ -385,9 +401,16 @@ pub async fn run(mut spec: SessionSpec, io: Io, first: Prompt) -> Result<()> {
         input: 0,
         restart: false,
         models,
+        notes: None,
+        held: VecDeque::new(),
+        refuses: false,
     };
     claude.prompt(first);
     let result = claude.serve().await;
+    if claude.notes.is_some() {
+        // Its tools were still held.
+        claude.io.send(Event::Unheard);
+    }
     claude.process.stop().await;
     result
 }
@@ -406,6 +429,7 @@ impl Claude {
         }
         self.in_turn = true;
         self.interrupting = false;
+        self.refuses = false;
         self.say(prompt);
     }
 
@@ -441,6 +465,10 @@ impl Claude {
     async fn serve(&mut self) -> Result<()> {
         loop {
             tokio::select! {
+                events = noted(&mut self.notes) => {
+                    events.into_iter().for_each(|event| self.io.send(event));
+                    self.go_on().await?;
+                }
                 command = self.io.commands.recv() => match command {
                     None | Some(Command::Shutdown) => return Ok(()),
                     Some(command) => self.command(command).await?,
@@ -451,6 +479,15 @@ impl Claude {
                 },
             }
         }
+    }
+
+    /// The files are noted, or nobody waits for that any more.
+    async fn go_on(&mut self) -> Result<()> {
+        self.notes = None;
+        for frame in std::mem::take(&mut self.held) {
+            self.frame(frame).await?;
+        }
+        Ok(())
     }
 
     async fn command(&mut self, command: Command) -> Result<()> {
@@ -468,6 +505,11 @@ impl Claude {
             Command::Interrupt if self.in_turn => {
                 self.interrupting = true;
                 self.control(json!({ "subtype": "interrupt" }));
+                if self.notes.is_some() {
+                    self.refuses = true;
+                    self.io.send(Event::Unheard);
+                }
+                self.go_on().await?;
             }
             Command::Answer { request, answer } => self.answer(&request, answer),
             Command::StopTask(id) => {
@@ -508,6 +550,7 @@ impl Claude {
     async fn relaunch(&mut self) -> Result<()> {
         let fresh = LineProcess::spawn(&launch(&self.spec))?;
         std::mem::replace(&mut self.process, fresh).stop().await;
+        self.held.clear();
         self.restart = false;
         self.tasks.clear();
         self.tell_tasks();
@@ -516,6 +559,12 @@ impl Claude {
     }
 
     async fn frame(&mut self, frame: Value) -> Result<()> {
+        let kind = frame["type"].as_str().unwrap_or_default();
+        let waits = matches!(kind, "control_request" | "result");
+        if self.notes.is_some() && (waits || !self.held.is_empty()) {
+            self.held.push_back(frame);
+            return Ok(());
+        }
         match frame["type"].as_str().unwrap_or_default() {
             "system" => self.system(&frame),
             "stream_event" => self.stream(&frame),
@@ -654,6 +703,7 @@ impl Claude {
                 if !self.in_turn {
                     self.in_turn = true;
                     self.io.send(Event::TurnStarted);
+                    self.notes = Some(note_files(&self.spec, true));
                 }
                 self.blocks.clear();
                 self.message = event["message"]["id"].as_str().unwrap_or_default().into();
@@ -827,6 +877,10 @@ impl Claude {
         if request["subtype"] == "hook_callback" {
             let output = match request["callback_id"].as_str() {
                 Some(EDITS_HOOK) => self.edits_hook(&request["input"]),
+                _ if self.refuses => json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                    "permissionDecisionReason": "The user stopped this."
+                } }),
                 _ => self.rule_hook(&request["input"]),
             };
             self.process.send(&json!({
@@ -1123,6 +1177,7 @@ impl Claude {
         };
         self.in_turn = false;
         self.interrupting = false;
+        self.refuses = false;
         self.tasks.retain(|(_, behind)| *behind);
         self.tell_tasks();
         self.io.send(Event::TurnEnded { end });

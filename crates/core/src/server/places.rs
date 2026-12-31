@@ -499,7 +499,7 @@ impl Server {
                 s.meta.arena = None;
                 s.meta.archived = true;
                 s.meta.unread = false;
-                s.meta.queue.clear();
+                s.clear_queue();
                 s.save_meta(store);
                 s.meta.worktree.clone()
             });

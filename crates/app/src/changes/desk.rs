@@ -29,6 +29,10 @@ fn numbered(change: impl Fn(usize) -> Option<String>) -> String {
 
 /// A session whose agent changed two places of one file and wrote another.
 fn desk(cx: &mut TestAppContext) -> Desk<'_> {
+    desk_with(cx, |_| {})
+}
+
+fn desk_with(cx: &mut TestAppContext, change: impl FnOnce(&mut SessionMeta)) -> Desk<'_> {
     cx.executor().allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let dir = folder.path().canonicalize().unwrap().join("project");
@@ -42,12 +46,13 @@ fn desk(cx: &mut TestAppContext) -> Desk<'_> {
     std::fs::write(dir.join("a.txt"), numbered(changed)).unwrap();
     std::fs::write(dir.join("b.txt"), "new\nfile\n").unwrap();
     let store = Store::open(folder.path().join("data")).unwrap();
-    let meta = SessionMeta {
+    let mut meta = SessionMeta {
         id: "one".into(),
         cwd: dir.clone(),
         base: Some(base),
         ..SessionMeta::default()
     };
+    change(&mut meta);
     store.save_meta(&meta).unwrap();
     let config = folder.path().join("config");
     let model = cx.update(|cx| {
@@ -197,6 +202,24 @@ fn staging_that_fails_is_said(cx: &mut TestAppContext) {
     std::fs::remove_file(desk.dir.join(".git/index.lock")).unwrap();
     desk.keys("alt-y");
     assert!(desk.staged().contains("+changed 5"), "and it can be tried again");
+}
+
+#[gpui_kit::test]
+fn a_reject_that_could_take_own_changes_is_refused(cx: &mut TestAppContext) {
+    // The end of the first turn was not noted.
+    let mut desk = desk_with(cx, |meta| {
+        for tree in ["1", "2"] {
+            meta.begin_turn(false);
+            let dir = meta.cwd.clone();
+            meta.note_before(&dir, tree.into());
+        }
+        let dir = meta.cwd.clone();
+        meta.end_turn(&dir, "3".into());
+    });
+    desk.act(|view, window, cx| view.reject(None, window, cx));
+    let said = desk.said.borrow().clone();
+    assert!(said.len() == 1 && said[0].contains(UNKNOWN), "{said:?}");
+    assert!(std::fs::read_to_string(desk.dir.join("a.txt")).unwrap().contains("changed 5"));
 }
 
 #[gpui_kit::test]

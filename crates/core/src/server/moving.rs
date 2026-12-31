@@ -29,9 +29,20 @@ impl Server {
             let mut server = server.borrow_mut();
             let meta = server.with(&id, |s, store| {
                 s.flush(store);
-                s.meta.clone()
+                match s.unsaved() {
+                    // Only what is on the disk is sent, and the rest would be lost.
+                    Some(error) => Err(format!("It could not be saved: {error}")),
+                    None => Ok(s.meta.clone()),
+                }
             });
-            let Some(meta) = meta else { return };
+            let meta = match meta {
+                None => return,
+                Some(Ok(meta)) => meta,
+                Some(Err(error)) => {
+                    reply.give(&mut server, Err(error));
+                    return server.tell();
+                }
+            };
             server.packed.insert(id.clone(), meta.updated);
             let dir = server.store.session_dir(&id);
             server.later(

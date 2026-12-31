@@ -463,6 +463,8 @@ struct Server {
     news: Vec<(Option<u64>, Told)>,
     /// Answers nobody has given.
     unanswered: Unanswered,
+    /// The windows that were there know that something could not be saved.
+    warned: bool,
 }
 
 type Unanswered = Rc<RefCell<Vec<(u64, u64)>>>;
@@ -505,6 +507,7 @@ pub(crate) async fn run(parts: Parts, mut heard: UnboundedReceiver<Heard>) {
             let mut server = ticking.borrow_mut();
             server.run_due();
             server.rest();
+            server.save_late();
             server.tell();
         }
     });
@@ -600,6 +603,7 @@ impl Server {
                 changed: vec![],
                 news: vec![],
                 unanswered: Unanswered::default(),
+                warned: false,
             })
         });
         server.borrow().follow_tools();
@@ -641,7 +645,8 @@ impl Server {
     fn once_idle(&self, ids: Vec<String>, then: impl FnOnce(&mut Self) + 'static) {
         let me = self.me.clone();
         spawn_local(async move {
-            for _ in 0..200 {
+            // An agent gets some seconds to stop, and then its files are noted.
+            for _ in 0..300 {
                 let Some(server) = me.upgrade() else { return };
                 let running = |id: &String| {
                     let server = server.borrow();
@@ -696,6 +701,10 @@ impl Server {
             debug: self.all_debug(),
         };
         let _ = out.send(Told::Start(start));
+        // The others were told when it happened. If nobody was, `tell` does it.
+        if let Some(text) = self.unsaved().filter(|_| self.warned) {
+            let _ = out.send(Told::News(News::Message(Level::Warning, text)));
+        }
         let mine = |(to, _): &mut (u64, Told)| *to == 0 || *to == window;
         for (_, told) in self.kept.extract_if(.., mine) {
             let _ = out.send(told);
@@ -723,7 +732,9 @@ impl Server {
             || self.tests.is_running()
             || self.runtime.terminal_app.as_ref().is_some_and(|hub| hub.is_running())
             || self.runtime.debugger.as_ref().is_some_and(|hub| !hub.running().is_empty())
-            || self.sessions.iter().any(|s| s.is_needed() || s.is_live() && waits(s))
+            || self.sessions.iter().any(|s| {
+                s.is_needed() || s.is_live() && waits(s) || s.unsaved().is_some()
+            })
     }
 
     fn has_shells(&self) -> bool {
@@ -747,6 +758,7 @@ impl Server {
 
     /// Sends everything that is new.
     fn tell(&mut self) {
+        self.warn_unsaved();
         for (id, loud) in std::mem::take(&mut self.changed) {
             if let Some(session) = self.sessions.find_mut(&id)
                 && let Some(update) = session.update()
@@ -1212,8 +1224,40 @@ impl Server {
     }
 
     fn save(&mut self) {
-        for session in self.sessions.0.iter_mut().filter(|s| s.is_live()) {
+        let open = |s: &&mut Session| s.is_live() || s.unsaved().is_some();
+        for session in self.sessions.0.iter_mut().filter(open) {
             session.flush(&self.store);
+        }
+    }
+
+    /// Tries again to write what could not be written.
+    fn save_late(&mut self) {
+        for session in self.sessions.0.iter_mut().filter(|s| s.unsaved().is_some()) {
+            session.flush(&self.store);
+        }
+        if self.warned && self.sessions.iter().all(|s| s.unsaved().is_none()) {
+            self.warned = false;
+            self.message(Level::Info, "Everything is saved again.");
+        }
+    }
+
+    /// What a person has to know while something is not saved.
+    fn unsaved(&self) -> Option<String> {
+        let error = self.sessions.iter().find_map(Session::unsaved)?;
+        Some(format!(
+            "A session could not be saved: {error}. What is new in it will be lost if debil ends now. \
+             Saving is tried again by itself. If the disk is full, make some room."
+        ))
+    }
+
+    /// Says once that something could not be saved, until it is. Without a window it waits.
+    fn warn_unsaved(&mut self) {
+        if self.warned || self.windows.is_empty() {
+            return;
+        }
+        if let Some(text) = self.unsaved() {
+            self.warned = true;
+            self.message(Level::Warning, text);
         }
     }
 }

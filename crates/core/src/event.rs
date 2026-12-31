@@ -492,6 +492,8 @@ pub enum Event {
         dir: PathBuf,
         tree: String,
     },
+    /// The agent never got the message that this turn began with, so it did nothing in it.
+    Unheard,
     /// Inserts an item or replaces the one with the same id.
     Item(Item),
     /// Appends to an assistant, thought or tool-output item, creating text items on demand.
